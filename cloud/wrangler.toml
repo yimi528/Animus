@@ -1,0 +1,13 @@
+name = "animus-cloud"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+# Uncomment and fill in real IDs after provisioning Cloudflare D1 and R2:
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "animus-ledger"
+# database_id = "<replace-with-d1-database-id>"
+#
+# [[r2_buckets]]
+# binding = "BACKUP_BUCKET"
+# bucket_name = "animus-backups"

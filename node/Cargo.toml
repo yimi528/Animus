@@ -1,0 +1,11 @@
+[package]
+name = "animus-node"
+version = "0.1.0"
+edition = "2024"
+description = "Animus self-hosted cross-device personal agent node"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal"] }

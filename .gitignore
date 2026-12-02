@@ -1,0 +1,28 @@
+# OS & editors
+.DS_Store
+.vscode/
+.idea/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Rust (node/)
+/node/target/
+**/*.rs.bk
+
+# Local SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Node & Cloudflare Workers (cloud/, desktop/)
+node_modules/
+.wrangler/
+dist/
+.dev.vars
