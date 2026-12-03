@@ -65,6 +65,7 @@ pub enum ContextItem {
 /// -> Experience directory -> (optional Compact + uncovered stream) -> append-only tail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalContext {
+    character_id: String,
     items: Vec<ContextItem>,
     prefix_len: usize,
     applied_event_ids: BTreeSet<Uuid>,
@@ -130,6 +131,9 @@ impl LocalContext {
             }
 
             for event in experience_stream {
+                if event.character_id != state.character_id {
+                    continue;
+                }
                 if event.payload.experience_id() != Some(exp_id) {
                     continue;
                 }
@@ -144,10 +148,15 @@ impl LocalContext {
 
         let prefix_len = items.len();
         Self {
+            character_id: state.character_id.clone(),
             items,
             prefix_len,
             applied_event_ids,
         }
+    }
+
+    pub fn character_id(&self) -> &str {
+        &self.character_id
     }
 
     pub fn items(&self) -> &[ContextItem] {
@@ -160,6 +169,9 @@ impl LocalContext {
 
     /// Appends a new stream event to the tail without mutating any prior item.
     pub fn append_event(&mut self, event: &EventEnvelope) {
+        if event.character_id != self.character_id {
+            return;
+        }
         if !self.applied_event_ids.insert(event.event_id) {
             return;
         }

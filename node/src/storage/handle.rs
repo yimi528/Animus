@@ -21,9 +21,11 @@ enum DbCommand {
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
     LoadForFold {
+        character_id: String,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
     },
     LoadExperienceStream {
+        character_id: String,
         experience_id: Uuid,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
     },
@@ -64,14 +66,19 @@ impl StoreHandle {
                         DbCommand::ApplySyncBatch { batch, reply } => {
                             let _ = reply.send(store.apply_sync_batch(&batch));
                         }
-                        DbCommand::LoadForFold { reply } => {
-                            let _ = reply.send(store.load_for_fold());
+                        DbCommand::LoadForFold {
+                            character_id,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.load_for_fold(&character_id));
                         }
                         DbCommand::LoadExperienceStream {
+                            character_id,
                             experience_id,
                             reply,
                         } => {
-                            let _ = reply.send(store.load_experience_stream(experience_id));
+                            let _ = reply
+                                .send(store.load_experience_stream(&character_id, experience_id));
                         }
                         DbCommand::ListPending {
                             channel,
@@ -105,18 +112,30 @@ impl StoreHandle {
             .await
     }
 
-    pub async fn load_for_fold(&self) -> Result<Vec<EventEnvelope>, StorageError> {
+    pub async fn load_for_fold(
+        &self,
+        character_id: impl Into<String>,
+    ) -> Result<Vec<EventEnvelope>, StorageError> {
         let (reply, rx) = oneshot::channel();
-        self.send(DbCommand::LoadForFold { reply }, rx).await
+        self.send(
+            DbCommand::LoadForFold {
+                character_id: character_id.into(),
+                reply,
+            },
+            rx,
+        )
+        .await
     }
 
     pub async fn load_experience_stream(
         &self,
+        character_id: impl Into<String>,
         experience_id: Uuid,
     ) -> Result<Vec<EventEnvelope>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(
             DbCommand::LoadExperienceStream {
+                character_id: character_id.into(),
                 experience_id,
                 reply,
             },

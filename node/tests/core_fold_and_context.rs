@@ -6,7 +6,17 @@ use animus_node::core::{
 use uuid::Uuid;
 
 fn env(occurred_at: i64, device: &str, payload: EventPayload) -> EventEnvelope {
-    EventEnvelope::new(Uuid::now_v7(), occurred_at, device, payload).expect("valid envelope")
+    env_for("cloudra", occurred_at, device, payload)
+}
+
+fn env_for(
+    character_id: &str,
+    occurred_at: i64,
+    device: &str,
+    payload: EventPayload,
+) -> EventEnvelope {
+    EventEnvelope::new(Uuid::now_v7(), character_id, occurred_at, device, payload)
+        .expect("valid envelope")
 }
 
 #[test]
@@ -166,7 +176,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
         },
     );
 
-    let state = CoreState::fold([&e_self, &e_recent_1, &e_conflict, &stale_fix]);
+    let state = CoreState::fold("cloudra", [&e_self, &e_recent_1, &e_conflict, &stale_fix]);
     assert_eq!(state.memory(MemoryLayer::SelfIdentity).revision, 1);
     assert_eq!(state.memory(MemoryLayer::UserLongTerm).revision, 0);
     assert_eq!(state.memory(MemoryLayer::UserRecent).revision, 1);
@@ -215,8 +225,8 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
         },
     );
 
-    let full = CoreState::fold([&e1, &e2, &e3, &e2, &e3]);
-    let incremental = CoreState::new()
+    let full = CoreState::fold("cloudra", [&e1, &e2, &e3, &e2, &e3]);
+    let incremental = CoreState::new("cloudra")
         .apply(&e1)
         .apply(&e2)
         .apply(&e3)
@@ -366,7 +376,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         &e_new_input,
         &e_step,
     ];
-    let state = CoreState::fold(all_events);
+    let state = CoreState::fold("cloudra", all_events);
 
     let mut ctx = LocalContext::build_initial(
         &state,
@@ -420,4 +430,77 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
 
     assert_eq!(ctx.items()[..prefix_snapshot.len()], prefix_snapshot[..]);
     assert_eq!(ctx.items().len(), prefix_snapshot.len() + 2);
+}
+
+#[test]
+fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
+    let exp_a = Uuid::now_v7();
+    let exp_b = Uuid::now_v7();
+
+    let a_mem = env_for(
+        "alpha",
+        10,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::SelfIdentity,
+            source: MemoryUpdateSource::Manual,
+            content: "I am Alpha.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let b_mem = env_for(
+        "beta",
+        11,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::SelfIdentity,
+            source: MemoryUpdateSource::Manual,
+            content: "I am Beta.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let a_exp = env_for(
+        "alpha",
+        20,
+        "mac",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_a,
+            title: Some("Alpha private".into()),
+        },
+    );
+    let b_exp = env_for(
+        "beta",
+        21,
+        "mac",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_b,
+            title: Some("Beta private".into()),
+        },
+    );
+    let b_msg = env_for(
+        "beta",
+        30,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_a, // even with matching exp_id, character_id mismatch must block it
+            origin: InputOrigin::UserClient,
+            content: "BETA_SECRET".into(),
+        },
+    );
+
+    let mixed = [&a_mem, &b_mem, &a_exp, &b_exp, &b_msg];
+    let state_a = CoreState::fold("alpha", mixed);
+    assert_eq!(state_a.memory(MemoryLayer::SelfIdentity).content, "I am Alpha.");
+    assert!(state_a.experiences.contains_key(&exp_a));
+    assert!(!state_a.experiences.contains_key(&exp_b));
+
+    let mut ctx_a = LocalContext::build_initial(&state_a, "Base", 10, Some(exp_a), mixed);
+    ctx_a.append_event(&b_msg);
+    let json_a = serde_json::to_string(ctx_a.items()).unwrap();
+    assert!(!json_a.contains("Beta"));
+    assert!(!json_a.contains("BETA_SECRET"));
 }

@@ -13,8 +13,8 @@ use super::types::{
     AppendOutcome, StorageError, StoredEvent, SyncBatch, SyncState, channel_as_str,
 };
 
-/// Single-writer local SQLite ledger. Wrap in `Mutex` + `spawn_blocking`
-/// from async callers so write transactions never contend.
+/// Single-writer local SQLite ledger. Owned by the dedicated `animus-sqlite`
+/// worker thread via `StoreHandle` in async runtimes.
 pub struct SqliteStore {
     conn: Connection,
 }
@@ -50,11 +50,12 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO events (
-                event_id, channel, experience_id, occurred_at,
+                event_id, character_id, channel, experience_id, occurred_at,
                 source_device_id, payload_json, cloud_seq, sync_state
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
             params![
                 event.event_id.to_string(),
+                event.character_id,
                 channel,
                 experience_id,
                 event.occurred_at,
@@ -115,14 +116,15 @@ impl SqliteStore {
 
             tx.execute(
                 "INSERT INTO events (
-                    event_id, channel, experience_id, occurred_at,
+                    event_id, character_id, channel, experience_id, occurred_at,
                     source_device_id, payload_json, cloud_seq, sync_state
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 ON CONFLICT(event_id) DO UPDATE SET
                     cloud_seq = excluded.cloud_seq,
                     sync_state = excluded.sync_state",
                 params![
                     event.event_id.to_string(),
+                    event.character_id,
                     channel,
                     experience_id,
                     event.occurred_at,
@@ -149,19 +151,19 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn load_for_fold(&self) -> Result<Vec<EventEnvelope>, StorageError> {
+    pub fn load_for_fold(&self, character_id: &str) -> Result<Vec<EventEnvelope>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT local_seq, event_id, occurred_at, source_device_id,
+            "SELECT local_seq, event_id, character_id, occurred_at, source_device_id,
                     payload_json, cloud_seq, sync_state
              FROM events
-             WHERE sync_state != 'rejected'
+             WHERE character_id = ?1 AND sync_state != 'rejected'
              ORDER BY
                  CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
                  cloud_seq ASC,
                  local_seq ASC",
         )?;
 
-        let rows = stmt.query_map([], map_stored_event)?;
+        let rows = stmt.query_map(params![character_id], map_stored_event)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??.envelope);
@@ -171,22 +173,27 @@ impl SqliteStore {
 
     pub fn load_experience_stream(
         &self,
+        character_id: &str,
         experience_id: Uuid,
     ) -> Result<Vec<EventEnvelope>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT local_seq, event_id, occurred_at, source_device_id,
+            "SELECT local_seq, event_id, character_id, occurred_at, source_device_id,
                     payload_json, cloud_seq, sync_state
              FROM events
-             WHERE sync_state != 'rejected'
+             WHERE character_id = ?1
+               AND sync_state != 'rejected'
                AND channel = 'stream'
-               AND experience_id = ?1
+               AND experience_id = ?2
              ORDER BY
                  CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
                  cloud_seq ASC,
                  local_seq ASC",
         )?;
 
-        let rows = stmt.query_map(params![experience_id.to_string()], map_stored_event)?;
+        let rows = stmt.query_map(
+            params![character_id, experience_id.to_string()],
+            map_stored_event,
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??.envelope);
@@ -201,7 +208,7 @@ impl SqliteStore {
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
-            "SELECT local_seq, event_id, occurred_at, source_device_id,
+            "SELECT local_seq, event_id, character_id, occurred_at, source_device_id,
                     payload_json, cloud_seq, sync_state
              FROM events
              WHERE sync_state = 'pending' AND channel = ?1
@@ -246,11 +253,12 @@ fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {
 fn map_stored_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredEvent, StorageError>> {
     let local_seq: i64 = row.get(0)?;
     let event_id_str: String = row.get(1)?;
-    let occurred_at: i64 = row.get(2)?;
-    let source_device_id: String = row.get(3)?;
-    let payload_json: String = row.get(4)?;
-    let cloud_seq_raw: Option<i64> = row.get(5)?;
-    let sync_state_raw: String = row.get(6)?;
+    let character_id: String = row.get(2)?;
+    let occurred_at: i64 = row.get(3)?;
+    let source_device_id: String = row.get(4)?;
+    let payload_json: String = row.get(5)?;
+    let cloud_seq_raw: Option<i64> = row.get(6)?;
+    let sync_state_raw: String = row.get(7)?;
 
     let parsed = (|| -> Result<StoredEvent, StorageError> {
         let event_id = Uuid::parse_str(&event_id_str)
@@ -269,6 +277,7 @@ fn map_stored_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredEv
             sync_state,
             envelope: EventEnvelope {
                 event_id,
+                character_id,
                 occurred_at,
                 source_device_id,
                 payload,

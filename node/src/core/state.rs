@@ -45,28 +45,25 @@ pub struct ExperienceSummary {
     pub latest_checkpoint: Option<CheckpointSummary>,
 }
 
-/// Deterministic state derived solely by folding immutable events.
+/// Deterministic state for a single character derived solely by folding
+/// that character's immutable events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreState {
+    pub character_id: String,
     pub memories: BTreeMap<MemoryLayer, MemoryDoc>,
     pub open_conflicts: BTreeMap<Uuid, OpenConflict>,
     pub experiences: BTreeMap<Uuid, ExperienceSummary>,
     pub seen_event_ids: BTreeSet<Uuid>,
 }
 
-impl Default for CoreState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CoreState {
-    pub fn new() -> Self {
+    pub fn new(character_id: impl Into<String>) -> Self {
         let mut memories = BTreeMap::new();
         for layer in MemoryLayer::ALL {
             memories.insert(layer, MemoryDoc::default());
         }
         Self {
+            character_id: character_id.into(),
             memories,
             open_conflicts: BTreeMap::new(),
             experiences: BTreeMap::new(),
@@ -74,8 +71,11 @@ impl CoreState {
         }
     }
 
-    pub fn fold<'a>(events: impl IntoIterator<Item = &'a EventEnvelope>) -> Self {
-        let mut state = Self::new();
+    pub fn fold<'a>(
+        character_id: impl Into<String>,
+        events: impl IntoIterator<Item = &'a EventEnvelope>,
+    ) -> Self {
+        let mut state = Self::new(character_id);
         for event in events {
             state.apply_in_place(event);
         }
@@ -89,6 +89,9 @@ impl CoreState {
     }
 
     pub fn apply_in_place(&mut self, event: &EventEnvelope) {
+        if event.character_id != self.character_id {
+            return;
+        }
         if !self.seen_event_ids.insert(event.event_id) {
             return;
         }

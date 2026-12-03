@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub event_id: Uuid,
+    pub character_id: String,
     pub occurred_at: i64,
     pub source_device_id: String,
     pub payload: EventPayload,
@@ -17,12 +18,14 @@ pub struct EventEnvelope {
 impl EventEnvelope {
     pub fn new(
         event_id: Uuid,
+        character_id: impl Into<String>,
         occurred_at: i64,
         source_device_id: impl Into<String>,
         payload: EventPayload,
     ) -> Result<Self, CoreError> {
         let envelope = Self {
             event_id,
+            character_id: character_id.into(),
             occurred_at,
             source_device_id: source_device_id.into(),
             payload,
@@ -32,6 +35,9 @@ impl EventEnvelope {
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
+        if self.character_id.trim().is_empty() {
+            return Err(CoreError::EmptyField("character_id"));
+        }
         if self.source_device_id.trim().is_empty() {
             return Err(CoreError::EmptyField("source_device_id"));
         }

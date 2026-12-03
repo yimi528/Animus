@@ -29,6 +29,7 @@
 ```rust
 pub struct EventEnvelope {
     pub event_id: Uuid,           // UUIDv7，全局唯一引用与去重
+    pub character_id: String,     // 归属的独立角色 ID（五层记忆按角色严格隔离）
     pub occurred_at: i64,         // 发生时间戳（Unix ms）
     pub source_device_id: String, // 来源设备持久身份 ID
     pub payload: EventPayload,

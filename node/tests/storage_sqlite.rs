@@ -30,7 +30,17 @@ impl Drop for TempDir {
 }
 
 fn env(occurred_at: i64, device: &str, payload: EventPayload) -> EventEnvelope {
-    EventEnvelope::new(Uuid::now_v7(), occurred_at, device, payload).expect("valid envelope")
+    env_for("cloudra", occurred_at, device, payload)
+}
+
+fn env_for(
+    character_id: &str,
+    occurred_at: i64,
+    device: &str,
+    payload: EventPayload,
+) -> EventEnvelope {
+    EventEnvelope::new(Uuid::now_v7(), character_id, occurred_at, device, payload)
+        .expect("valid envelope")
 }
 
 #[test]
@@ -127,6 +137,7 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
         // Invalid event (missing tool result) must be rejected without touching DB.
         let invalid = EventEnvelope {
             event_id: Uuid::now_v7(),
+            character_id: "cloudra".into(),
             occurred_at: 300,
             source_device_id: "mac".into(),
             payload: EventPayload::AgentStepCompleted {
@@ -148,14 +159,15 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
 
     // Reopen from disk and verify exact fold state and experience stream.
     let reopened = SqliteStore::open_in_data_dir(&paths).expect("reopen store");
-    let events = reopened.load_for_fold().expect("load_for_fold");
+    let events = reopened.load_for_fold("cloudra").expect("load_for_fold");
     assert_eq!(events, vec![e_exp.clone(), e_input.clone()]);
+    assert!(reopened.load_for_fold("other-character").unwrap().is_empty());
 
-    let state = CoreState::fold(&events);
+    let state = CoreState::fold("cloudra", &events);
     assert_eq!(state.resolve_target_experience(), Some(exp_id));
 
     let stream = reopened
-        .load_experience_stream(exp_id)
+        .load_experience_stream("cloudra", exp_id)
         .expect("load stream");
     assert_eq!(stream, vec![e_input]);
 }
@@ -210,6 +222,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
     // A batch containing an invalid remote event must roll back completely.
     let bad_remote = EventEnvelope {
         event_id: Uuid::now_v7(),
+        character_id: "cloudra".into(),
         occurred_at: 180,
         source_device_id: "".into(), // invalid empty device id
         payload: EventPayload::MemoryUpdated {
@@ -265,13 +278,13 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
     assert_eq!(store.get_cursor(SyncChannel::Stream).unwrap(), 0);
 
     // Fold order: synced (cloud_seq 10, 11) first, then pending; rejected excluded.
-    let loaded = store.load_for_fold().unwrap();
+    let loaded = store.load_for_fold("cloudra").unwrap();
     assert_eq!(
         loaded,
         vec![e_local_acked, e_remote_recent, e_local_still_pending]
     );
 
-    let state = CoreState::fold(&loaded);
+    let state = CoreState::fold("cloudra", &loaded);
     assert_eq!(
         state.memory(MemoryLayer::UserRecent).content,
         "authoritative cloud recent"
@@ -326,15 +339,15 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
     assert_eq!(restored.get_cursor(SyncChannel::Priority).unwrap(), 42);
     assert_eq!(restored.get_cursor(SyncChannel::Stream).unwrap(), 0);
     assert_eq!(
-        CoreState::fold(&restored.load_for_fold().unwrap()),
-        CoreState::fold(&store.load_for_fold().unwrap())
+        CoreState::fold("cloudra", &restored.load_for_fold("cloudra").unwrap()),
+        CoreState::fold("cloudra", &store.load_for_fold("cloudra").unwrap())
     );
     assert_eq!(
         restored.list_pending(SyncChannel::Stream, 10).unwrap().len(),
         1
     );
     assert_eq!(
-        restored.load_experience_stream(exp_id).unwrap(),
+        restored.load_experience_stream("cloudra", exp_id).unwrap(),
         vec![e_pending]
     );
 }
@@ -348,7 +361,8 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
 
     let exp_id = Uuid::now_v7();
     handle
-        .append_local(env(
+        .append_local(env_for(
+            "alpha",
             1,
             "mac",
             EventPayload::ExperienceCreated {
@@ -363,7 +377,8 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
     for i in 0..16 {
         let h = handle.clone();
         tasks.push(tokio::spawn(async move {
-            h.append_local(env(
+            h.append_local(env_for(
+                "alpha",
                 100 + i,
                 "mac",
                 EventPayload::InputRecorded {
@@ -385,8 +400,15 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
     }
 
     let stream = handle
-        .load_experience_stream(exp_id)
+        .load_experience_stream("alpha", exp_id)
         .await
         .expect("load stream");
     assert_eq!(stream.len(), 16);
+    assert!(
+        handle
+            .load_experience_stream("beta", exp_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
