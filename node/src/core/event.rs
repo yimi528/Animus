@@ -1,0 +1,314 @@
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Immutable event envelope. Sync metadata such as `cloud_seq` lives in
+/// `storage` wrappers so core logic and LLM prompts never observe it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    pub event_id: Uuid,
+    pub occurred_at: i64,
+    pub source_device_id: String,
+    pub payload: EventPayload,
+}
+
+impl EventEnvelope {
+    pub fn new(
+        event_id: Uuid,
+        occurred_at: i64,
+        source_device_id: impl Into<String>,
+        payload: EventPayload,
+    ) -> Result<Self, CoreError> {
+        let envelope = Self {
+            event_id,
+            occurred_at,
+            source_device_id: source_device_id.into(),
+            payload,
+        };
+        envelope.validate()?;
+        Ok(envelope)
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.source_device_id.trim().is_empty() {
+            return Err(CoreError::EmptyField("source_device_id"));
+        }
+        self.payload.validate()
+    }
+}
+
+/// Three global memory layers ordered from slowest decay (most cache-stable)
+/// to fastest decay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLayer {
+    SelfIdentity,
+    UserLongTerm,
+    UserRecent,
+}
+
+impl MemoryLayer {
+    pub const ALL: [MemoryLayer; 3] = [
+        MemoryLayer::SelfIdentity,
+        MemoryLayer::UserLongTerm,
+        MemoryLayer::UserRecent,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryUpdateSource {
+    Manual,
+    Dreaming,
+    ConflictFix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperienceStatus {
+    Active,
+    Completed,
+}
+
+/// Semantic origin of non-model inputs. Mapping to LLM API roles is handled
+/// later by the rendering layer, never stored as raw roles here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOrigin {
+    UserClient,
+    SystemPrompt,
+    PostToolGuidance,
+    ExternalTrigger,
+    SyncDirectoryHint,
+    PeerRelay,
+    RuntimeNotice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelOutputItem {
+    Reasoning {
+        item_id: Option<String>,
+        summary: Vec<String>,
+        encrypted_content: Option<String>,
+    },
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        arguments_json: String,
+    },
+    Message {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallResult {
+    pub call_id: String,
+    pub output: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactTrigger {
+    ContextLimit,
+    Manual,
+}
+
+/// Pointer to external context (skill, file, prior experience, etc.) that was
+/// loaded before compaction and may need re-reading when resuming work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactReference {
+    pub kind: String,
+    pub target: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncChannel {
+    Priority,
+    Stream,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventPayload {
+    MemoryUpdated {
+        layer: MemoryLayer,
+        source: MemoryUpdateSource,
+        content: String,
+        base_revision: u64,
+        digested_event_ids: Vec<Uuid>,
+        resolves_conflict_id: Option<Uuid>,
+    },
+    ConflictRecorded {
+        layer: MemoryLayer,
+        rejected_event_id: Uuid,
+        base_revision: u64,
+        cloud_revision: u64,
+        local_content: String,
+    },
+    ExperienceCreated {
+        experience_id: Uuid,
+        title: Option<String>,
+    },
+    ExperienceUpdated {
+        experience_id: Uuid,
+        title: Option<String>,
+        status: Option<ExperienceStatus>,
+    },
+    InputRecorded {
+        experience_id: Uuid,
+        origin: InputOrigin,
+        content: String,
+    },
+    AgentStepCompleted {
+        experience_id: Uuid,
+        model: String,
+        outputs: Vec<ModelOutputItem>,
+        tool_results: Vec<ToolCallResult>,
+    },
+    CompactCheckpoint {
+        experience_id: Uuid,
+        trigger: CompactTrigger,
+        model: String,
+        previous_checkpoint_id: Option<Uuid>,
+        covered_event_ids: Vec<Uuid>,
+        references: Vec<CompactReference>,
+        summary: String,
+    },
+}
+
+impl EventPayload {
+    pub fn agent_step_completed(
+        experience_id: Uuid,
+        model: impl Into<String>,
+        outputs: Vec<ModelOutputItem>,
+        tool_results: Vec<ToolCallResult>,
+    ) -> Result<Self, CoreError> {
+        let payload = Self::AgentStepCompleted {
+            experience_id,
+            model: model.into(),
+            outputs,
+            tool_results,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        match self {
+            EventPayload::AgentStepCompleted {
+                model,
+                outputs,
+                tool_results,
+                ..
+            } => {
+                if model.trim().is_empty() {
+                    return Err(CoreError::EmptyField("model"));
+                }
+                validate_tool_call_pairing(outputs, tool_results)
+            }
+            EventPayload::CompactCheckpoint { model, .. } => {
+                if model.trim().is_empty() {
+                    return Err(CoreError::EmptyField("model"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn sync_channel(&self) -> SyncChannel {
+        match self {
+            EventPayload::MemoryUpdated { .. }
+            | EventPayload::ConflictRecorded { .. }
+            | EventPayload::ExperienceCreated { .. }
+            | EventPayload::ExperienceUpdated { .. } => SyncChannel::Priority,
+            EventPayload::InputRecorded { .. }
+            | EventPayload::AgentStepCompleted { .. }
+            | EventPayload::CompactCheckpoint { .. } => SyncChannel::Stream,
+        }
+    }
+
+    pub fn experience_id(&self) -> Option<Uuid> {
+        match self {
+            EventPayload::MemoryUpdated { .. } | EventPayload::ConflictRecorded { .. } => None,
+            EventPayload::ExperienceCreated { experience_id, .. }
+            | EventPayload::ExperienceUpdated { experience_id, .. }
+            | EventPayload::InputRecorded { experience_id, .. }
+            | EventPayload::AgentStepCompleted { experience_id, .. }
+            | EventPayload::CompactCheckpoint { experience_id, .. } => Some(*experience_id),
+        }
+    }
+}
+
+fn validate_tool_call_pairing(
+    outputs: &[ModelOutputItem],
+    tool_results: &[ToolCallResult],
+) -> Result<(), CoreError> {
+    let mut called_ids = BTreeSet::new();
+    for item in outputs {
+        if let ModelOutputItem::ToolCall { call_id, .. } = item {
+            if call_id.trim().is_empty() {
+                return Err(CoreError::EmptyField("call_id"));
+            }
+            if !called_ids.insert(call_id.as_str()) {
+                return Err(CoreError::DuplicateToolCallId(call_id.clone()));
+            }
+        }
+    }
+
+    let mut result_ids = BTreeSet::new();
+    for result in tool_results {
+        if result.call_id.trim().is_empty() {
+            return Err(CoreError::EmptyField("call_id"));
+        }
+        if !result_ids.insert(result.call_id.as_str()) {
+            return Err(CoreError::DuplicateToolResultId(result.call_id.clone()));
+        }
+        if !called_ids.contains(result.call_id.as_str()) {
+            return Err(CoreError::UnexpectedToolResult(result.call_id.clone()));
+        }
+    }
+
+    for call_id in called_ids {
+        if !result_ids.contains(call_id) {
+            return Err(CoreError::MissingToolResult(call_id.to_string()));
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    EmptyField(&'static str),
+    DuplicateToolCallId(String),
+    DuplicateToolResultId(String),
+    MissingToolResult(String),
+    UnexpectedToolResult(String),
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CoreError::EmptyField(field) => write!(f, "required field `{field}` must not be empty"),
+            CoreError::DuplicateToolCallId(id) => write!(f, "duplicate tool call_id `{id}` in step"),
+            CoreError::DuplicateToolResultId(id) => {
+                write!(f, "duplicate tool result call_id `{id}` in step")
+            }
+            CoreError::MissingToolResult(id) => {
+                write!(f, "tool call `{id}` has no matching tool result")
+            }
+            CoreError::UnexpectedToolResult(id) => {
+                write!(f, "tool result `{id}` does not match any tool call in step")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}

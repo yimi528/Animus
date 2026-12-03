@@ -1,0 +1,323 @@
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::event::{
+    CompactReference, EventEnvelope, EventPayload, ExperienceStatus, InputOrigin, MemoryLayer,
+    ModelOutputItem,
+};
+use super::state::{CheckpointSummary, CoreState, ExperienceSummary};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningSummaryPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+}
+
+impl ReasoningSummaryPart {
+    pub fn summary_text(text: impl Into<String>) -> Self {
+        Self {
+            kind: "summary_text".to_string(),
+            text: text.into(),
+        }
+    }
+}
+
+/// Wire-ready item for stateless OpenAI Responses API (`store: false`) `input`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContextItem {
+    Message {
+        role: ContextRole,
+        content: String,
+    },
+    Reasoning {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        summary: Vec<ReasoningSummaryPart>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+    },
+    FunctionCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    FunctionCallOutput {
+        call_id: String,
+        output: String,
+    },
+}
+
+/// Append-only local working context for a single device.
+/// Prefix order strictly follows the five-layer memory decay gradient:
+/// base instructions -> SelfIdentity -> UserLongTerm -> UserRecent
+/// -> Experience directory -> (optional Compact + uncovered stream) -> append-only tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalContext {
+    items: Vec<ContextItem>,
+    prefix_len: usize,
+    applied_event_ids: BTreeSet<Uuid>,
+}
+
+impl LocalContext {
+    pub fn build_initial<'a>(
+        state: &CoreState,
+        base_instructions: &str,
+        max_experiences: usize,
+        resume_experience_id: Option<Uuid>,
+        experience_stream: impl IntoIterator<Item = &'a EventEnvelope>,
+    ) -> Self {
+        let mut items = Vec::new();
+        let mut applied_event_ids = BTreeSet::new();
+
+        // Stable prefix: system instructions + three memory layers (slowest decay first).
+        let mut system_sections = Vec::new();
+        if !base_instructions.trim().is_empty() {
+            system_sections.push(base_instructions.trim().to_string());
+        }
+
+        for (layer, heading) in [
+            (MemoryLayer::SelfIdentity, "# Self Identity"),
+            (MemoryLayer::UserLongTerm, "# User Long-Term Memory"),
+            (MemoryLayer::UserRecent, "# User Recent Preferences"),
+        ] {
+            let content = state.memory(layer).content.trim();
+            if !content.is_empty() {
+                system_sections.push(format!("{heading}\n{content}"));
+            }
+        }
+
+        if !system_sections.is_empty() {
+            items.push(ContextItem::Message {
+                role: ContextRole::System,
+                content: system_sections.join("\n\n"),
+            });
+        }
+
+        // Layer 4 directory: recent experiences (titles & metadata only, no sync revisions).
+        let directory = format_experience_directory(state, max_experiences);
+        if let Some(dir_text) = directory {
+            items.push(ContextItem::Message {
+                role: ContextRole::User,
+                content: dir_text,
+            });
+        }
+
+        // Optional Layer 5 resume: CompactCheckpoint (with references reminder) + uncovered stream.
+        if let Some(exp_id) = resume_experience_id {
+            let mut covered_ids = BTreeSet::new();
+            if let Some(exp) = state.experiences.get(&exp_id)
+                && let Some(checkpoint) = &exp.latest_checkpoint
+            {
+                items.push(ContextItem::Message {
+                    role: ContextRole::User,
+                    content: format_checkpoint(checkpoint),
+                });
+                covered_ids = checkpoint.covered_event_ids.clone();
+                applied_event_ids.insert(checkpoint.checkpoint_event_id);
+                applied_event_ids.extend(covered_ids.iter().copied());
+            }
+
+            for event in experience_stream {
+                if event.payload.experience_id() != Some(exp_id) {
+                    continue;
+                }
+                if covered_ids.contains(&event.event_id)
+                    || !applied_event_ids.insert(event.event_id)
+                {
+                    continue;
+                }
+                append_payload_items(&mut items, &event.payload);
+            }
+        }
+
+        let prefix_len = items.len();
+        Self {
+            items,
+            prefix_len,
+            applied_event_ids,
+        }
+    }
+
+    pub fn items(&self) -> &[ContextItem] {
+        &self.items
+    }
+
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    /// Appends a new stream event to the tail without mutating any prior item.
+    pub fn append_event(&mut self, event: &EventEnvelope) {
+        if !self.applied_event_ids.insert(event.event_id) {
+            return;
+        }
+        append_payload_items(&mut self.items, &event.payload);
+    }
+
+    /// Appends a lightweight cross-device directory update hint at the tail,
+    /// preserving the existing prefix for Prefix Cache hits.
+    pub fn append_directory_hint(&mut self, summary: &ExperienceSummary) {
+        let title = summary.title.as_deref().unwrap_or("(untitled)");
+        let status = format_status(summary.status);
+        self.items.push(ContextItem::Message {
+            role: ContextRole::User,
+            content: format!(
+                "[sync_directory_hint] Experience {} ({title}, {status}) was updated on device {}. Call experience.open if you need its latest stream.",
+                summary.experience_id, summary.source_device_id
+            ),
+        });
+    }
+}
+
+fn append_payload_items(items: &mut Vec<ContextItem>, payload: &EventPayload) {
+    match payload {
+        EventPayload::InputRecorded {
+            origin, content, ..
+        } => {
+            items.push(ContextItem::Message {
+                role: ContextRole::User,
+                content: format_input(*origin, content),
+            });
+        }
+        EventPayload::AgentStepCompleted {
+            outputs,
+            tool_results,
+            ..
+        } => {
+            for output in outputs {
+                match output {
+                    ModelOutputItem::Reasoning {
+                        item_id,
+                        summary,
+                        encrypted_content,
+                    } => {
+                        items.push(ContextItem::Reasoning {
+                            id: item_id.clone(),
+                            summary: summary
+                                .iter()
+                                .map(|s| ReasoningSummaryPart::summary_text(s.clone()))
+                                .collect(),
+                            encrypted_content: encrypted_content.clone(),
+                        });
+                    }
+                    ModelOutputItem::ToolCall {
+                        call_id,
+                        tool_name,
+                        arguments_json,
+                    } => {
+                        items.push(ContextItem::FunctionCall {
+                            call_id: call_id.clone(),
+                            name: tool_name.clone(),
+                            arguments: arguments_json.clone(),
+                        });
+                    }
+                    ModelOutputItem::Message { text } => {
+                        items.push(ContextItem::Message {
+                            role: ContextRole::Assistant,
+                            content: text.clone(),
+                        });
+                    }
+                }
+            }
+
+            for result in tool_results {
+                let output = if result.is_error {
+                    format!("[tool_error] {}", result.output)
+                } else {
+                    result.output.clone()
+                };
+                items.push(ContextItem::FunctionCallOutput {
+                    call_id: result.call_id.clone(),
+                    output,
+                });
+            }
+        }
+        // Directory/Memory/Conflict/Compact events do not inject raw stream messages directly.
+        EventPayload::MemoryUpdated { .. }
+        | EventPayload::ConflictRecorded { .. }
+        | EventPayload::ExperienceCreated { .. }
+        | EventPayload::ExperienceUpdated { .. }
+        | EventPayload::CompactCheckpoint { .. } => {}
+    }
+}
+
+fn format_input(origin: InputOrigin, content: &str) -> String {
+    match origin {
+        InputOrigin::UserClient => content.to_string(),
+        InputOrigin::SystemPrompt => format!("[system_prompt]\n{content}"),
+        InputOrigin::PostToolGuidance => format!("[post_tool_guidance]\n{content}"),
+        InputOrigin::ExternalTrigger => format!("[external_trigger]\n{content}"),
+        InputOrigin::SyncDirectoryHint => format!("[sync_directory_hint]\n{content}"),
+        InputOrigin::PeerRelay => format!("[peer_relay]\n{content}"),
+        InputOrigin::RuntimeNotice => format!("[runtime_notice]\n{content}"),
+    }
+}
+
+fn format_experience_directory(state: &CoreState, max_experiences: usize) -> Option<String> {
+    if state.experiences.is_empty() || max_experiences == 0 {
+        return None;
+    }
+
+    let mut recent: Vec<&ExperienceSummary> = state.experiences.values().collect();
+    recent.sort_by(|a, b| {
+        b.last_active_at
+            .cmp(&a.last_active_at)
+            .then_with(|| b.experience_id.cmp(&a.experience_id))
+    });
+    recent.truncate(max_experiences);
+
+    let mut lines = vec!["[experience_directory] Recent experiences (use experience.open to inspect details):".to_string()];
+    for exp in recent {
+        let title = exp.title.as_deref().unwrap_or("(untitled)");
+        lines.push(format!(
+            "- {} | {} | {} | device={}",
+            exp.experience_id,
+            title,
+            format_status(exp.status),
+            exp.source_device_id
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+fn format_checkpoint(checkpoint: &CheckpointSummary) -> String {
+    let mut sections = vec![format!("[compact_checkpoint]\n{}", checkpoint.summary)];
+    if !checkpoint.references.is_empty() {
+        let mut ref_lines = vec![
+            "[prior_references] The following references were loaded before compaction. If any of them is relevant to your current action, re-read it:".to_string(),
+        ];
+        for r in &checkpoint.references {
+            ref_lines.push(format_reference(r));
+        }
+        sections.push(ref_lines.join("\n"));
+    }
+    sections.join("\n\n")
+}
+
+fn format_reference(reference: &CompactReference) -> String {
+    match &reference.note {
+        Some(note) if !note.trim().is_empty() => {
+            format!("- [{}] {} ({})", reference.kind, reference.target, note.trim())
+        }
+        _ => format!("- [{}] {}", reference.kind, reference.target),
+    }
+}
+
+fn format_status(status: ExperienceStatus) -> &'static str {
+    match status {
+        ExperienceStatus::Active => "active",
+        ExperienceStatus::Completed => "completed",
+    }
+}

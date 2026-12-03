@@ -1,0 +1,423 @@
+use animus_node::core::{
+    CompactReference, CompactTrigger, ContextItem, ContextRole, CoreError, CoreState,
+    EventEnvelope, EventPayload, ExperienceStatus, InputOrigin, LocalContext, MemoryLayer,
+    MemoryUpdateSource, ModelOutputItem, SyncChannel, ToolCallResult,
+};
+use uuid::Uuid;
+
+fn env(occurred_at: i64, device: &str, payload: EventPayload) -> EventEnvelope {
+    EventEnvelope::new(Uuid::now_v7(), occurred_at, device, payload).expect("valid envelope")
+}
+
+#[test]
+fn agent_step_pairing_invariant_blocks_invalid_steps() {
+    let exp_id = Uuid::now_v7();
+
+    let missing_result = EventPayload::agent_step_completed(
+        exp_id,
+        "gpt-5",
+        vec![
+            ModelOutputItem::Reasoning {
+                item_id: Some("rs_1".into()),
+                summary: vec!["Need to inspect file".into()],
+                encrypted_content: Some("enc_blob".into()),
+            },
+            ModelOutputItem::ToolCall {
+                call_id: "call_1".into(),
+                tool_name: "read_file".into(),
+                arguments_json: r#"{"path":"AGENTS.md"}"#.into(),
+            },
+        ],
+        vec![],
+    );
+    assert_eq!(
+        missing_result,
+        Err(CoreError::MissingToolResult("call_1".into()))
+    );
+
+    let extra_result = EventPayload::agent_step_completed(
+        exp_id,
+        "gpt-5",
+        vec![ModelOutputItem::Message {
+            text: "done".into(),
+        }],
+        vec![ToolCallResult {
+            call_id: "call_ghost".into(),
+            output: "oops".into(),
+            is_error: false,
+        }],
+    );
+    assert_eq!(
+        extra_result,
+        Err(CoreError::UnexpectedToolResult("call_ghost".into()))
+    );
+
+    let duplicate_call = EventPayload::agent_step_completed(
+        exp_id,
+        "gpt-5",
+        vec![
+            ModelOutputItem::ToolCall {
+                call_id: "call_dup".into(),
+                tool_name: "t1".into(),
+                arguments_json: "{}".into(),
+            },
+            ModelOutputItem::ToolCall {
+                call_id: "call_dup".into(),
+                tool_name: "t2".into(),
+                arguments_json: "{}".into(),
+            },
+        ],
+        vec![ToolCallResult {
+            call_id: "call_dup".into(),
+            output: "ok".into(),
+            is_error: false,
+        }],
+    );
+    assert_eq!(
+        duplicate_call,
+        Err(CoreError::DuplicateToolCallId("call_dup".into()))
+    );
+
+    let valid = EventPayload::agent_step_completed(
+        exp_id,
+        "gpt-5",
+        vec![
+            ModelOutputItem::Reasoning {
+                item_id: Some("rs_2".into()),
+                summary: vec!["Checking status".into()],
+                encrypted_content: Some("enc_2".into()),
+            },
+            ModelOutputItem::ToolCall {
+                call_id: "call_ok".into(),
+                tool_name: "experience.open".into(),
+                arguments_json: r#"{"id":"e1"}"#.into(),
+            },
+        ],
+        vec![ToolCallResult {
+            call_id: "call_ok".into(),
+            output: "loaded".into(),
+            is_error: false,
+        }],
+    );
+    assert!(valid.is_ok());
+    assert_eq!(valid.unwrap().sync_channel(), SyncChannel::Stream);
+}
+
+#[test]
+fn memory_layers_have_independent_revisions_and_conflict_resolution() {
+    let e_self = env(
+        100,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::SelfIdentity,
+            source: MemoryUpdateSource::Manual,
+            content: "I am Animus.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let e_recent_1 = env(
+        200,
+        "vps",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserRecent,
+            source: MemoryUpdateSource::Dreaming,
+            content: "Learning Rust.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![Uuid::now_v7()],
+            resolves_conflict_id: None,
+        },
+    );
+    let rejected_id = Uuid::now_v7();
+    let e_conflict = env(
+        250,
+        "mac",
+        EventPayload::ConflictRecorded {
+            layer: MemoryLayer::UserRecent,
+            rejected_event_id: rejected_id,
+            base_revision: 0,
+            cloud_revision: 1,
+            local_content: "Building Animus core.".into(),
+        },
+    );
+    let stale_fix = env(
+        260,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserRecent,
+            source: MemoryUpdateSource::ConflictFix,
+            content: "stale attempt".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: Some(e_conflict.event_id),
+        },
+    );
+    let valid_fix = env(
+        300,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserRecent,
+            source: MemoryUpdateSource::ConflictFix,
+            content: "Learning Rust and building Animus core.".into(),
+            base_revision: 1,
+            digested_event_ids: vec![],
+            resolves_conflict_id: Some(e_conflict.event_id),
+        },
+    );
+
+    let state = CoreState::fold([&e_self, &e_recent_1, &e_conflict, &stale_fix]);
+    assert_eq!(state.memory(MemoryLayer::SelfIdentity).revision, 1);
+    assert_eq!(state.memory(MemoryLayer::UserLongTerm).revision, 0);
+    assert_eq!(state.memory(MemoryLayer::UserRecent).revision, 1);
+    assert_eq!(state.open_conflicts.len(), 1);
+    assert!(state.open_conflicts.contains_key(&e_conflict.event_id));
+
+    let resolved = state.apply(&valid_fix);
+    assert_eq!(resolved.memory(MemoryLayer::UserRecent).revision, 2);
+    assert_eq!(
+        resolved.memory(MemoryLayer::UserRecent).content,
+        "Learning Rust and building Animus core."
+    );
+    assert!(resolved.open_conflicts.is_empty());
+}
+
+#[test]
+fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
+    let exp_id = Uuid::now_v7();
+    let e1 = env(
+        100,
+        "mac",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: None,
+        },
+    );
+    let e2 = env(
+        200,
+        "mac",
+        EventPayload::ExperienceUpdated {
+            experience_id: exp_id,
+            title: Some("Design core events".into()),
+            status: None,
+        },
+    );
+    let e3 = env(
+        300,
+        "pc",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserLongTerm,
+            source: MemoryUpdateSource::Dreaming,
+            content: "Computational chemistry researcher.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![e1.event_id],
+            resolves_conflict_id: None,
+        },
+    );
+
+    let full = CoreState::fold([&e1, &e2, &e3, &e2, &e3]);
+    let incremental = CoreState::new()
+        .apply(&e1)
+        .apply(&e2)
+        .apply(&e3)
+        .apply(&e1);
+
+    assert_eq!(full, incremental);
+    assert_eq!(full.memory(MemoryLayer::UserLongTerm).revision, 1);
+    assert_eq!(full.resolve_target_experience(), Some(exp_id));
+
+    // Closing the active experience makes resolve_target_experience return None.
+    let e4 = env(
+        400,
+        "pc",
+        EventPayload::ExperienceUpdated {
+            experience_id: exp_id,
+            title: None,
+            status: Some(ExperienceStatus::Completed),
+        },
+    );
+    let after_close = full.apply(&e4);
+    assert_eq!(after_close.resolve_target_experience(), None);
+}
+
+#[test]
+fn fold_builds_valid_append_only_responses_context_with_compact_references() {
+    let exp_id = Uuid::now_v7();
+    let e_self = env(
+        10,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::SelfIdentity,
+            source: MemoryUpdateSource::Manual,
+            content: "Calm, direct personal agent.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let e_long = env(
+        20,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserLongTerm,
+            source: MemoryUpdateSource::Manual,
+            content: "Prefers minimal, principled systems.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let e_recent = env(
+        30,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserRecent,
+            source: MemoryUpdateSource::Dreaming,
+            content: "Implementing Animus core in Rust.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let e_exp = env(
+        40,
+        "mac",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: Some("Core event fold".into()),
+        },
+    );
+    let e_old_input = env(
+        50,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "OLD_COVERED_MESSAGE_SHOULD_NOT_REPEAT".into(),
+        },
+    );
+    let e_compact = env(
+        60,
+        "mac",
+        EventPayload::CompactCheckpoint {
+            experience_id: exp_id,
+            trigger: CompactTrigger::ContextLimit,
+            model: "gpt-5".into(),
+            previous_checkpoint_id: None,
+            covered_event_ids: vec![e_old_input.event_id],
+            references: vec![
+                CompactReference {
+                    kind: "skill".into(),
+                    target: "superpowers:tdd".into(),
+                    note: Some("write failing test first".into()),
+                },
+                CompactReference {
+                    kind: "file".into(),
+                    target: "AGENTS.md".into(),
+                    note: None,
+                },
+            ],
+            summary: "Goal: implement core event model and fold.".into(),
+        },
+    );
+    let e_new_input = env(
+        70,
+        "pc",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "Build the context from folded state.".into(),
+        },
+    );
+    let e_step = env(
+        80,
+        "pc",
+        EventPayload::agent_step_completed(
+            exp_id,
+            "gpt-5",
+            vec![
+                ModelOutputItem::Reasoning {
+                    item_id: Some("rs_100".into()),
+                    summary: vec!["Check experience stream".into()],
+                    encrypted_content: Some("enc_payload_xyz".into()),
+                },
+                ModelOutputItem::ToolCall {
+                    call_id: "call_100".into(),
+                    tool_name: "experience.list".into(),
+                    arguments_json: r#"{"limit":5}"#.into(),
+                },
+            ],
+            vec![ToolCallResult {
+                call_id: "call_100".into(),
+                output: r#"["Core event fold"]"#.into(),
+                is_error: false,
+            }],
+        )
+        .expect("valid step"),
+    );
+
+    let all_events = [
+        &e_self,
+        &e_long,
+        &e_recent,
+        &e_exp,
+        &e_old_input,
+        &e_compact,
+        &e_new_input,
+        &e_step,
+    ];
+    let state = CoreState::fold(all_events);
+
+    let mut ctx = LocalContext::build_initial(
+        &state,
+        "Follow Animus invariants.",
+        10,
+        Some(exp_id),
+        all_events,
+    );
+
+    // Verify wire JSON format, layer ordering, no covered message duplication, and no sync metadata leak.
+    let wire_json = serde_json::to_string_pretty(ctx.items()).expect("serialize responses input");
+    assert!(!wire_json.contains("OLD_COVERED_MESSAGE_SHOULD_NOT_REPEAT"));
+    assert!(!wire_json.contains("base_revision"));
+    assert!(!wire_json.contains("cloud_seq"));
+    assert!(wire_json.contains("[prior_references]"));
+    assert!(wire_json.contains("[skill] superpowers:tdd (write failing test first)"));
+    assert!(wire_json.contains("[file] AGENTS.md"));
+    assert!(wire_json.contains(r#""type": "reasoning""#));
+    assert!(wire_json.contains(r#""encrypted_content": "enc_payload_xyz""#));
+    assert!(wire_json.contains(r#""type": "function_call""#));
+    assert!(wire_json.contains(r#""type": "function_call_output""#));
+
+    // Verify 5-layer prefix ordering inside system message.
+    match &ctx.items()[0] {
+        ContextItem::Message {
+            role: ContextRole::System,
+            content,
+        } => {
+            let i_base = content.find("Follow Animus invariants.").unwrap();
+            let i_self = content.find("# Self Identity").unwrap();
+            let i_long = content.find("# User Long-Term Memory").unwrap();
+            let i_recent = content.find("# User Recent Preferences").unwrap();
+            assert!(i_base < i_self && i_self < i_long && i_long < i_recent);
+        }
+        other => panic!("expected system prefix message, got {other:?}"),
+    }
+
+    // Verify append-only Prefix Cache guarantee: appending guidance & directory hint never mutates prefix.
+    let prefix_snapshot = ctx.items()[..ctx.prefix_len()].to_vec();
+    let e_guidance = env(
+        90,
+        "pc",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::PostToolGuidance,
+            content: "Proceed to answer concisely.".into(),
+        },
+    );
+    ctx.append_event(&e_guidance);
+    ctx.append_directory_hint(state.experiences.get(&exp_id).unwrap());
+
+    assert_eq!(ctx.items()[..prefix_snapshot.len()], prefix_snapshot[..]);
+    assert_eq!(ctx.items().len(), prefix_snapshot.len() + 2);
+}
