@@ -1,0 +1,340 @@
+use std::fs;
+use std::path::PathBuf;
+
+use animus_node::core::{
+    CoreState, EventEnvelope, EventPayload, InputOrigin, MemoryLayer, MemoryUpdateSource,
+    ModelOutputItem, SyncChannel,
+};
+use animus_node::storage::{
+    AppendOutcome, DataPaths, SqliteStore, StorageError, SyncBatch, SyncedAck,
+    resolve_root_from_env,
+};
+use uuid::Uuid;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("animus-{prefix}-{}", Uuid::now_v7()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn env(occurred_at: i64, device: &str, payload: EventPayload) -> EventEnvelope {
+    EventEnvelope::new(Uuid::now_v7(), occurred_at, device, payload).expect("valid envelope")
+}
+
+#[test]
+fn data_paths_resolution_priority() {
+    let explicit = resolve_root_from_env(
+        Some(PathBuf::from("/custom/animus")),
+        Some(PathBuf::from("/xdg")),
+        Some(PathBuf::from("/home/u")),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(explicit, PathBuf::from("/custom/animus"));
+
+    let xdg = resolve_root_from_env(
+        None,
+        Some(PathBuf::from("/xdg")),
+        Some(PathBuf::from("/home/u")),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(xdg, PathBuf::from("/xdg/animus"));
+
+    let unix_default = resolve_root_from_env(
+        None,
+        None,
+        Some(PathBuf::from("/Users/alice")),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        unix_default,
+        PathBuf::from("/Users/alice/.local/share/animus")
+    );
+
+    let win_default = resolve_root_from_env(
+        None,
+        None,
+        None,
+        Some(PathBuf::from("C:\\Users\\alice\\AppData\\Local")),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        win_default,
+        PathBuf::from("C:\\Users\\alice\\AppData\\Local").join("animus")
+    );
+}
+
+#[test]
+fn local_append_is_idempotent_validates_and_survives_reopen() {
+    let dir = TempDir::new("reopen");
+    let paths = DataPaths::from_root(&dir.path);
+
+    let exp_id = Uuid::now_v7();
+    let e_exp = env(
+        100,
+        "mac",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: Some("SQLite test".into()),
+        },
+    );
+    let e_input = env(
+        200,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "hello sqlite".into(),
+        },
+    );
+
+    {
+        let mut store = SqliteStore::open_in_data_dir(&paths).expect("open store");
+        assert!(paths.blobs_dir.is_dir());
+        assert!(paths.backups_dir.is_dir());
+
+        assert!(matches!(
+            store.append_local(&e_exp).unwrap(),
+            AppendOutcome::Inserted { .. }
+        ));
+        assert_eq!(
+            store.append_local(&e_exp).unwrap(),
+            AppendOutcome::AlreadyExists
+        );
+        assert!(matches!(
+            store.append_local(&e_input).unwrap(),
+            AppendOutcome::Inserted { .. }
+        ));
+
+        // Invalid event (missing tool result) must be rejected without touching DB.
+        let invalid = EventEnvelope {
+            event_id: Uuid::now_v7(),
+            occurred_at: 300,
+            source_device_id: "mac".into(),
+            payload: EventPayload::AgentStepCompleted {
+                experience_id: exp_id,
+                model: "gpt-5".into(),
+                outputs: vec![ModelOutputItem::ToolCall {
+                    call_id: "missing_call".into(),
+                    tool_name: "read".into(),
+                    arguments_json: "{}".into(),
+                }],
+                tool_results: vec![],
+            },
+        };
+        assert!(matches!(
+            store.append_local(&invalid),
+            Err(StorageError::Core(_))
+        ));
+    }
+
+    // Reopen from disk and verify exact fold state and experience stream.
+    let reopened = SqliteStore::open_in_data_dir(&paths).expect("reopen store");
+    let events = reopened.load_for_fold().expect("load_for_fold");
+    assert_eq!(events, vec![e_exp.clone(), e_input.clone()]);
+
+    let state = CoreState::fold(&events);
+    assert_eq!(state.resolve_target_experience(), Some(exp_id));
+
+    let stream = reopened
+        .load_experience_stream(exp_id)
+        .expect("load stream");
+    assert_eq!(stream, vec![e_input]);
+}
+
+#[test]
+fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pending() {
+    let dir = TempDir::new("sync");
+    let paths = DataPaths::from_root(&dir.path);
+    let mut store = SqliteStore::open_in_data_dir(&paths).expect("open store");
+
+    let e_local_acked = env(
+        100,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::SelfIdentity,
+            source: MemoryUpdateSource::Manual,
+            content: "I am Animus.".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let e_local_rejected = env(
+        150,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserRecent,
+            source: MemoryUpdateSource::Dreaming,
+            content: "stale local recent".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let e_local_still_pending = env(
+        200,
+        "mac",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserLongTerm,
+            source: MemoryUpdateSource::Manual,
+            content: "local pending long term".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+
+    store.append_local(&e_local_acked).unwrap();
+    store.append_local(&e_local_rejected).unwrap();
+    store.append_local(&e_local_still_pending).unwrap();
+
+    // A batch containing an invalid remote event must roll back completely.
+    let bad_remote = EventEnvelope {
+        event_id: Uuid::now_v7(),
+        occurred_at: 180,
+        source_device_id: "".into(), // invalid empty device id
+        payload: EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserRecent,
+            source: MemoryUpdateSource::Dreaming,
+            content: "bad".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    };
+    let bad_batch = SyncBatch {
+        channel: SyncChannel::Priority,
+        acked: vec![SyncedAck {
+            event_id: e_local_acked.event_id,
+            cloud_seq: 10,
+        }],
+        rejected_event_ids: vec![e_local_rejected.event_id],
+        remote_events: vec![(11, bad_remote)],
+        new_cursor: Some(11),
+    };
+    assert!(store.apply_sync_batch(&bad_batch).is_err());
+    assert_eq!(store.get_cursor(SyncChannel::Priority).unwrap(), 0);
+    assert_eq!(store.list_pending(SyncChannel::Priority, 10).unwrap().len(), 3);
+
+    // Valid batch succeeds atomically.
+    let e_remote_recent = env(
+        120,
+        "vps",
+        EventPayload::MemoryUpdated {
+            layer: MemoryLayer::UserRecent,
+            source: MemoryUpdateSource::Dreaming,
+            content: "authoritative cloud recent".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    );
+    let good_batch = SyncBatch {
+        channel: SyncChannel::Priority,
+        acked: vec![SyncedAck {
+            event_id: e_local_acked.event_id,
+            cloud_seq: 10,
+        }],
+        rejected_event_ids: vec![e_local_rejected.event_id],
+        remote_events: vec![(11, e_remote_recent.clone())],
+        new_cursor: Some(11),
+    };
+    store.apply_sync_batch(&good_batch).unwrap();
+
+    // Priority cursor advanced; Stream cursor untouched.
+    assert_eq!(store.get_cursor(SyncChannel::Priority).unwrap(), 11);
+    assert_eq!(store.get_cursor(SyncChannel::Stream).unwrap(), 0);
+
+    // Fold order: synced (cloud_seq 10, 11) first, then pending; rejected excluded.
+    let loaded = store.load_for_fold().unwrap();
+    assert_eq!(
+        loaded,
+        vec![e_local_acked, e_remote_recent, e_local_still_pending]
+    );
+
+    let state = CoreState::fold(&loaded);
+    assert_eq!(
+        state.memory(MemoryLayer::UserRecent).content,
+        "authoritative cloud recent"
+    );
+    assert_eq!(
+        state.memory(MemoryLayer::UserLongTerm).content,
+        "local pending long term"
+    );
+}
+
+#[test]
+fn online_backup_restores_synced_pending_and_cursors_identically() {
+    let dir = TempDir::new("backup");
+    let paths = DataPaths::from_root(&dir.path);
+    let mut store = SqliteStore::open_in_data_dir(&paths).expect("open store");
+
+    let exp_id = Uuid::now_v7();
+    let e_synced = env(
+        10,
+        "vps",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: Some("Backup check".into()),
+        },
+    );
+    let e_pending = env(
+        20,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "pending message included in backup".into(),
+        },
+    );
+
+    store
+        .apply_sync_batch(&SyncBatch {
+            channel: SyncChannel::Priority,
+            acked: vec![],
+            rejected_event_ids: vec![],
+            remote_events: vec![(42, e_synced)],
+            new_cursor: Some(42),
+        })
+        .unwrap();
+    store.append_local(&e_pending).unwrap();
+
+    let backup_path = paths.backups_dir.join("snapshot-001.db");
+    store.backup_to(&backup_path).expect("create online backup");
+    assert!(backup_path.is_file());
+
+    let restored = SqliteStore::open(&backup_path).expect("open backup as fresh store");
+    assert_eq!(restored.get_cursor(SyncChannel::Priority).unwrap(), 42);
+    assert_eq!(restored.get_cursor(SyncChannel::Stream).unwrap(), 0);
+    assert_eq!(
+        CoreState::fold(&restored.load_for_fold().unwrap()),
+        CoreState::fold(&store.load_for_fold().unwrap())
+    );
+    assert_eq!(
+        restored.list_pending(SyncChannel::Stream, 10).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        restored.load_experience_stream(exp_id).unwrap(),
+        vec![e_pending]
+    );
+}

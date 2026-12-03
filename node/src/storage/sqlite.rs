@@ -1,0 +1,280 @@
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use uuid::Uuid;
+
+use crate::core::{EventEnvelope, EventPayload, SyncChannel};
+
+use super::backup::backup_connection_to;
+use super::paths::DataPaths;
+use super::schema::{configure_connection, init_schema};
+use super::types::{
+    AppendOutcome, StorageError, StoredEvent, SyncBatch, SyncState, channel_as_str,
+};
+
+/// Single-writer local SQLite ledger. Wrap in `Mutex` + `spawn_blocking`
+/// from async callers so write transactions never contend.
+pub struct SqliteStore {
+    conn: Connection,
+}
+
+impl SqliteStore {
+    pub fn open_in_data_dir(paths: &DataPaths) -> Result<Self, StorageError> {
+        paths.ensure_dirs()?;
+        Self::open(&paths.ledger_db)
+    }
+
+    pub fn open(db_path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let conn = Connection::open(db_path)?;
+        configure_connection(&conn)?;
+        init_schema(&conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn append_local(&mut self, event: &EventEnvelope) -> Result<AppendOutcome, StorageError> {
+        event.validate()?;
+
+        let channel = channel_as_str(event.payload.sync_channel());
+        let experience_id = event.payload.experience_id().map(|id| id.to_string());
+        let payload_json = serde_json::to_string(&event.payload)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO events (
+                event_id, channel, experience_id, occurred_at,
+                source_device_id, payload_json, cloud_seq, sync_state
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            params![
+                event.event_id.to_string(),
+                channel,
+                experience_id,
+                event.occurred_at,
+                event.source_device_id,
+                payload_json,
+                SyncState::Pending.as_str(),
+            ],
+        )?;
+
+        let outcome = if inserted == 0 {
+            AppendOutcome::AlreadyExists
+        } else {
+            AppendOutcome::Inserted {
+                local_seq: tx.last_insert_rowid(),
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn apply_sync_batch(&mut self, batch: &SyncBatch) -> Result<(), StorageError> {
+        for (_, event) in &batch.remote_events {
+            event.validate()?;
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        for ack in &batch.acked {
+            let cloud_seq = to_sqlite_seq(ack.cloud_seq)?;
+            tx.execute(
+                "UPDATE events SET cloud_seq = ?1, sync_state = ?2 WHERE event_id = ?3",
+                params![
+                    cloud_seq,
+                    SyncState::Synced.as_str(),
+                    ack.event_id.to_string()
+                ],
+            )?;
+        }
+
+        for rejected_id in &batch.rejected_event_ids {
+            tx.execute(
+                "UPDATE events SET sync_state = ?1 WHERE event_id = ?2 AND sync_state = ?3",
+                params![
+                    SyncState::Rejected.as_str(),
+                    rejected_id.to_string(),
+                    SyncState::Pending.as_str(),
+                ],
+            )?;
+        }
+
+        for (cloud_seq, event) in &batch.remote_events {
+            let seq = to_sqlite_seq(*cloud_seq)?;
+            let channel = channel_as_str(event.payload.sync_channel());
+            let experience_id = event.payload.experience_id().map(|id| id.to_string());
+            let payload_json = serde_json::to_string(&event.payload)?;
+
+            tx.execute(
+                "INSERT INTO events (
+                    event_id, channel, experience_id, occurred_at,
+                    source_device_id, payload_json, cloud_seq, sync_state
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(event_id) DO UPDATE SET
+                    cloud_seq = excluded.cloud_seq,
+                    sync_state = excluded.sync_state",
+                params![
+                    event.event_id.to_string(),
+                    channel,
+                    experience_id,
+                    event.occurred_at,
+                    event.source_device_id,
+                    payload_json,
+                    seq,
+                    SyncState::Synced.as_str(),
+                ],
+            )?;
+        }
+
+        if let Some(new_cursor) = batch.new_cursor {
+            let cursor_i64 = to_sqlite_seq(new_cursor)?;
+            tx.execute(
+                "INSERT INTO sync_cursors (channel, last_cloud_seq)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(channel) DO UPDATE SET
+                    last_cloud_seq = MAX(last_cloud_seq, excluded.last_cloud_seq)",
+                params![channel_as_str(batch.channel), cursor_i64],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_for_fold(&self) -> Result<Vec<EventEnvelope>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_seq, event_id, occurred_at, source_device_id,
+                    payload_json, cloud_seq, sync_state
+             FROM events
+             WHERE sync_state != 'rejected'
+             ORDER BY
+                 CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
+                 cloud_seq ASC,
+                 local_seq ASC",
+        )?;
+
+        let rows = stmt.query_map([], map_stored_event)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??.envelope);
+        }
+        Ok(out)
+    }
+
+    pub fn load_experience_stream(
+        &self,
+        experience_id: Uuid,
+    ) -> Result<Vec<EventEnvelope>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_seq, event_id, occurred_at, source_device_id,
+                    payload_json, cloud_seq, sync_state
+             FROM events
+             WHERE sync_state != 'rejected'
+               AND channel = 'stream'
+               AND experience_id = ?1
+             ORDER BY
+                 CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
+                 cloud_seq ASC,
+                 local_seq ASC",
+        )?;
+
+        let rows = stmt.query_map(params![experience_id.to_string()], map_stored_event)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??.envelope);
+        }
+        Ok(out)
+    }
+
+    pub fn list_pending(
+        &self,
+        channel: SyncChannel,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT local_seq, event_id, occurred_at, source_device_id,
+                    payload_json, cloud_seq, sync_state
+             FROM events
+             WHERE sync_state = 'pending' AND channel = ?1
+             ORDER BY local_seq ASC
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![channel_as_str(channel), limit_i64], map_stored_event)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {
+        let raw: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT last_cloud_seq FROM sync_cursors WHERE channel = ?1",
+                params![channel_as_str(channel)],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match raw {
+            None => Ok(0),
+            Some(v) => u64::try_from(v)
+                .map_err(|_| StorageError::CorruptData(format!("negative cursor value {v}"))),
+        }
+    }
+
+    pub fn backup_to(&self, dest_path: &Path) -> Result<(), StorageError> {
+        backup_connection_to(&self.conn, dest_path)
+    }
+}
+
+fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {
+    i64::try_from(seq).map_err(|_| StorageError::CorruptData(format!("cloud_seq overflow: {seq}")))
+}
+
+fn map_stored_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredEvent, StorageError>> {
+    let local_seq: i64 = row.get(0)?;
+    let event_id_str: String = row.get(1)?;
+    let occurred_at: i64 = row.get(2)?;
+    let source_device_id: String = row.get(3)?;
+    let payload_json: String = row.get(4)?;
+    let cloud_seq_raw: Option<i64> = row.get(5)?;
+    let sync_state_raw: String = row.get(6)?;
+
+    let parsed = (|| -> Result<StoredEvent, StorageError> {
+        let event_id = Uuid::parse_str(&event_id_str)
+            .map_err(|e| StorageError::CorruptData(format!("invalid event_id: {e}")))?;
+        let payload: EventPayload = serde_json::from_str(&payload_json)?;
+        let cloud_seq = match cloud_seq_raw {
+            None => None,
+            Some(v) => Some(u64::try_from(v).map_err(|_| {
+                StorageError::CorruptData(format!("negative cloud_seq: {v}"))
+            })?),
+        };
+        let sync_state = SyncState::parse(&sync_state_raw)?;
+        Ok(StoredEvent {
+            local_seq,
+            cloud_seq,
+            sync_state,
+            envelope: EventEnvelope {
+                event_id,
+                occurred_at,
+                source_device_id,
+                payload,
+            },
+        })
+    })();
+
+    Ok(parsed)
+}
