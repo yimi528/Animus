@@ -7,7 +7,7 @@ use super::event::{
     CompactReference, EventEnvelope, EventPayload, ExperienceStatus, InputOrigin, MemoryLayer,
     ModelOutputItem,
 };
-use super::state::{CheckpointSummary, CoreState, ExperienceSummary};
+use super::state::{CheckpointRecord, CoreState, ExperienceSummary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,17 +115,15 @@ impl LocalContext {
             });
         }
 
-        // Optional Layer 5 resume: CompactCheckpoint (with references reminder) + uncovered stream.
+        // Optional Layer 5 resume: CompactCheckpoint (with explicit index & references) + uncovered stream.
         if let Some(exp_id) = resume_experience_id {
             let mut covered_ids = BTreeSet::new();
-            if let Some(exp) = state.experiences.get(&exp_id)
-                && let Some(checkpoint) = &exp.latest_checkpoint
-            {
+            if let Some(checkpoint) = state.latest_checkpoint(exp_id) {
+                covered_ids = state.cumulative_covered_event_ids(checkpoint.checkpoint_event_id);
                 items.push(ContextItem::Message {
                     role: ContextRole::User,
-                    content: format_checkpoint(checkpoint),
+                    content: format_checkpoint(checkpoint, covered_ids.len()),
                 });
-                covered_ids = checkpoint.covered_event_ids.clone();
                 applied_event_ids.insert(checkpoint.checkpoint_event_id);
                 applied_event_ids.extend(covered_ids.iter().copied());
             }
@@ -304,8 +302,23 @@ fn format_experience_directory(state: &CoreState, max_experiences: usize) -> Opt
     Some(lines.join("\n"))
 }
 
-fn format_checkpoint(checkpoint: &CheckpointSummary) -> String {
-    let mut sections = vec![format!("[compact_checkpoint]\n{}", checkpoint.summary)];
+fn format_checkpoint(checkpoint: &CheckpointRecord, cumulative_covered_count: usize) -> String {
+    let prev = checkpoint
+        .previous_checkpoint_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let header = format!(
+        "[compact_checkpoint id={} experience_id={} previous_checkpoint_id={} direct_covered={} total_covered={}]\n{}\n\n[lossless_expand] This is a compacted summary. To inspect or filter the exact original events behind it inside `run_js`, call: await callTool(\"experience.expand_compact\", {{ checkpoint_id: \"{}\", include_previous: false }})",
+        checkpoint.checkpoint_event_id,
+        checkpoint.experience_id,
+        prev,
+        checkpoint.direct_covered_event_ids.len(),
+        cumulative_covered_count,
+        checkpoint.summary,
+        checkpoint.checkpoint_event_id,
+    );
+
+    let mut sections = vec![header];
     if !checkpoint.references.is_empty() {
         let mut ref_lines = vec![
             "[prior_references] The following references were loaded before compaction. If any of them is relevant to your current action, re-read it:".to_string(),

@@ -67,6 +67,7 @@ impl MemoryLayer {
 #[serde(rename_all = "snake_case")]
 pub enum MemoryUpdateSource {
     Manual,
+    AgentTool,
     Dreaming,
     ConflictFix,
 }
@@ -207,6 +208,29 @@ impl EventPayload {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         match self {
+            EventPayload::MemoryUpdated { layer, source, .. } => {
+                // Layer 1 (SelfIdentity) can only be edited manually by the user
+                // (or conflict-fixed after a manual edit conflict).
+                if *layer == MemoryLayer::SelfIdentity
+                    && !matches!(
+                        source,
+                        MemoryUpdateSource::Manual | MemoryUpdateSource::ConflictFix
+                    )
+                {
+                    return Err(CoreError::ForbiddenMemoryWrite {
+                        layer: *layer,
+                        source: *source,
+                    });
+                }
+                // Live agent tool calls may only update Layer 3 (UserRecent).
+                if *source == MemoryUpdateSource::AgentTool && *layer != MemoryLayer::UserRecent {
+                    return Err(CoreError::ForbiddenMemoryWrite {
+                        layer: *layer,
+                        source: *source,
+                    });
+                }
+                Ok(())
+            }
             EventPayload::AgentStepCompleted {
                 model,
                 outputs,
@@ -293,6 +317,10 @@ fn validate_tool_call_pairing(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
     EmptyField(&'static str),
+    ForbiddenMemoryWrite {
+        layer: MemoryLayer,
+        source: MemoryUpdateSource,
+    },
     DuplicateToolCallId(String),
     DuplicateToolResultId(String),
     MissingToolResult(String),
@@ -303,6 +331,10 @@ impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CoreError::EmptyField(field) => write!(f, "required field `{field}` must not be empty"),
+            CoreError::ForbiddenMemoryWrite { layer, source } => write!(
+                f,
+                "memory layer `{layer:?}` cannot be modified by `{source:?}`"
+            ),
             CoreError::DuplicateToolCallId(id) => write!(f, "duplicate tool call_id `{id}` in step"),
             CoreError::DuplicateToolResultId(id) => {
                 write!(f, "duplicate tool result call_id `{id}` in step")

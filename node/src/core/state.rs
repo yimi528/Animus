@@ -25,13 +25,16 @@ pub struct OpenConflict {
     pub source_device_id: String,
 }
 
+/// Lossless checkpoint index entry keyed by the `CompactCheckpoint` event's own `event_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckpointSummary {
+pub struct CheckpointRecord {
     pub checkpoint_event_id: Uuid,
+    pub experience_id: Uuid,
     pub previous_checkpoint_id: Option<Uuid>,
     pub summary: String,
     pub references: Vec<CompactReference>,
-    pub covered_event_ids: BTreeSet<Uuid>,
+    pub direct_covered_event_ids: Vec<Uuid>,
+    pub occurred_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +45,7 @@ pub struct ExperienceSummary {
     pub source_device_id: String,
     pub created_at: i64,
     pub last_active_at: i64,
-    pub latest_checkpoint: Option<CheckpointSummary>,
+    pub latest_checkpoint_id: Option<Uuid>,
 }
 
 /// Deterministic state for a single character derived solely by folding
@@ -53,6 +56,7 @@ pub struct CoreState {
     pub memories: BTreeMap<MemoryLayer, MemoryDoc>,
     pub open_conflicts: BTreeMap<Uuid, OpenConflict>,
     pub experiences: BTreeMap<Uuid, ExperienceSummary>,
+    pub checkpoints: BTreeMap<Uuid, CheckpointRecord>,
     pub seen_event_ids: BTreeSet<Uuid>,
 }
 
@@ -67,6 +71,7 @@ impl CoreState {
             memories,
             open_conflicts: BTreeMap::new(),
             experiences: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
             seen_event_ids: BTreeSet::new(),
         }
     }
@@ -152,7 +157,7 @@ impl CoreState {
                         source_device_id: event.source_device_id.clone(),
                         created_at: event.occurred_at,
                         last_active_at: event.occurred_at,
-                        latest_checkpoint: None,
+                        latest_checkpoint_id: None,
                     });
             }
 
@@ -187,24 +192,21 @@ impl CoreState {
                 summary,
                 ..
             } => {
-                if let Some(exp) = self.experiences.get_mut(experience_id) {
-                    let mut cumulative_covered: BTreeSet<Uuid> =
-                        covered_event_ids.iter().copied().collect();
-
-                    if let Some(prev_id) = previous_checkpoint_id
-                        && let Some(existing) = &exp.latest_checkpoint
-                        && existing.checkpoint_event_id == *prev_id
-                    {
-                        cumulative_covered.extend(existing.covered_event_ids.iter().copied());
-                    }
-
-                    exp.latest_checkpoint = Some(CheckpointSummary {
+                self.checkpoints.insert(
+                    event.event_id,
+                    CheckpointRecord {
                         checkpoint_event_id: event.event_id,
+                        experience_id: *experience_id,
                         previous_checkpoint_id: *previous_checkpoint_id,
                         summary: summary.clone(),
                         references: references.clone(),
-                        covered_event_ids: cumulative_covered,
-                    });
+                        direct_covered_event_ids: covered_event_ids.clone(),
+                        occurred_at: event.occurred_at,
+                    },
+                );
+
+                if let Some(exp) = self.experiences.get_mut(experience_id) {
+                    exp.latest_checkpoint_id = Some(event.event_id);
                     exp.last_active_at = exp.last_active_at.max(event.occurred_at);
                 }
             }
@@ -215,6 +217,42 @@ impl CoreState {
         self.memories
             .get(&layer)
             .expect("all MemoryLayer variants are initialized in CoreState::new")
+    }
+
+    pub fn latest_checkpoint(&self, experience_id: Uuid) -> Option<&CheckpointRecord> {
+        let exp = self.experiences.get(&experience_id)?;
+        let cp_id = exp.latest_checkpoint_id?;
+        self.checkpoints.get(&cp_id)
+    }
+
+    /// Computes all event IDs covered by `checkpoint_id` and its entire
+    /// `previous_checkpoint_id` ancestor chain (cycle-safe, order-independent).
+    pub fn cumulative_covered_event_ids(&self, checkpoint_id: Uuid) -> BTreeSet<Uuid> {
+        let mut covered = BTreeSet::new();
+        let mut visited_cps = BTreeSet::new();
+        let mut cursor = Some(checkpoint_id);
+
+        while let Some(cp_id) = cursor {
+            if !visited_cps.insert(cp_id) {
+                break;
+            }
+            if let Some(rec) = self.checkpoints.get(&cp_id) {
+                covered.extend(rec.direct_covered_event_ids.iter().copied());
+                cursor = rec.previous_checkpoint_id;
+            } else {
+                break;
+            }
+        }
+        covered
+    }
+
+    /// Returns all event IDs already digested across `UserLongTerm` and `UserRecent`.
+    pub fn all_digested_event_ids(&self) -> BTreeSet<Uuid> {
+        let mut set = BTreeSet::new();
+        for layer in [MemoryLayer::UserLongTerm, MemoryLayer::UserRecent] {
+            set.extend(self.memory(layer).digested_event_ids.iter().copied());
+        }
+        set
     }
 
     /// Returns the most recently active `Active` experience. When `None`, the

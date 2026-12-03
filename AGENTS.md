@@ -1,5 +1,7 @@
 # AGENTS.md
 
+> Animus — A ghost wandering across your devices.
+
 这份文档写给人类，也写给协作的代码 Agent，用来说明 **Animus** 已经确定的核心架构、模块边界和约束。尚未确定的实现细节刻意留白，文中的示例接口和草图仅作示意，不要当成固定规范，也不要提前为未来搭建框架。
 
 ---

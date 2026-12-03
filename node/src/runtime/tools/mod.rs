@@ -2,6 +2,7 @@
 //! event-injected background task controls (`task.status`, `task.kill`).
 
 pub mod fs;
+pub mod memory;
 pub mod tasks;
 pub mod truncate;
 
@@ -13,6 +14,7 @@ use tokio::sync::mpsc;
 use crate::runtime::plugin::{HostCapability, PluginRegistry};
 
 pub use fs::{EditTool, ReadTool, WriteTool};
+pub use memory::{CORE_MEMORY_PLUGIN_ID, register_memory_tools};
 pub use tasks::{
     BackgroundTaskManager, BashTool, DEFAULT_BASH_WAIT_MS, TaskCompletionNotice, TaskKillTool,
     TaskState, TaskStatusTool,

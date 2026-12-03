@@ -3,7 +3,7 @@ name = "animus-node"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Animus self-hosted cross-device personal agent node"
+description = "Animus — A ghost wandering across your devices."
 
 [dependencies]
 axum = "0.8"

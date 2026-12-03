@@ -11,4 +11,4 @@ pub use event::{
     CompactReference, CompactTrigger, CoreError, EventEnvelope, EventPayload, ExperienceStatus,
     InputOrigin, MemoryLayer, MemoryUpdateSource, ModelOutputItem, SyncChannel, ToolCallResult,
 };
-pub use state::{CheckpointSummary, CoreState, ExperienceSummary, MemoryDoc, OpenConflict};
+pub use state::{CheckpointRecord, CoreState, ExperienceSummary, MemoryDoc, OpenConflict};
