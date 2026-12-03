@@ -1,11 +1,33 @@
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use crate::core::{ContextItem, ModelOutputItem};
 
 use super::plugin::BoxFuture;
 
 pub const RUN_JS_TOOL_NAME: &str = "run_js";
+
+/// Identifies which semantic field a streamed text delta belongs to so
+/// frontends can route reasoning, assistant text, and JS code cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDeltaField {
+    ReasoningSummary,
+    Message,
+    ToolArguments,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamDelta {
+    pub field: StreamDeltaField,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    pub delta: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct ModelRequest<'a> {
@@ -20,6 +42,61 @@ pub trait LlmProvider: Send + Sync {
         &'a self,
         request: ModelRequest<'a>,
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>>;
+
+    /// Streaming variant that pushes field-tagged `StreamDelta` chunks as they
+    /// arrive and returns the finalized `Vec<ModelOutputItem>`.
+    fn complete_stream<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        delta_tx: mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async move {
+            let outputs = self.complete(request).await?;
+            for item in &outputs {
+                match item {
+                    ModelOutputItem::Reasoning {
+                        item_id, summary, ..
+                    } => {
+                        for part in summary {
+                            let _ = delta_tx
+                                .send(StreamDelta {
+                                    field: StreamDeltaField::ReasoningSummary,
+                                    item_id: item_id.clone(),
+                                    call_id: None,
+                                    delta: part.clone(),
+                                })
+                                .await;
+                        }
+                    }
+                    ModelOutputItem::ToolCall {
+                        call_id,
+                        arguments_json,
+                        ..
+                    } => {
+                        let _ = delta_tx
+                            .send(StreamDelta {
+                                field: StreamDeltaField::ToolArguments,
+                                item_id: None,
+                                call_id: Some(call_id.clone()),
+                                delta: arguments_json.clone(),
+                            })
+                            .await;
+                    }
+                    ModelOutputItem::Message { text } => {
+                        let _ = delta_tx
+                            .send(StreamDelta {
+                                field: StreamDeltaField::Message,
+                                item_id: None,
+                                call_id: None,
+                                delta: text.clone(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            Ok(outputs)
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,10 +123,11 @@ impl ResponsesClient {
         }
     }
 
-    pub fn build_request_body(request: &ModelRequest<'_>) -> Value {
+    pub fn build_request_body(request: &ModelRequest<'_>, stream: bool) -> Value {
         let mut body = json!({
             "model": request.model,
             "store": false,
+            "stream": stream,
             "input": request.input,
             "include": ["reasoning.encrypted_content"],
             "tools": [run_js_tool_definition()],
@@ -70,7 +148,7 @@ impl LlmProvider for ResponsesClient {
         request: ModelRequest<'a>,
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
         let url = format!("{}/responses", self.base_url);
-        let body = Self::build_request_body(&request);
+        let body = Self::build_request_body(&request, false);
         let api_key = self.api_key.clone();
         let http = self.http.clone();
 
@@ -99,6 +177,148 @@ impl LlmProvider for ResponsesClient {
             Ok(parse_wire_output(parsed.output))
         })
     }
+
+    fn complete_stream<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        delta_tx: mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let url = format!("{}/responses", self.base_url);
+        let body = Self::build_request_body(&request, true);
+        let api_key = self.api_key.clone();
+        let http = self.http.clone();
+
+        Box::pin(async move {
+            let resp = http
+                .post(&url)
+                .bearer_auth(&api_key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("responses API stream transport error: {e}"))?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let raw = resp.text().await.unwrap_or_default();
+                return Err(format!("responses API returned {status}: {raw}"));
+            }
+
+            let mut byte_stream = resp.bytes_stream();
+            let mut buffer = String::new();
+            let mut final_output: Option<Vec<ModelOutputItem>> = None;
+            let mut fallback_text = String::new();
+
+            while let Some(chunk) = byte_stream.next().await {
+                let chunk = chunk.map_err(|e| format!("SSE stream read error: {e}"))?;
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+                while let Some(sep_idx) = buffer.find("\n\n") {
+                    let frame = buffer[..sep_idx].to_string();
+                    buffer.drain(..sep_idx + 2);
+                    process_sse_frame(&frame, &delta_tx, &mut final_output, &mut fallback_text)
+                        .await?;
+                }
+            }
+
+            if !buffer.trim().is_empty() {
+                process_sse_frame(&buffer, &delta_tx, &mut final_output, &mut fallback_text).await?;
+            }
+
+            if let Some(items) = final_output {
+                Ok(items)
+            } else if !fallback_text.is_empty() {
+                Ok(vec![ModelOutputItem::Message {
+                    text: fallback_text,
+                }])
+            } else {
+                Err("SSE stream ended without response.completed event".to_string())
+            }
+        })
+    }
+}
+
+async fn process_sse_frame(
+    frame: &str,
+    delta_tx: &mpsc::Sender<StreamDelta>,
+    final_output: &mut Option<Vec<ModelOutputItem>>,
+    fallback_text: &mut String,
+) -> Result<(), String> {
+    let mut data_lines = Vec::new();
+    for line in frame.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            data_lines.push(rest.trim_start());
+        }
+    }
+    if data_lines.is_empty() {
+        return Ok(());
+    }
+    let payload_str = data_lines.join("\n");
+    if payload_str == "[DONE]" {
+        return Ok(());
+    }
+
+    let Ok(ev) = serde_json::from_str::<Value>(&payload_str) else {
+        return Ok(());
+    };
+    let Some(kind) = ev.get("type").and_then(Value::as_str) else {
+        return Ok(());
+    };
+
+    match kind {
+        "response.reasoning_summary_text.delta" => {
+            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::ReasoningSummary,
+                        item_id: ev.get("item_id").and_then(Value::as_str).map(str::to_string),
+                        call_id: None,
+                        delta: delta.to_string(),
+                    })
+                    .await;
+            }
+        }
+        "response.output_text.delta" => {
+            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                fallback_text.push_str(delta);
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::Message,
+                        item_id: ev.get("item_id").and_then(Value::as_str).map(str::to_string),
+                        call_id: None,
+                        delta: delta.to_string(),
+                    })
+                    .await;
+            }
+        }
+        "response.function_call_arguments.delta" => {
+            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::ToolArguments,
+                        item_id: ev.get("item_id").and_then(Value::as_str).map(str::to_string),
+                        call_id: ev.get("call_id").and_then(Value::as_str).map(str::to_string),
+                        delta: delta.to_string(),
+                    })
+                    .await;
+            }
+        }
+        "response.completed" => {
+            if let Some(output_arr) = ev
+                .get("response")
+                .and_then(|r| r.get("output"))
+                .and_then(Value::as_array)
+            {
+                *final_output = Some(parse_wire_output(output_arr.clone()));
+            }
+        }
+        "error" | "response.failed" => {
+            return Err(format!("responses API stream error: {payload_str}"));
+        }
+        _ => {}
+    }
+
+    Ok(())
 }
 
 /// Stable, cache-friendly single tool definition for Code Mode.

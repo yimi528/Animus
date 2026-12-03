@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::core::{
@@ -10,16 +12,61 @@ use crate::core::{
 use crate::storage::StoreHandle;
 
 use super::character::CharacterConfig;
-use super::llm::{LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, RunJsArgs};
+use super::llm::{
+    LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, RunJsArgs, StreamDelta, StreamDeltaField,
+};
 use super::plugin::PluginRegistry;
 use super::sandbox::JsSandbox;
 use super::tools::TaskCompletionNotice;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub experience_id: Uuid,
     pub steps_executed: usize,
     pub final_message: Option<String>,
+}
+
+/// Structured, field-tagged stream events emitted to frontends over SSE.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuntimeStreamEvent {
+    TurnStarted {
+        character_id: String,
+        experience_id: Uuid,
+    },
+    Delta {
+        step: usize,
+        field: StreamDeltaField,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        delta: String,
+    },
+    ToolStarted {
+        step: usize,
+        call_id: String,
+        tool_name: String,
+        arguments_json: String,
+    },
+    ToolFinished {
+        step: usize,
+        call_id: String,
+        output: String,
+        is_error: bool,
+    },
+    StepCommitted {
+        step: usize,
+        event_id: Uuid,
+    },
+    TurnCompleted {
+        experience_id: Uuid,
+        steps_executed: usize,
+        final_message: Option<String>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// Event-centric single-character runtime.
@@ -127,7 +174,7 @@ impl CharacterRuntime {
         self.commit_events(vec![event]).await?;
 
         if wake_agent {
-            let outcome = self.run_step_loop(exp_id).await?;
+            let outcome = self.run_step_loop(exp_id, None).await?;
             Ok(Some(outcome))
         } else {
             Ok(None)
@@ -138,6 +185,24 @@ impl CharacterRuntime {
     pub async fn handle_user_input(
         &mut self,
         text: impl Into<String>,
+    ) -> Result<TurnOutcome, String> {
+        self.handle_user_input_inner(text.into(), None).await
+    }
+
+    /// Processes a user message while streaming field-tagged events to `event_tx`.
+    pub async fn handle_user_input_stream(
+        &mut self,
+        text: impl Into<String>,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> Result<TurnOutcome, String> {
+        self.handle_user_input_inner(text.into(), Some(event_tx))
+            .await
+    }
+
+    async fn handle_user_input_inner(
+        &mut self,
+        text: String,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<TurnOutcome, String> {
         let mut initial_batch = Vec::new();
         let exp_id = match self.state.resolve_target_experience() {
@@ -155,27 +220,80 @@ impl CharacterRuntime {
         initial_batch.push(self.make_envelope(EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
-            content: text.into(),
+            content: text,
         })?);
         self.commit_events(initial_batch).await?;
 
-        self.run_step_loop(exp_id).await
+        if let Some(tx) = &event_tx {
+            let _ = tx
+                .send(RuntimeStreamEvent::TurnStarted {
+                    character_id: self.config.character_id.clone(),
+                    experience_id: exp_id,
+                })
+                .await;
+        }
+
+        let outcome = self.run_step_loop(exp_id, event_tx.clone()).await?;
+        if let Some(tx) = &event_tx {
+            let _ = tx
+                .send(RuntimeStreamEvent::TurnCompleted {
+                    experience_id: outcome.experience_id,
+                    steps_executed: outcome.steps_executed,
+                    final_message: outcome.final_message.clone(),
+                })
+                .await;
+        }
+        Ok(outcome)
     }
 
-    async fn run_step_loop(&mut self, exp_id: Uuid) -> Result<TurnOutcome, String> {
+    async fn run_step_loop(
+        &mut self,
+        exp_id: Uuid,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<TurnOutcome, String> {
         let cache_key = format!("{}:{}", self.device_id, self.config.character_id);
         let mut steps_executed = 0;
         let mut final_message = None;
 
-        for _ in 0..self.config.max_steps {
-            let outputs = self
-                .llm
-                .complete(ModelRequest {
-                    model: &self.config.model,
-                    input: self.context.items(),
-                    prompt_cache_key: Some(&cache_key),
-                })
-                .await?;
+        for step_idx in 0..self.config.max_steps {
+            let outputs = if let Some(tx) = &event_tx {
+                let (delta_tx, mut delta_rx) = mpsc::channel::<StreamDelta>(64);
+                let fwd_tx = tx.clone();
+                let forwarder = tokio::spawn(async move {
+                    while let Some(d) = delta_rx.recv().await {
+                        let _ = fwd_tx
+                            .send(RuntimeStreamEvent::Delta {
+                                step: step_idx,
+                                field: d.field,
+                                item_id: d.item_id,
+                                call_id: d.call_id,
+                                delta: d.delta,
+                            })
+                            .await;
+                    }
+                });
+                let result = self
+                    .llm
+                    .complete_stream(
+                        ModelRequest {
+                            model: &self.config.model,
+                            input: self.context.items(),
+                            prompt_cache_key: Some(&cache_key),
+                        },
+                        delta_tx,
+                    )
+                    .await;
+                let _ = forwarder.await;
+                result?
+            } else {
+                self.llm
+                    .complete(ModelRequest {
+                        model: &self.config.model,
+                        input: self.context.items(),
+                        prompt_cache_key: Some(&cache_key),
+                    })
+                    .await?
+            };
 
             let mut tool_results = Vec::new();
             for item in &outputs {
@@ -185,9 +303,29 @@ impl CharacterRuntime {
                     arguments_json,
                 } = item
                 {
+                    if let Some(tx) = &event_tx {
+                        let _ = tx
+                            .send(RuntimeStreamEvent::ToolStarted {
+                                step: step_idx,
+                                call_id: call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                arguments_json: arguments_json.clone(),
+                            })
+                            .await;
+                    }
                     let result = self
                         .execute_tool_call(call_id, tool_name, arguments_json)
                         .await;
+                    if let Some(tx) = &event_tx {
+                        let _ = tx
+                            .send(RuntimeStreamEvent::ToolFinished {
+                                step: step_idx,
+                                call_id: result.call_id.clone(),
+                                output: result.output.clone(),
+                                is_error: result.is_error,
+                            })
+                            .await;
+                    }
                     tool_results.push(result);
                 }
             }
@@ -201,8 +339,18 @@ impl CharacterRuntime {
             .map_err(|e| format!("invalid agent step: {e}"))?;
 
             let step_event = self.make_envelope(step_payload)?;
+            let step_event_id = step_event.event_id;
             self.commit_events(vec![step_event]).await?;
             steps_executed += 1;
+
+            if let Some(tx) = &event_tx {
+                let _ = tx
+                    .send(RuntimeStreamEvent::StepCommitted {
+                        step: step_idx,
+                        event_id: step_event_id,
+                    })
+                    .await;
+            }
 
             let has_tool_calls = outputs
                 .iter()

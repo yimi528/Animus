@@ -1,0 +1,233 @@
+import type {
+  CharacterConfig,
+  CharacterMemorySnapshot,
+  CharacterPatch,
+  ExperienceSummary,
+  MemoryLayerName,
+  NodeConfigPatch,
+  PublicNodeConfig,
+  RuntimeStreamEvent,
+  ToolSpec,
+  TurnOutcome,
+} from "./types.js";
+
+export interface AnimusClientOptions {
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Zero-dependency HTTP/SSE client for `animus-node`.
+ * Works directly in Electron renderer/main, browsers, and Node 20+.
+ */
+export class AnimusClient {
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: AnimusClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  async health(): Promise<{ status: string; service: string }> {
+    return this.jsonRequest("GET", "/health");
+  }
+
+  // --- Node Configuration ---
+
+  async getConfig(): Promise<PublicNodeConfig> {
+    return this.jsonRequest("GET", "/api/v1/config");
+  }
+
+  async patchConfig(patch: NodeConfigPatch): Promise<PublicNodeConfig> {
+    return this.jsonRequest("PATCH", "/api/v1/config", patch);
+  }
+
+  // --- Tools & Plugins ---
+
+  async listTools(): Promise<ToolSpec[]> {
+    const res = await this.jsonRequest<{ tools: ToolSpec[] }>("GET", "/api/v1/tools");
+    return res.tools;
+  }
+
+  async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
+    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+  }
+
+  // --- Characters ---
+
+  async listCharacters(): Promise<CharacterConfig[]> {
+    const res = await this.jsonRequest<{ characters: CharacterConfig[] }>(
+      "GET",
+      "/api/v1/characters",
+    );
+    return res.characters;
+  }
+
+  async upsertCharacter(config: CharacterConfig): Promise<CharacterConfig> {
+    return this.jsonRequest("POST", "/api/v1/characters", config);
+  }
+
+  async getCharacter(characterId: string): Promise<CharacterConfig> {
+    return this.jsonRequest("GET", `/api/v1/characters/${encodeURIComponent(characterId)}`);
+  }
+
+  async patchCharacter(characterId: string, patch: CharacterPatch): Promise<CharacterConfig> {
+    return this.jsonRequest(
+      "PATCH",
+      `/api/v1/characters/${encodeURIComponent(characterId)}`,
+      patch,
+    );
+  }
+
+  async deleteCharacter(characterId: string): Promise<{ character_id: string; deleted: boolean }> {
+    return this.jsonRequest("DELETE", `/api/v1/characters/${encodeURIComponent(characterId)}`);
+  }
+
+  // --- Memory, Experiences & Dreaming ---
+
+  async getMemory(characterId: string): Promise<CharacterMemorySnapshot> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/memory`,
+    );
+  }
+
+  async updateMemoryLayer(
+    characterId: string,
+    layer: MemoryLayerName,
+    content: string,
+  ): Promise<{ character_id: string; layer: MemoryLayerName; revision: number }> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/memory/${encodeURIComponent(layer)}`,
+      { content },
+    );
+  }
+
+  async listExperiences(characterId: string): Promise<ExperienceSummary[]> {
+    const res = await this.jsonRequest<{ experiences: ExperienceSummary[] }>(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences`,
+    );
+    return res.experiences;
+  }
+
+  async getExperienceStream(
+    characterId: string,
+    experienceId: string,
+  ): Promise<{ character_id: string; experience_id: string; events: unknown[] }> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/${encodeURIComponent(experienceId)}/stream`,
+    );
+  }
+
+  async triggerDream(characterId: string): Promise<{ outcome: string }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/dream`,
+    );
+  }
+
+  // --- Messaging (Non-streaming & Field-tagged SSE Streaming) ---
+
+  async sendMessage(characterId: string, text: string): Promise<TurnOutcome> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/messages`,
+      { text },
+    );
+  }
+
+  /**
+   * Streams typed `RuntimeStreamEvent` frames over SSE.
+   * Each `delta` frame explicitly tags `field`: `"reasoning_summary" | "message" | "tool_arguments"`.
+   */
+  async *streamMessage(
+    characterId: string,
+    text: string,
+    signal?: AbortSignal,
+  ): AsyncGenerator<RuntimeStreamEvent, void, void> {
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/characters/${encodeURIComponent(characterId)}/messages/stream`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify({ text }),
+        signal,
+      },
+    );
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw new Error(`Animus stream failed (${resp.status}): ${errText}`);
+    }
+    if (!resp.body) {
+      throw new Error("Animus stream response has no body");
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          const parsed = parseSseFrame(frame);
+          if (parsed) {
+            yield parsed;
+          }
+          sepIdx = buffer.indexOf("\n\n");
+        }
+      }
+
+      if (buffer.trim().length > 0) {
+        const parsed = parseSseFrame(buffer);
+        if (parsed) {
+          yield parsed;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  private async jsonRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`Animus API ${method} ${path} failed (${resp.status}): ${text}`);
+    }
+    return JSON.parse(text) as T;
+  }
+}
+
+function parseSseFrame(frame: string): RuntimeStreamEvent | null {
+  const dataLines: string[] = [];
+  for (const rawLine of frame.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join("\n");
+  if (!payload || payload === "[DONE]") return null;
+  return JSON.parse(payload) as RuntimeStreamEvent;
+}

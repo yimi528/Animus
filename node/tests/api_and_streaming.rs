@@ -1,0 +1,317 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use animus_node::core::ModelOutputItem;
+use animus_node::network::{ApiState, build_api_router};
+use animus_node::runtime::{
+    BoxFuture, CharacterConfig, LlmProvider, ModelRequest, NodeConfig, PluginRegistry,
+    RUN_JS_TOOL_NAME, ResponsesClient, RuntimeStreamEvent, StreamDelta, StreamDeltaField,
+    register_coding_tools,
+};
+use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
+use axum::http::header;
+use axum::response::IntoResponse;
+use axum::{Router, routing::post};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("animus-{prefix}-{}", Uuid::now_v7()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct StreamingMockLlm {
+    turn: AtomicUsize,
+}
+
+impl LlmProvider for StreamingMockLlm {
+    fn complete<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn complete_stream<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+        delta_tx: mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let step = self.turn.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if step == 0 {
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::ReasoningSummary,
+                        item_id: Some("rs_1".into()),
+                        call_id: None,
+                        delta: "Let's read workspace".into(),
+                    })
+                    .await;
+                let code_json = json!({ "code": "return 7 * 6;" }).to_string();
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::ToolArguments,
+                        item_id: None,
+                        call_id: Some("call_1".into()),
+                        delta: code_json.clone(),
+                    })
+                    .await;
+                Ok(vec![
+                    ModelOutputItem::Reasoning {
+                        item_id: Some("rs_1".into()),
+                        summary: vec!["Let's read workspace".into()],
+                        encrypted_content: Some("enc_1".into()),
+                    },
+                    ModelOutputItem::ToolCall {
+                        call_id: "call_1".into(),
+                        tool_name: RUN_JS_TOOL_NAME.into(),
+                        arguments_json: code_json,
+                    },
+                ])
+            } else {
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::Message,
+                        item_id: None,
+                        call_id: None,
+                        delta: "Result is ".into(),
+                    })
+                    .await;
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::Message,
+                        item_id: None,
+                        call_id: None,
+                        delta: "42.".into(),
+                    })
+                    .await;
+                Ok(vec![ModelOutputItem::Message {
+                    text: "Result is 42.".into(),
+                }])
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn api_config_characters_memory_and_field_tagged_sse_stream_work_end_to_end() {
+    let dir = TempDir::new("api-sse");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let workspace = dir.path.join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let config = NodeConfig::load_or_create(&paths.root().join("config.json"), workspace.clone())
+        .expect("init config");
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    register_coding_tools(&plugins, workspace, paths.blobs_dir.clone(), None).unwrap();
+
+    let state = ApiState::new(paths.clone(), store, plugins, config).with_llm_override(Arc::new(
+        StreamingMockLlm {
+            turn: AtomicUsize::new(0),
+        },
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_api_router(state))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    // 1. Patch node config & verify api_key redaction + persistence.
+    let patched: Value = http
+        .patch(format!("{base}/api/v1/config"))
+        .json(&json!({
+            "llm": { "api_key": "sk-secret", "default_model": "gpt-5.2" },
+            "sandbox": { "default_timeout_ms": 90000 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["llm"]["api_key_set"], json!(true));
+    assert_eq!(patched["llm"]["default_model"], json!("gpt-5.2"));
+    assert_eq!(patched["sandbox"]["default_timeout_ms"], json!(90000));
+    assert!(patched["llm"].get("api_key").is_none());
+
+    // 2. Create character & manually edit Layer 1 SelfIdentity.
+    let char_cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5.2");
+    http.post(format!("{base}/api/v1/characters"))
+        .json(&char_cfg)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mem_put: Value = http
+        .put(format!("{base}/api/v1/characters/cloudra/memory/self_identity"))
+        .json(&json!({ "content": "A green dragon wandering across devices." }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_put["revision"], json!(1));
+
+    // 3. List tools.
+    let tools_res: Value = http
+        .get(format!("{base}/api/v1/tools"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tools_res["tools"].as_array().unwrap().len() >= 6);
+
+    // 4. Stream a multi-step turn over SSE and verify field tags on every delta.
+    let sse_text = http
+        .post(format!("{base}/api/v1/characters/cloudra/messages/stream"))
+        .json(&json!({ "text": "compute 7*6" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let mut events = Vec::new();
+    for frame in sse_text.split("\n\n") {
+        for line in frame.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                let trimmed = data.trim();
+                if !trimmed.is_empty()
+                    && let Ok(ev) = serde_json::from_str::<RuntimeStreamEvent>(trimmed)
+                {
+                    events.push(ev);
+                }
+            }
+        }
+    }
+
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, RuntimeStreamEvent::TurnStarted { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RuntimeStreamEvent::Delta {
+            field: StreamDeltaField::ReasoningSummary,
+            delta,
+            ..
+        } if delta.contains("workspace")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RuntimeStreamEvent::Delta {
+            field: StreamDeltaField::ToolArguments,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RuntimeStreamEvent::ToolFinished {
+            output,
+            is_error: false,
+            ..
+        } if output.contains("42")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RuntimeStreamEvent::Delta {
+            field: StreamDeltaField::Message,
+            delta,
+            ..
+        } if delta == "42."
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RuntimeStreamEvent::TurnCompleted {
+            steps_executed: 2,
+            final_message: Some(msg),
+            ..
+        } if msg == "Result is 42."
+    )));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn responses_client_parses_upstream_sse_stream_with_field_tags() {
+    let sse_body = concat!(
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_a\",\"delta\":\"Thinking...\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_a\",\"delta\":\"Hello \"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_a\",\"delta\":\"world\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_a\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Thinking...\"}],\"encrypted_content\":\"enc_a\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\"}]}]}}\n\n",
+    );
+
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move || async move {
+            ([(header::CONTENT_TYPE, "text/event-stream")], sse_body).into_response()
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = ResponsesClient::with_http_client(http, format!("http://{addr}/v1"), "sk-test");
+    let (tx, mut rx) = mpsc::channel(16);
+
+    let outputs = client
+        .complete_stream(
+            ModelRequest {
+                model: "gpt-5",
+                input: &[],
+                prompt_cache_key: None,
+            },
+            tx,
+        )
+        .await
+        .expect("upstream SSE stream");
+
+    server.abort();
+
+    let mut deltas = Vec::new();
+    while let Some(d) = rx.recv().await {
+        deltas.push(d);
+    }
+    assert_eq!(deltas.len(), 3);
+    assert_eq!(deltas[0].field, StreamDeltaField::ReasoningSummary);
+    assert_eq!(deltas[1].field, StreamDeltaField::Message);
+    assert_eq!(deltas[2].delta, "world");
+    assert_eq!(outputs.len(), 2);
+}

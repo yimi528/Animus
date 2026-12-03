@@ -1,7 +1,13 @@
-//! Local HTTP/WebSocket server for desktop/CLI clients and embedded Iroh P2P transport.
+//! Local HTTP/SSE server for desktop/CLI clients and embedded Iroh P2P transport.
+
+pub mod routes_characters;
+pub mod routes_config;
+pub mod state;
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
+
+pub use state::ApiState;
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
@@ -9,8 +15,18 @@ struct HealthResponse {
     service: &'static str,
 }
 
+/// Minimal stateless health router (kept lightweight for smoke tests).
 pub fn build_router() -> Router {
     Router::new().route("/health", get(health))
+}
+
+/// Full local HTTP + SSE API router for Electron / CLI clients.
+pub fn build_api_router(state: ApiState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .merge(routes_config::router())
+        .merge(routes_characters::router())
+        .with_state(state)
 }
 
 async fn health() -> Json<HealthResponse> {

@@ -3,6 +3,7 @@
 //! client, and event-centric character execution loop.
 
 pub mod character;
+pub mod config;
 pub mod dreaming;
 pub mod engine;
 pub mod llm;
@@ -11,9 +12,16 @@ pub mod sandbox;
 pub mod tools;
 
 pub use character::CharacterConfig;
+pub use config::{
+    BashSettings, BashSettingsPatch, LlmSettings, LlmSettingsPatch, NodeConfig, NodeConfigPatch,
+    PublicLlmSettings, PublicNodeConfig, SandboxSettings, SandboxSettingsPatch,
+};
 pub use dreaming::{DreamOutcome, DreamingEngine};
-pub use engine::{CharacterRuntime, TurnOutcome};
-pub use llm::{LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, run_js_tool_definition};
+pub use engine::{CharacterRuntime, RuntimeStreamEvent, TurnOutcome};
+pub use llm::{
+    LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta, StreamDeltaField,
+    run_js_tool_definition,
+};
 pub use plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
 pub use sandbox::{JsSandbox, SandboxConfig, SandboxOutput};
 pub use tools::{

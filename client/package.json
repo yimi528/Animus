@@ -1,0 +1,15 @@
+{
+  "name": "@animus/client",
+  "version": "0.1.0",
+  "description": "TypeScript HTTP/SSE client SDK for Animus — A ghost wandering across your devices.",
+  "license": "GPL-3.0-or-later",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

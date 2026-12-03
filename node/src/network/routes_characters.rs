@@ -1,0 +1,331 @@
+use std::convert::Infallible;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use futures_util::Stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::core::{CoreState, EventEnvelope, EventPayload, MemoryLayer, MemoryUpdateSource};
+use crate::runtime::{CharacterConfig, DreamingEngine, RuntimeStreamEvent};
+
+use super::state::ApiState;
+
+pub fn router() -> Router<ApiState> {
+    Router::new()
+        .route(
+            "/api/v1/characters",
+            get(list_characters).post(upsert_character),
+        )
+        .route(
+            "/api/v1/characters/{id}",
+            get(get_character)
+                .patch(patch_character)
+                .delete(delete_character),
+        )
+        .route("/api/v1/characters/{id}/memory", get(get_memory))
+        .route(
+            "/api/v1/characters/{id}/memory/{layer}",
+            put(put_memory_layer),
+        )
+        .route("/api/v1/characters/{id}/experiences", get(list_experiences))
+        .route(
+            "/api/v1/characters/{id}/experiences/{exp_id}/stream",
+            get(get_experience_stream),
+        )
+        .route("/api/v1/characters/{id}/dream", post(trigger_dream))
+        .route("/api/v1/characters/{id}/messages", post(send_message))
+        .route(
+            "/api/v1/characters/{id}/messages/stream",
+            post(send_message_stream),
+        )
+}
+
+async fn list_characters(
+    State(state): State<ApiState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let chars = state.list_characters().map_err(internal_err)?;
+    Ok(Json(json!({ "characters": chars })))
+}
+
+async fn upsert_character(
+    State(state): State<ApiState>,
+    Json(cfg): Json<CharacterConfig>,
+) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
+    if cfg.character_id.trim().is_empty() {
+        return Err(bad_request("character_id must not be empty"));
+    }
+    state.save_character(&cfg).map_err(internal_err)?;
+    Ok(Json(cfg))
+}
+
+async fn get_character(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
+    state.load_character(&id).map(Json).map_err(not_found)
+}
+
+#[derive(Debug, Deserialize)]
+struct CharacterPatch {
+    display_name: Option<String>,
+    base_instructions: Option<String>,
+    model: Option<String>,
+    max_steps: Option<usize>,
+    max_recent_experiences: Option<usize>,
+}
+
+async fn patch_character(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(patch): Json<CharacterPatch>,
+) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
+    let mut cfg = state.load_character(&id).map_err(not_found)?;
+    if let Some(v) = patch.display_name {
+        cfg.display_name = v;
+    }
+    if let Some(v) = patch.base_instructions {
+        cfg.base_instructions = v;
+    }
+    if let Some(v) = patch.model {
+        cfg.model = v;
+    }
+    if let Some(v) = patch.max_steps {
+        cfg.max_steps = v;
+    }
+    if let Some(v) = patch.max_recent_experiences {
+        cfg.max_recent_experiences = v;
+    }
+    state.save_character(&cfg).map_err(internal_err)?;
+    Ok(Json(cfg))
+}
+
+async fn delete_character(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let deleted = state.delete_character(&id).map_err(internal_err)?;
+    Ok(Json(json!({ "character_id": id, "deleted": deleted })))
+}
+
+async fn get_memory(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let events = state
+        .store
+        .load_for_fold(&id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(&id, &events);
+    Ok(Json(json!({
+        "character_id": id,
+        "self_identity": {
+            "content": core.memory(MemoryLayer::SelfIdentity).content,
+            "revision": core.memory(MemoryLayer::SelfIdentity).revision,
+        },
+        "user_long_term": {
+            "content": core.memory(MemoryLayer::UserLongTerm).content,
+            "revision": core.memory(MemoryLayer::UserLongTerm).revision,
+        },
+        "user_recent": {
+            "content": core.memory(MemoryLayer::UserRecent).content,
+            "revision": core.memory(MemoryLayer::UserRecent).revision,
+        },
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PutMemoryBody {
+    content: String,
+}
+
+async fn put_memory_layer(
+    State(state): State<ApiState>,
+    Path((id, layer_str)): Path<(String, String)>,
+    Json(body): Json<PutMemoryBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let layer = match layer_str.as_str() {
+        "self_identity" => MemoryLayer::SelfIdentity,
+        "user_long_term" => MemoryLayer::UserLongTerm,
+        "user_recent" => MemoryLayer::UserRecent,
+        other => return Err(bad_request(format!("unknown memory layer `{other}`"))),
+    };
+
+    let events = state
+        .store
+        .load_for_fold(&id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(&id, &events);
+    let base_revision = core.memory(layer).revision;
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        id.clone(),
+        now_ms,
+        device_id,
+        EventPayload::MemoryUpdated {
+            layer,
+            source: MemoryUpdateSource::Manual,
+            content: body.content,
+            base_revision,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+
+    state
+        .store
+        .append_local(envelope)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+
+    Ok(Json(json!({
+        "character_id": id,
+        "layer": layer_str,
+        "revision": base_revision + 1,
+    })))
+}
+
+async fn list_experiences(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let events = state
+        .store
+        .load_for_fold(&id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(&id, &events);
+    let mut list: Vec<_> = core.experiences.values().collect();
+    list.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
+
+    let items: Vec<Value> = list
+        .into_iter()
+        .map(|e| {
+            json!({
+                "experience_id": e.experience_id,
+                "title": e.title,
+                "status": e.status,
+                "source_device_id": e.source_device_id,
+                "created_at": e.created_at,
+                "last_active_at": e.last_active_at,
+                "latest_checkpoint_id": e.latest_checkpoint_id,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "experiences": items })))
+}
+
+async fn get_experience_stream(
+    State(state): State<ApiState>,
+    Path((id, exp_id)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let events = state
+        .store
+        .load_experience_stream(&id, exp_id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    Ok(Json(json!({
+        "character_id": id,
+        "experience_id": exp_id,
+        "events": events,
+    })))
+}
+
+async fn trigger_dream(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_cfg = state.load_character(&id).map_err(not_found)?;
+    let node_cfg = state.config_snapshot();
+    let llm = state.current_llm();
+    let outcome = DreamingEngine::run_once(
+        &id,
+        &node_cfg.device_id,
+        &char_cfg.model,
+        &state.store,
+        &llm,
+    )
+    .await
+    .map_err(internal_err)?;
+    Ok(Json(json!({ "outcome": format!("{outcome:?}") })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageBody {
+    text: String,
+}
+
+async fn send_message(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<SendMessageBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut rt = state
+        .open_character_runtime(&id)
+        .await
+        .map_err(not_found)?;
+    let outcome = rt
+        .handle_user_input(body.text)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(json!(outcome)))
+}
+
+async fn send_message_stream(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<SendMessageBody>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+    let mut rt = state
+        .open_character_runtime(&id)
+        .await
+        .map_err(not_found)?;
+
+    let (tx, rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+    tokio::spawn(async move {
+        if let Err(err) = rt.handle_user_input_stream(body.text, tx.clone()).await {
+            let _ = tx.send(RuntimeStreamEvent::Error { message: err }).await;
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let ev = rx.recv().await?;
+        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+        Some((Ok(Event::default().data(data)), rx))
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+fn bad_request(msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg.into() })),
+    )
+}
+
+fn not_found(msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": msg.into() })))
+}
+
+fn internal_err(msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": msg.into() })),
+    )
+}
