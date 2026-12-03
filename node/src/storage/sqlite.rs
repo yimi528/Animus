@@ -76,6 +76,56 @@ impl SqliteStore {
         Ok(outcome)
     }
 
+    /// Validates and atomically appends multiple local pending events in one
+    /// `BEGIN IMMEDIATE` transaction. Either all commit or all roll back.
+    pub fn append_local_batch(
+        &mut self,
+        events: &[EventEnvelope],
+    ) -> Result<Vec<AppendOutcome>, StorageError> {
+        for event in events {
+            event.validate()?;
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcomes = Vec::with_capacity(events.len());
+
+        for event in events {
+            let channel = channel_as_str(event.payload.sync_channel());
+            let experience_id = event.payload.experience_id().map(|id| id.to_string());
+            let payload_json = serde_json::to_string(&event.payload)?;
+
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO events (
+                    event_id, character_id, channel, experience_id, occurred_at,
+                    source_device_id, payload_json, cloud_seq, sync_state
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+                params![
+                    event.event_id.to_string(),
+                    event.character_id,
+                    channel,
+                    experience_id,
+                    event.occurred_at,
+                    event.source_device_id,
+                    payload_json,
+                    SyncState::Pending.as_str(),
+                ],
+            )?;
+
+            if inserted == 0 {
+                outcomes.push(AppendOutcome::AlreadyExists);
+            } else {
+                outcomes.push(AppendOutcome::Inserted {
+                    local_seq: tx.last_insert_rowid(),
+                });
+            }
+        }
+
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
     pub fn apply_sync_batch(&mut self, batch: &SyncBatch) -> Result<(), StorageError> {
         for (_, event) in &batch.remote_events {
             event.validate()?;

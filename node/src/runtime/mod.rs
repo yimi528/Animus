@@ -1,2 +1,15 @@
-//! Imperative shell / effects: stateless OpenAI Responses API client,
-//! tool execution, Dreaming, independent Fix conflict merging, and schedulers.
+//! Imperative shell / microkernel runtime: character definitions, hot-pluggable
+//! capability registry, restricted QuickJS sandbox, stateless Responses API
+//! client, and event-centric character execution loop.
+
+pub mod character;
+pub mod engine;
+pub mod llm;
+pub mod plugin;
+pub mod sandbox;
+
+pub use character::CharacterConfig;
+pub use engine::{CharacterRuntime, TurnOutcome};
+pub use llm::{LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, run_js_tool_definition};
+pub use plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
+pub use sandbox::{JsSandbox, SandboxConfig, SandboxOutput};

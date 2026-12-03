@@ -7,8 +7,10 @@ description = "Animus self-hosted cross-device personal agent node"
 
 [dependencies]
 axum = "0.8"
+reqwest = { version = "0.13", features = ["json"] }
+rquickjs = { version = "0.15", features = ["futures", "parallel"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v7"] }

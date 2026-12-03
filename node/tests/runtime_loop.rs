@@ -1,0 +1,319 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use animus_node::core::{ContextItem, ModelOutputItem};
+use animus_node::runtime::{
+    BoxFuture, CapabilitySpec, CharacterConfig, CharacterRuntime, HostCapability, JsSandbox,
+    LlmProvider, ModelRequest, PluginRegistry, RUN_JS_TOOL_NAME, ResponsesClient, SandboxConfig,
+};
+use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
+use axum::extract::State;
+use axum::{Json, Router, routing::post};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("animus-{prefix}-{}", Uuid::now_v7()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct MathAddCapability;
+
+impl HostCapability for MathAddCapability {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "math.add".into(),
+            signature: "{ a: number, b: number } -> { sum: number }".into(),
+            description: "Adds two numbers.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let a = args
+                .get("a")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "missing integer `a`".to_string())?;
+            let b = args
+                .get("b")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "missing integer `b`".to_string())?;
+            Ok(json!({ "sum": a + b }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn js_sandbox_enforces_timeout_and_hot_pluggable_tools() {
+    let plugins = PluginRegistry::new();
+    let sandbox = JsSandbox::new(SandboxConfig {
+        memory_limit_bytes: 16 * 1024 * 1024,
+        timeout: Duration::from_millis(200),
+    });
+
+    // Infinite loop must be interrupted cleanly without hanging the runtime.
+    let loop_err = sandbox
+        .execute("while (true) {}", plugins.clone())
+        .await
+        .expect_err("infinite loop should fail");
+    assert!(
+        loop_err.contains("interrupted") || loop_err.contains("timed out"),
+        "unexpected error: {loop_err}"
+    );
+
+    // Hot-register a plugin and call it from QuickJS via `await callTool(...)`.
+    plugins
+        .register_plugin("math-plugin", vec![Arc::new(MathAddCapability)])
+        .expect("register plugin");
+
+    let out = sandbox
+        .execute(
+            r#"
+            console.log("calling math.add");
+            const r = await callTool("math.add", { a: 19, b: 23 });
+            return { doubled: r.sum * 2 };
+            "#,
+            plugins.clone(),
+        )
+        .await
+        .expect("sandbox execution should succeed");
+    assert_eq!(out.logs, vec!["calling math.add"]);
+    assert_eq!(out.value_json, r#"{"doubled":84}"#);
+
+    // Hot-unregister disposes the capability immediately.
+    let removed = plugins
+        .unregister_plugin("math-plugin")
+        .expect("unregister plugin");
+    assert_eq!(removed, vec!["math.add"]);
+
+    let after_unload = sandbox
+        .execute(
+            r#"return await callTool("math.add", { a: 1, b: 2 });"#,
+            plugins,
+        )
+        .await
+        .expect_err("unloaded tool must fail");
+    assert!(
+        after_unload.contains("unknown or unloaded tool `math.add`"),
+        "unexpected error: {after_unload}"
+    );
+}
+
+#[tokio::test]
+async fn responses_client_sends_stateless_request_and_parses_reasoning_and_tool_call() {
+    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let app = Router::new()
+        .route(
+            "/v1/responses",
+            post(
+                |State(slot): State<Arc<Mutex<Option<Value>>>>, Json(body): Json<Value>| async move {
+                    *slot.lock().unwrap() = Some(body);
+                    Json(json!({
+                        "id": "resp_test_1",
+                        "output": [
+                            {
+                                "type": "reasoning",
+                                "id": "rs_9",
+                                "summary": [{ "type": "summary_text", "text": "Compute via JS" }],
+                                "encrypted_content": "enc_secret_9"
+                            },
+                            {
+                                "type": "function_call",
+                                "call_id": "call_9",
+                                "name": "run_js",
+                                "arguments": "{\"code\":\"return 42;\"}"
+                            }
+                        ]
+                    }))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&captured));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = ResponsesClient::with_http_client(http, format!("http://{addr}/v1"), "sk-test");
+    let items = vec![ContextItem::Message {
+        role: animus_node::core::ContextRole::User,
+        content: "hi".into(),
+    }];
+    let outputs = client
+        .complete(ModelRequest {
+            model: "gpt-5",
+            input: &items,
+            prompt_cache_key: Some("mac:cloudra"),
+        })
+        .await
+        .expect("responses client call");
+
+    server.abort();
+
+    let sent = captured.lock().unwrap().clone().expect("captured request");
+    assert_eq!(sent["store"], json!(false));
+    assert_eq!(sent["model"], json!("gpt-5"));
+    assert_eq!(sent["prompt_cache_key"], json!("mac:cloudra"));
+    assert_eq!(sent["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(sent["tools"][0]["name"], json!(RUN_JS_TOOL_NAME));
+
+    assert_eq!(outputs.len(), 2);
+    assert!(matches!(
+        &outputs[0],
+        ModelOutputItem::Reasoning {
+            encrypted_content: Some(enc),
+            ..
+        } if enc == "enc_secret_9"
+    ));
+    assert!(matches!(
+        &outputs[1],
+        ModelOutputItem::ToolCall {
+            call_id,
+            tool_name,
+            ..
+        } if call_id == "call_9" && tool_name == RUN_JS_TOOL_NAME
+    ));
+}
+
+struct ScriptedTwoStepLlm {
+    turn: AtomicUsize,
+}
+
+impl LlmProvider for ScriptedTwoStepLlm {
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let step = self.turn.fetch_add(1, Ordering::SeqCst);
+        let saw_tool_output = request.input.iter().any(|item| {
+            matches!(item, ContextItem::FunctionCallOutput { output, .. } if output.contains("42"))
+        });
+
+        Box::pin(async move {
+            if step == 0 {
+                Ok(vec![
+                    ModelOutputItem::Reasoning {
+                        item_id: Some("rs_step1".into()),
+                        summary: vec!["Use math.add inside QuickJS".into()],
+                        encrypted_content: Some("enc_step1".into()),
+                    },
+                    ModelOutputItem::ToolCall {
+                        call_id: "call_js_1".into(),
+                        tool_name: RUN_JS_TOOL_NAME.into(),
+                        arguments_json: json!({
+                            "code": r#"const r = await callTool("math.add", { a: 20, b: 22 }); return r.sum;"#
+                        })
+                        .to_string(),
+                    },
+                ])
+            } else {
+                assert!(
+                    saw_tool_output,
+                    "second model turn must receive paired FunctionCallOutput with 42"
+                );
+                Ok(vec![
+                    ModelOutputItem::Reasoning {
+                        item_id: Some("rs_step2".into()),
+                        summary: vec!["Got 42 from sandbox".into()],
+                        encrypted_content: Some("enc_step2".into()),
+                    },
+                    ModelOutputItem::Message {
+                        text: "The answer is 42.".into(),
+                    },
+                ])
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
+    let dir = TempDir::new("runtime-loop");
+    let paths = DataPaths::from_root(&dir.path);
+
+    let config = CharacterConfig::new(
+        "cloudra",
+        "Cloudra",
+        "You are a concise, logical companion.",
+        "gpt-5",
+    );
+    let cfg_path = CharacterConfig::default_config_path(paths.root(), "cloudra");
+    config.save_to_file(&cfg_path).expect("save character config");
+    let loaded_config = CharacterConfig::load_from_file(&cfg_path).expect("load character config");
+    assert_eq!(loaded_config, config);
+
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).expect("open store"));
+    let plugins = PluginRegistry::new();
+    plugins
+        .register_plugin("math", vec![Arc::new(MathAddCapability)])
+        .unwrap();
+
+    let llm = Arc::new(ScriptedTwoStepLlm {
+        turn: AtomicUsize::new(0),
+    });
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+
+    let mut runtime = CharacterRuntime::load(
+        loaded_config.clone(),
+        "mac",
+        store.clone(),
+        llm.clone(),
+        plugins.clone(),
+        sandbox.clone(),
+    )
+    .await
+    .expect("load runtime");
+
+    let outcome = runtime
+        .handle_user_input("What is 20 + 22?")
+        .await
+        .expect("run user turn");
+    assert_eq!(outcome.steps_executed, 2);
+    assert_eq!(outcome.final_message.as_deref(), Some("The answer is 42."));
+
+    // Hot-plug notice appends at the tail without mutating the existing prefix.
+    let prefix_before = runtime.context().items().to_vec();
+    runtime
+        .notify_plugin_change("Loaded plugin `whiteboard`: whiteboard.read, whiteboard.post")
+        .await
+        .expect("notify plugin change");
+    assert_eq!(
+        runtime.context().items()[..prefix_before.len()],
+        prefix_before[..]
+    );
+
+    let state_before_restart = runtime.state().clone();
+    let exp_id = outcome.experience_id;
+    drop(runtime);
+
+    // Reload from SQLite and verify exact state replay with zero side-effect replay.
+    let reloaded = CharacterRuntime::load(loaded_config, "mac", store, llm, plugins, sandbox)
+        .await
+        .expect("reload runtime from SQLite");
+    assert_eq!(reloaded.state(), &state_before_restart);
+    assert_eq!(reloaded.state().resolve_target_experience(), Some(exp_id));
+
+    let ctx_json = serde_json::to_string(reloaded.context().items()).unwrap();
+    assert!(ctx_json.contains("The answer is 42."));
+    assert!(ctx_json.contains("whiteboard.read"));
+}
