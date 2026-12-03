@@ -6,7 +6,7 @@ use animus_node::core::{
     ModelOutputItem, SyncChannel,
 };
 use animus_node::storage::{
-    AppendOutcome, DataPaths, SqliteStore, StorageError, SyncBatch, SyncedAck,
+    AppendOutcome, DataPaths, SqliteStore, StorageError, StoreHandle, SyncBatch, SyncedAck,
     resolve_root_from_env,
 };
 use uuid::Uuid;
@@ -337,4 +337,56 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
         restored.load_experience_stream(exp_id).unwrap(),
         vec![e_pending]
     );
+}
+
+#[tokio::test]
+async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
+    let dir = TempDir::new("handle-concurrent");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = SqliteStore::open_in_data_dir(&paths).expect("open store");
+    let handle = StoreHandle::spawn(store);
+
+    let exp_id = Uuid::now_v7();
+    handle
+        .append_local(env(
+            1,
+            "mac",
+            EventPayload::ExperienceCreated {
+                experience_id: exp_id,
+                title: Some("Concurrent writes".into()),
+            },
+        ))
+        .await
+        .expect("create experience");
+
+    let mut tasks = Vec::new();
+    for i in 0..16 {
+        let h = handle.clone();
+        tasks.push(tokio::spawn(async move {
+            h.append_local(env(
+                100 + i,
+                "mac",
+                EventPayload::InputRecorded {
+                    experience_id: exp_id,
+                    origin: InputOrigin::UserClient,
+                    content: format!("msg-{i}"),
+                },
+            ))
+            .await
+            .expect("concurrent append should succeed")
+        }));
+    }
+
+    for t in tasks {
+        assert!(matches!(
+            t.await.expect("task join"),
+            AppendOutcome::Inserted { .. }
+        ));
+    }
+
+    let stream = handle
+        .load_experience_stream(exp_id)
+        .await
+        .expect("load stream");
+    assert_eq!(stream.len(), 16);
 }

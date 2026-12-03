@@ -77,6 +77,7 @@ pub enum StorageError {
     Json(serde_json::Error),
     Core(CoreError),
     CorruptData(String),
+    ChannelClosed,
 }
 
 impl fmt::Display for StorageError {
@@ -87,6 +88,7 @@ impl fmt::Display for StorageError {
             StorageError::Json(e) => write!(f, "json serialization error: {e}"),
             StorageError::Core(e) => write!(f, "invalid event: {e}"),
             StorageError::CorruptData(msg) => write!(f, "corrupt ledger data: {msg}"),
+            StorageError::ChannelClosed => write!(f, "storage worker thread is shut down"),
         }
     }
 }

@@ -25,7 +25,7 @@ SQLite 在 WAL 模式下虽然读写不互斥，但多连接并发写及默认 `
 
 本节点采用**单进程单写连接**模型彻底消除写-写竞争：
 - 同一台设备上只有 `animus-node` 进程读写 `ledger.db`（Electron 与 CLI 仅通过本机 HTTP/WS 交互）。
-- 进程内物理上只维护唯一一条写连接，异步运行时通过 `Mutex` + `spawn_blocking` 串行进入短事务，绝不在事务内执行网络或模型 I/O。
+- 进程内物理上只维护唯一一条写连接：由专职后台 OS 线程独占 `SqliteStore`，异步调用方通过可 `Clone` 的 `StoreHandle` 经有界 `tokio::sync::mpsc` 通道 FIFO 排队交互，零互斥锁且绝不阻塞 `tokio` 工作线程，也绝不在事务内执行网络或模型 I/O。
 - 连接初始化强制开启：`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = NORMAL`、`PRAGMA foreign_keys = ON`、`PRAGMA busy_timeout = 5000`。
 - 所有写操作均使用显式 `BEGIN IMMEDIATE` 事务（`TransactionBehavior::Immediate`）：要么全部落盘，要么整体回滚。
 

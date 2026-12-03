@@ -1,0 +1,167 @@
+use std::path::PathBuf;
+use std::thread;
+
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::core::{EventEnvelope, SyncChannel};
+
+use super::sqlite::SqliteStore;
+use super::types::{AppendOutcome, StorageError, StoredEvent, SyncBatch};
+
+const CHANNEL_CAPACITY: usize = 256;
+
+enum DbCommand {
+    AppendLocal {
+        event: EventEnvelope,
+        reply: oneshot::Sender<Result<AppendOutcome, StorageError>>,
+    },
+    ApplySyncBatch {
+        batch: SyncBatch,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    LoadForFold {
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
+    },
+    LoadExperienceStream {
+        experience_id: Uuid,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
+    },
+    ListPending {
+        channel: SyncChannel,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
+    },
+    GetCursor {
+        channel: SyncChannel,
+        reply: oneshot::Sender<Result<u64, StorageError>>,
+    },
+    BackupTo {
+        dest_path: PathBuf,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+}
+
+/// Async, cloneable handle to a single dedicated SQLite worker thread.
+/// All operations flow FIFO through an `mpsc` queue with zero locks.
+#[derive(Clone)]
+pub struct StoreHandle {
+    tx: mpsc::Sender<DbCommand>,
+}
+
+impl StoreHandle {
+    pub fn spawn(mut store: SqliteStore) -> Self {
+        let (tx, mut rx) = mpsc::channel::<DbCommand>(CHANNEL_CAPACITY);
+
+        thread::Builder::new()
+            .name("animus-sqlite".to_string())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        DbCommand::AppendLocal { event, reply } => {
+                            let _ = reply.send(store.append_local(&event));
+                        }
+                        DbCommand::ApplySyncBatch { batch, reply } => {
+                            let _ = reply.send(store.apply_sync_batch(&batch));
+                        }
+                        DbCommand::LoadForFold { reply } => {
+                            let _ = reply.send(store.load_for_fold());
+                        }
+                        DbCommand::LoadExperienceStream {
+                            experience_id,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.load_experience_stream(experience_id));
+                        }
+                        DbCommand::ListPending {
+                            channel,
+                            limit,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.list_pending(channel, limit));
+                        }
+                        DbCommand::GetCursor { channel, reply } => {
+                            let _ = reply.send(store.get_cursor(channel));
+                        }
+                        DbCommand::BackupTo { dest_path, reply } => {
+                            let _ = reply.send(store.backup_to(&dest_path));
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn animus-sqlite worker thread");
+
+        Self { tx }
+    }
+
+    pub async fn append_local(&self, event: EventEnvelope) -> Result<AppendOutcome, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::AppendLocal { event, reply }, rx).await
+    }
+
+    pub async fn apply_sync_batch(&self, batch: SyncBatch) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::ApplySyncBatch { batch, reply }, rx)
+            .await
+    }
+
+    pub async fn load_for_fold(&self) -> Result<Vec<EventEnvelope>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::LoadForFold { reply }, rx).await
+    }
+
+    pub async fn load_experience_stream(
+        &self,
+        experience_id: Uuid,
+    ) -> Result<Vec<EventEnvelope>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::LoadExperienceStream {
+                experience_id,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn list_pending(
+        &self,
+        channel: SyncChannel,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::ListPending {
+                channel,
+                limit,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::GetCursor { channel, reply }, rx).await
+    }
+
+    pub async fn backup_to(&self, dest_path: PathBuf) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::BackupTo { dest_path, reply }, rx)
+            .await
+    }
+
+    async fn send<T>(
+        &self,
+        cmd: DbCommand,
+        rx: oneshot::Receiver<Result<T, StorageError>>,
+    ) -> Result<T, StorageError> {
+        self.tx
+            .send(cmd)
+            .await
+            .map_err(|_| StorageError::ChannelClosed)?;
+        rx.await.map_err(|_| StorageError::ChannelClosed)?
+    }
+}
