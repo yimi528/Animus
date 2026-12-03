@@ -2,6 +2,8 @@ import type {
   CharacterConfig,
   CharacterMemorySnapshot,
   CharacterPatch,
+  CompactOutcome,
+  CompactReference,
   ExperienceSummary,
   MemoryLayerName,
   NodeConfigPatch,
@@ -127,6 +129,17 @@ export class AnimusClient {
     return this.jsonRequest(
       "POST",
       `/api/v1/characters/${encodeURIComponent(characterId)}/dream`,
+    );
+  }
+
+  async triggerCompact(
+    characterId: string,
+    extraReferences: CompactReference[] = [],
+  ): Promise<CompactOutcome> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/compact`,
+      { extra_references: extraReferences },
     );
   }
 

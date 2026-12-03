@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::runtime::plugin::{HostCapability, PluginRegistry};
+use crate::storage::StoreHandle;
 
 pub use fs::{EditTool, ReadTool, WriteTool};
 pub use memory::{CORE_MEMORY_PLUGIN_ID, register_memory_tools};
@@ -22,6 +23,23 @@ pub use tasks::{
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HeadSlice, TailSlice};
 
 pub const CORE_CODING_PLUGIN_ID: &str = "core.coding";
+
+/// Registers the default Animus toolset (`get-tool-docs`, `core.coding`, and
+/// character-scoped `core.memory`) into a `PluginRegistry`.
+pub fn register_default_toolset(
+    registry: &PluginRegistry,
+    character_id: impl Into<String>,
+    device_id: impl Into<String>,
+    workspace_root: PathBuf,
+    blobs_dir: PathBuf,
+    store: StoreHandle,
+    completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
+) -> Result<BackgroundTaskManager, String> {
+    registry.register_tool_docs_capability()?;
+    let manager = register_coding_tools(registry, workspace_root, blobs_dir, completion_tx)?;
+    register_memory_tools(registry, character_id, device_id, store)?;
+    Ok(manager)
+}
 
 /// Registers the Pi-inspired file & shell toolset into `PluginRegistry` as a
 /// single hot-pluggable plugin, returning the `BackgroundTaskManager`.

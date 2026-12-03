@@ -108,23 +108,34 @@ impl PluginRegistry {
         guard.values().map(|e| e.capability.spec()).collect()
     }
 
-    /// Compact human/LLM-readable summary injected into Context without
-    /// changing the top-level Responses API `tools` schema.
+    /// Compact summary-only directory injected at the top of `LocalContext`.
+    /// Parameter schemas are intentionally omitted here and discovered on demand
+    /// via `await callTool("get-tool-docs", { names?: string[] })`.
     pub fn describe_for_context(&self) -> String {
         let specs = self.list_specs();
         if specs.is_empty() {
             return "[available_js_tools] None registered.".to_string();
         }
         let mut lines = vec![
-            "[available_js_tools] Inside `run_js`, call tools via `await callTool(name, args)`:".to_string(),
+            "[available_js_tools] Inside `run_js`, call tools via `await callTool(name, args)`."
+                .to_string(),
+            "Only summaries are listed below. Call `await callTool(\"get-tool-docs\", { names: [\"...\"] })` to inspect exact parameter signatures before calling an unfamiliar tool."
+                .to_string(),
         ];
         for spec in specs {
-            lines.push(format!(
-                "- {} | {} — {}",
-                spec.name, spec.signature, spec.description
-            ));
+            lines.push(format!("- {}: {}", spec.name, spec.description));
         }
         lines.join("\n")
+    }
+
+    /// Registers the built-in `get-tool-docs` discovery tool so agents can
+    /// dynamically fetch full parameter documentation for loaded tools.
+    pub fn register_tool_docs_capability(&self) -> Result<(), String> {
+        let cap: Arc<dyn HostCapability> = Arc::new(GetToolDocsCapability {
+            registry: self.clone(),
+        });
+        self.register_plugin("core.meta", vec![cap])?;
+        Ok(())
     }
 
     pub async fn invoke(&self, tool_name: &str, args: Value) -> Result<Value, String> {
@@ -139,5 +150,69 @@ impl PluginRegistry {
                 .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))?
         };
         capability.invoke(args).await
+    }
+}
+
+pub const GET_TOOL_DOCS_NAME: &str = "get-tool-docs";
+
+struct GetToolDocsCapability {
+    registry: PluginRegistry,
+}
+
+impl HostCapability for GetToolDocsCapability {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: GET_TOOL_DOCS_NAME.into(),
+            signature: "{ names?: string[] } -> { tools: [{ name, signature, description }], missing: string[] }".into(),
+            description: "Inspect full parameter signatures and usage docs for dynamically loaded tools.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let registry = self.registry.clone();
+        Box::pin(async move {
+            let requested: Option<Vec<String>> = args
+                .get("names")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                });
+
+            let all = registry.list_specs();
+            let mut docs = Vec::new();
+            let mut missing = Vec::new();
+
+            match requested {
+                None => {
+                    for spec in all {
+                        docs.push(serde_json::json!({
+                            "name": spec.name,
+                            "signature": spec.signature,
+                            "description": spec.description,
+                        }));
+                    }
+                }
+                Some(names) => {
+                    for name in names {
+                        if let Some(spec) = all.iter().find(|s| s.name == name) {
+                            docs.push(serde_json::json!({
+                                "name": spec.name,
+                                "signature": spec.signature,
+                                "description": spec.description,
+                            }));
+                        } else {
+                            missing.push(name);
+                        }
+                    }
+                }
+            }
+
+            Ok(serde_json::json!({
+                "tools": docs,
+                "missing": missing,
+            }))
+        })
     }
 }

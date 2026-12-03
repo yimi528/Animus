@@ -108,8 +108,9 @@ impl ApiState {
         let sandbox = JsSandbox::new(node_cfg.sandbox.to_sandbox_config());
         let llm = self.current_llm();
 
-        // Clone shared plugin registry view and attach this character's memory tools.
+        // Ensure `get-tool-docs` and this character's memory tools are registered.
         let plugins = self.plugins.clone();
+        plugins.register_tool_docs_capability()?;
         register_memory_tools(
             &plugins,
             character_id,

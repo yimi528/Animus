@@ -5,6 +5,8 @@ export type {
   CharacterConfig,
   CharacterMemorySnapshot,
   CharacterPatch,
+  CompactOutcome,
+  CompactReference,
   ExperienceSummary,
   MemoryLayerName,
   NodeConfigPatch,

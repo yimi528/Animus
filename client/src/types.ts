@@ -82,6 +82,24 @@ export interface ToolSpec {
   description: string;
 }
 
+export interface CompactReference {
+  kind: string;
+  target: string;
+  note?: string | null;
+}
+
+export type CompactOutcome =
+  | { status: "skipped_no_uncovered_events" }
+  | {
+      status: "compacted";
+      checkpoint_event_id: string;
+      experience_id: string;
+      previous_checkpoint_id: string | null;
+      covered_count: number;
+      references: CompactReference[];
+      summary: string;
+    };
+
 export interface TurnOutcome {
   experience_id: string;
   steps_executed: number;

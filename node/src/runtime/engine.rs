@@ -6,12 +6,13 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::core::{
-    CoreState, EventEnvelope, EventPayload, InputOrigin, LocalContext, ModelOutputItem,
-    ToolCallResult,
+    CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, InputOrigin,
+    LocalContext, ModelOutputItem, ToolCallResult,
 };
 use crate::storage::StoreHandle;
 
 use super::character::CharacterConfig;
+use super::compact::{CompactEngine, CompactOutcome};
 use super::llm::{
     LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, RunJsArgs, StreamDelta, StreamDeltaField,
 };
@@ -86,6 +87,10 @@ pub struct CharacterRuntime {
 impl CharacterRuntime {
     /// Restores a character strictly by replaying persisted events without
     /// re-executing historical side effects.
+    /// Cognitive order: Character first (`character_id`), Device second (`device_id`).
+    /// Only an active experience already on *this* device is preloaded into the
+    /// initial `LocalContext`; experiences active on other devices appear in the
+    /// directory and are opened on demand via `experience.open`.
     pub async fn load(
         config: CharacterConfig,
         device_id: impl Into<String>,
@@ -94,13 +99,14 @@ impl CharacterRuntime {
         plugins: PluginRegistry,
         sandbox: JsSandbox,
     ) -> Result<Self, String> {
+        let device_id = device_id.into();
         let events = store
             .load_for_fold(&config.character_id)
             .await
             .map_err(|e| format!("failed to load ledger for fold: {e}"))?;
         let state = CoreState::fold(&config.character_id, &events);
 
-        let resume_exp = state.resolve_target_experience();
+        let resume_exp = state.resolve_active_experience_for_device(&device_id);
         let stream = match resume_exp {
             Some(exp_id) => store
                 .load_experience_stream(&config.character_id, exp_id)
@@ -124,7 +130,7 @@ impl CharacterRuntime {
 
         Ok(Self {
             config,
-            device_id: device_id.into(),
+            device_id,
             store,
             llm,
             plugins,
@@ -132,6 +138,58 @@ impl CharacterRuntime {
             state,
             context,
         })
+    }
+
+    /// Runs lossless compaction on this device's active experience and rebuilds
+    /// a fresh `LocalContext` exposing the checkpoint index and prior references.
+    pub async fn compact_now(
+        &mut self,
+        trigger: CompactTrigger,
+        extra_references: Vec<CompactReference>,
+    ) -> Result<CompactOutcome, String> {
+        let Some(exp_id) = self.state.resolve_active_experience_for_device(&self.device_id) else {
+            return Ok(CompactOutcome::SkippedNoUncoveredEvents);
+        };
+
+        let outcome = CompactEngine::run_once(
+            &self.config.character_id,
+            &self.device_id,
+            exp_id,
+            &self.config.model,
+            trigger,
+            extra_references,
+            &self.store,
+            &self.llm,
+        )
+        .await?;
+
+        if matches!(outcome, CompactOutcome::Compacted { .. }) {
+            let events = self
+                .store
+                .load_for_fold(&self.config.character_id)
+                .await
+                .map_err(|e| format!("reload ledger after compact: {e}"))?;
+            self.state = CoreState::fold(&self.config.character_id, &events);
+            let stream = self
+                .store
+                .load_experience_stream(&self.config.character_id, exp_id)
+                .await
+                .map_err(|e| format!("reload stream after compact: {e}"))?;
+            let instructions = format!(
+                "{}\n\n{}",
+                self.config.base_instructions.trim(),
+                self.plugins.describe_for_context()
+            );
+            self.context = LocalContext::build_initial(
+                &self.state,
+                &instructions,
+                self.config.max_recent_experiences,
+                Some(exp_id),
+                &stream,
+            );
+        }
+
+        Ok(outcome)
     }
 
     pub fn state(&self) -> &CoreState {
@@ -205,7 +263,7 @@ impl CharacterRuntime {
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<TurnOutcome, String> {
         let mut initial_batch = Vec::new();
-        let exp_id = match self.state.resolve_target_experience() {
+        let exp_id = match self.state.resolve_active_experience_for_device(&self.device_id) {
             Some(existing) => existing,
             None => {
                 let new_id = Uuid::now_v7();
@@ -426,7 +484,7 @@ impl CharacterRuntime {
     }
 
     async fn ensure_active_experience_id(&mut self) -> Result<Uuid, String> {
-        if let Some(exp_id) = self.state.resolve_target_experience() {
+        if let Some(exp_id) = self.state.resolve_active_experience_for_device(&self.device_id) {
             return Ok(exp_id);
         }
         let new_id = Uuid::now_v7();

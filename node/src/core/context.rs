@@ -296,7 +296,7 @@ fn format_experience_directory(state: &CoreState, max_experiences: usize) -> Opt
             exp.experience_id,
             title,
             format_status(exp.status),
-            exp.source_device_id
+            exp.last_active_device_id
         ));
     }
     Some(lines.join("\n"))

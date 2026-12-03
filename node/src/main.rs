@@ -25,6 +25,9 @@ async fn main() {
     );
 
     let plugins = PluginRegistry::new();
+    plugins
+        .register_tool_docs_capability()
+        .expect("register get-tool-docs");
     register_coding_tools(
         &plugins,
         config.workspace_root.clone(),

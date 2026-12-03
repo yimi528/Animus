@@ -43,6 +43,7 @@ pub struct ExperienceSummary {
     pub title: Option<String>,
     pub status: ExperienceStatus,
     pub source_device_id: String,
+    pub last_active_device_id: String,
     pub created_at: i64,
     pub last_active_at: i64,
     pub latest_checkpoint_id: Option<Uuid>,
@@ -155,6 +156,7 @@ impl CoreState {
                         title: title.clone(),
                         status: ExperienceStatus::Active,
                         source_device_id: event.source_device_id.clone(),
+                        last_active_device_id: event.source_device_id.clone(),
                         created_at: event.occurred_at,
                         last_active_at: event.occurred_at,
                         latest_checkpoint_id: None,
@@ -173,14 +175,20 @@ impl CoreState {
                     if let Some(new_status) = status {
                         exp.status = *new_status;
                     }
-                    exp.last_active_at = exp.last_active_at.max(event.occurred_at);
+                    if event.occurred_at >= exp.last_active_at {
+                        exp.last_active_at = event.occurred_at;
+                        exp.last_active_device_id = event.source_device_id.clone();
+                    }
                 }
             }
 
             EventPayload::InputRecorded { experience_id, .. }
             | EventPayload::AgentStepCompleted { experience_id, .. } => {
-                if let Some(exp) = self.experiences.get_mut(experience_id) {
-                    exp.last_active_at = exp.last_active_at.max(event.occurred_at);
+                if let Some(exp) = self.experiences.get_mut(experience_id)
+                    && event.occurred_at >= exp.last_active_at
+                {
+                    exp.last_active_at = event.occurred_at;
+                    exp.last_active_device_id = event.source_device_id.clone();
                 }
             }
 
@@ -207,7 +215,10 @@ impl CoreState {
 
                 if let Some(exp) = self.experiences.get_mut(experience_id) {
                     exp.latest_checkpoint_id = Some(event.event_id);
-                    exp.last_active_at = exp.last_active_at.max(event.occurred_at);
+                    if event.occurred_at >= exp.last_active_at {
+                        exp.last_active_at = event.occurred_at;
+                        exp.last_active_device_id = event.source_device_id.clone();
+                    }
                 }
             }
         }
@@ -255,13 +266,26 @@ impl CoreState {
         set
     }
 
-    /// Returns the most recently active `Active` experience. When `None`, the
-    /// caller should create an untitled `ExperienceCreated` before recording
-    /// a new input so no orphan stream events exist.
+    /// Returns the most recently active `Active` experience across all devices
+    /// for this character.
     pub fn resolve_target_experience(&self) -> Option<Uuid> {
         self.experiences
             .values()
             .filter(|exp| exp.status == ExperienceStatus::Active)
+            .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
+            .map(|exp| exp.experience_id)
+    }
+
+    /// Cognitive scoping order: Character first (`self.character_id`), Device
+    /// second (`device_id`). Returns the most recently active `Active` experience
+    /// on `device_id` so switching to another device loads only the directory
+    /// instead of pre-stuffing another device's raw stream.
+    pub fn resolve_active_experience_for_device(&self, device_id: &str) -> Option<Uuid> {
+        self.experiences
+            .values()
+            .filter(|exp| {
+                exp.status == ExperienceStatus::Active && exp.last_active_device_id == device_id
+            })
             .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
             .map(|exp| exp.experience_id)
     }

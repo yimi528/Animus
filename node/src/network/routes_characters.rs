@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::core::{CoreState, EventEnvelope, EventPayload, MemoryLayer, MemoryUpdateSource};
+use crate::core::{
+    CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, MemoryLayer,
+    MemoryUpdateSource,
+};
 use crate::runtime::{CharacterConfig, DreamingEngine, RuntimeStreamEvent};
 
 use super::state::ApiState;
@@ -40,6 +43,7 @@ pub fn router() -> Router<ApiState> {
             get(get_experience_stream),
         )
         .route("/api/v1/characters/{id}/dream", post(trigger_dream))
+        .route("/api/v1/characters/{id}/compact", post(trigger_compact))
         .route("/api/v1/characters/{id}/messages", post(send_message))
         .route(
             "/api/v1/characters/{id}/messages/stream",
@@ -263,6 +267,29 @@ async fn trigger_dream(
     .await
     .map_err(internal_err)?;
     Ok(Json(json!({ "outcome": format!("{outcome:?}") })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TriggerCompactBody {
+    #[serde(default)]
+    extra_references: Vec<CompactReference>,
+}
+
+async fn trigger_compact(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    body: Option<Json<TriggerCompactBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut rt = state
+        .open_character_runtime(&id)
+        .await
+        .map_err(not_found)?;
+    let extra_refs = body.map(|Json(b)| b.extra_references).unwrap_or_default();
+    let outcome = rt
+        .compact_now(CompactTrigger::Manual, extra_refs)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(json!(outcome)))
 }
 
 #[derive(Debug, Deserialize)]
