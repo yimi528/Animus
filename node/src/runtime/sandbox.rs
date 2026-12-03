@@ -10,14 +10,18 @@ use super::plugin::PluginRegistry;
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     pub memory_limit_bytes: usize,
-    pub timeout: Duration,
+    /// Default soft execution timeout for `run_js` when caller does not specify one.
+    pub default_timeout: Duration,
+    /// Optional hard upper bound for caller-requested `timeout_ms` (`None` = no hard cap).
+    pub max_timeout: Option<Duration>,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             memory_limit_bytes: 32 * 1024 * 1024, // 32 MiB
-            timeout: Duration::from_secs(5),
+            default_timeout: Duration::from_secs(60),
+            max_timeout: Some(Duration::from_secs(600)),
         }
     }
 }
@@ -46,10 +50,24 @@ impl JsSandbox {
         code: &str,
         plugins: PluginRegistry,
     ) -> Result<SandboxOutput, String> {
+        self.execute_with_timeout(code, plugins, None).await
+    }
+
+    pub async fn execute_with_timeout(
+        &self,
+        code: &str,
+        plugins: PluginRegistry,
+        timeout_override: Option<Duration>,
+    ) -> Result<SandboxOutput, String> {
+        let mut effective_timeout = timeout_override.unwrap_or(self.config.default_timeout);
+        if let Some(cap) = self.config.max_timeout {
+            effective_timeout = effective_timeout.min(cap);
+        }
+
         let runtime = AsyncRuntime::new().map_err(|e| format!("failed to init QuickJS: {e}"))?;
         runtime.set_memory_limit(self.config.memory_limit_bytes).await;
 
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Instant::now() + effective_timeout;
         runtime
             .set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)))
             .await;
@@ -140,9 +158,9 @@ impl JsSandbox {
             Ok::<String, String>(value_json)
         });
 
-        let value_json = tokio::time::timeout(self.config.timeout, run_future)
+        let value_json = tokio::time::timeout(effective_timeout, run_future)
             .await
-            .map_err(|_| format!("JS execution timed out after {:?}", self.config.timeout))?
+            .map_err(|_| format!("JS execution timed out after {effective_timeout:?}"))?
             .map_err(|e| format!("QuickJS job error: {e}"))??;
 
         let captured_logs = logs.lock().map(|g| g.clone()).unwrap_or_default();

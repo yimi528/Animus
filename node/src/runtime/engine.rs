@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
@@ -13,6 +13,7 @@ use super::character::CharacterConfig;
 use super::llm::{LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, RunJsArgs};
 use super::plugin::PluginRegistry;
 use super::sandbox::JsSandbox;
+use super::tools::TaskCompletionNotice;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnOutcome {
@@ -110,6 +111,29 @@ impl CharacterRuntime {
         self.commit_events(vec![event]).await
     }
 
+    /// Injects a completed background task event into the ledger and tail of
+    /// `LocalContext`, optionally waking the character's step loop to react.
+    pub async fn handle_task_completion(
+        &mut self,
+        notice: &TaskCompletionNotice,
+        wake_agent: bool,
+    ) -> Result<Option<TurnOutcome>, String> {
+        let exp_id = self.ensure_active_experience_id().await?;
+        let event = self.make_envelope(EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::ExternalTrigger,
+            content: notice.format_for_event(),
+        })?;
+        self.commit_events(vec![event]).await?;
+
+        if wake_agent {
+            let outcome = self.run_step_loop(exp_id).await?;
+            Ok(Some(outcome))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Processes a user message through the event-centric step loop.
     pub async fn handle_user_input(
         &mut self,
@@ -135,6 +159,10 @@ impl CharacterRuntime {
         })?);
         self.commit_events(initial_batch).await?;
 
+        self.run_step_loop(exp_id).await
+    }
+
+    async fn run_step_loop(&mut self, exp_id: Uuid) -> Result<TurnOutcome, String> {
         let cache_key = format!("{}:{}", self.device_id, self.config.character_id);
         let mut steps_executed = 0;
         let mut final_message = None;
@@ -223,7 +251,12 @@ impl CharacterRuntime {
             }
         };
 
-        match self.sandbox.execute(&args.code, self.plugins.clone()).await {
+        let timeout_override = args.timeout_ms.map(Duration::from_millis);
+        match self
+            .sandbox
+            .execute_with_timeout(&args.code, self.plugins.clone(), timeout_override)
+            .await
+        {
             Ok(out) => {
                 let text = if out.logs.is_empty() {
                     out.value_json

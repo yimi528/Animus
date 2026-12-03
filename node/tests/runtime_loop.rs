@@ -65,7 +65,8 @@ async fn js_sandbox_enforces_timeout_and_hot_pluggable_tools() {
     let plugins = PluginRegistry::new();
     let sandbox = JsSandbox::new(SandboxConfig {
         memory_limit_bytes: 16 * 1024 * 1024,
-        timeout: Duration::from_millis(200),
+        default_timeout: Duration::from_millis(200),
+        max_timeout: Some(Duration::from_secs(5)),
     });
 
     // Infinite loop must be interrupted cleanly without hanging the runtime.

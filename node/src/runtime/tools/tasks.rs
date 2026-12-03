@@ -1,0 +1,440 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
+
+use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, read_tail_from_file};
+
+pub const DEFAULT_BASH_WAIT_MS: u64 = 15_000;
+
+/// Event payload injected back into a character runtime when a background
+/// shell task finishes (or is killed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCompletionNotice {
+    pub task_id: String,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub killed: bool,
+    pub log_path: PathBuf,
+    pub tail_output: String,
+    pub truncated: bool,
+}
+
+impl TaskCompletionNotice {
+    pub fn format_for_event(&self) -> String {
+        let status = if self.killed {
+            "killed".to_string()
+        } else {
+            format!("exited({})", self.exit_code.unwrap_or(-1))
+        };
+        let trunc_note = if self.truncated {
+            format!(
+                "\n[Output truncated to tail. Full output: {}]",
+                self.log_path.display()
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "[background_task_finished] task_id={} status={} command=`{}` log_path={}\n{}{}",
+            self.task_id,
+            status,
+            self.command,
+            self.log_path.display(),
+            self.tail_output,
+            trunc_note
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskState {
+    Running,
+    Exited { exit_code: Option<i32> },
+    Killed,
+}
+
+struct TaskRecord {
+    command: String,
+    log_path: PathBuf,
+    started_at: Instant,
+    state: TaskState,
+    kill_tx: Option<oneshot::Sender<()>>,
+    /// When true, the caller already moved this task to background, so
+    /// completion should emit a `TaskCompletionNotice`.
+    notify_on_complete: bool,
+}
+
+/// Manages shell processes: commands exceeding `wait_ms` transition cleanly
+/// to background rather than being killed, and inject a completion event when done.
+#[derive(Clone)]
+pub struct BackgroundTaskManager {
+    blobs_dir: PathBuf,
+    default_cwd: PathBuf,
+    tasks: Arc<Mutex<HashMap<String, TaskRecord>>>,
+    completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
+}
+
+impl BackgroundTaskManager {
+    pub fn new(
+        blobs_dir: PathBuf,
+        default_cwd: PathBuf,
+        completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
+    ) -> Self {
+        let _ = fs::create_dir_all(&blobs_dir);
+        Self {
+            blobs_dir,
+            default_cwd,
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            completion_tx,
+        }
+    }
+
+    pub async fn run_bash(
+        &self,
+        command: String,
+        cwd: Option<String>,
+        wait_ms: u64,
+        background: bool,
+    ) -> Result<Value, String> {
+        fs::create_dir_all(&self.blobs_dir)
+            .map_err(|e| format!("failed to ensure blobs dir: {e}"))?;
+
+        let task_id = format!("task-{}", Uuid::now_v7());
+        let log_path = self.blobs_dir.join(format!("bash-{task_id}.log"));
+        let stdout_file =
+            File::create(&log_path).map_err(|e| format!("failed to create log file: {e}"))?;
+        let stderr_file = stdout_file
+            .try_clone()
+            .map_err(|e| format!("failed to clone log handle: {e}"))?;
+
+        let workdir = match cwd {
+            Some(c) if !c.trim().is_empty() => {
+                let p = Path::new(&c);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    self.default_cwd.join(p)
+                }
+            }
+            _ => self.default_cwd.clone(),
+        };
+
+        let mut cmd = build_shell_command(&command);
+        cmd.current_dir(&workdir)
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .stdin(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn command `{command}`: {e}"))?;
+
+        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<(Option<i32>, bool)>();
+
+        {
+            let mut guard = self.tasks.lock().unwrap();
+            guard.insert(
+                task_id.clone(),
+                TaskRecord {
+                    command: command.clone(),
+                    log_path: log_path.clone(),
+                    started_at: Instant::now(),
+                    state: TaskState::Running,
+                    kill_tx: Some(kill_tx),
+                    notify_on_complete: background,
+                },
+            );
+        }
+
+        let tasks_ref = Arc::clone(&self.tasks);
+        let completion_tx = self.completion_tx.clone();
+        let task_id_bg = task_id.clone();
+        let command_bg = command.clone();
+        let log_path_bg = log_path.clone();
+
+        tokio::spawn(async move {
+            let (exit_code, killed) = tokio::select! {
+                status = child.wait() => {
+                    let code = status.ok().and_then(|s| s.code());
+                    (code, false)
+                }
+                _ = &mut kill_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    (None, true)
+                }
+            };
+
+            let should_notify = {
+                let mut guard = tasks_ref.lock().unwrap();
+                if let Some(rec) = guard.get_mut(&task_id_bg) {
+                    rec.kill_tx = None;
+                    rec.state = if killed {
+                        TaskState::Killed
+                    } else {
+                        TaskState::Exited { exit_code }
+                    };
+                    rec.notify_on_complete
+                } else {
+                    false
+                }
+            };
+
+            let _ = done_tx.send((exit_code, killed));
+
+            if should_notify && let Some(tx) = completion_tx {
+                let tail = read_tail_from_file(&log_path_bg, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+                let _ = tx
+                    .send(TaskCompletionNotice {
+                        task_id: task_id_bg,
+                        command: command_bg,
+                        exit_code,
+                        killed,
+                        log_path: log_path_bg,
+                        tail_output: tail.content,
+                        truncated: tail.truncated,
+                    })
+                    .await;
+            }
+        });
+
+        if background {
+            return Ok(json!({
+                "status": "running",
+                "task_id": task_id,
+                "log_path": log_path.display().to_string(),
+                "notice": "Command started in background. A completion event will be injected automatically when it finishes.",
+            }));
+        }
+
+        match tokio::time::timeout(Duration::from_millis(wait_ms), done_rx).await {
+            Ok(Ok((exit_code, killed))) => {
+                let tail = read_tail_from_file(&log_path, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+                let notice = if tail.truncated {
+                    Some(format!(
+                        "[Showing last {} of {} lines. Full output saved to: {}]",
+                        tail.shown_lines,
+                        tail.total_lines,
+                        log_path.display()
+                    ))
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "status": if killed { "killed" } else { "exited" },
+                    "task_id": task_id,
+                    "exit_code": exit_code,
+                    "output": tail.content,
+                    "truncated": tail.truncated,
+                    "log_path": log_path.display().to_string(),
+                    "notice": notice,
+                }))
+            }
+            _ => {
+                // Transition to background cleanly without killing the process.
+                let mut should_emit_now = None;
+                {
+                    let mut guard = self.tasks.lock().unwrap();
+                    if let Some(rec) = guard.get_mut(&task_id) {
+                        rec.notify_on_complete = true;
+                        if rec.state != TaskState::Running {
+                            should_emit_now = Some(rec.state.clone());
+                        }
+                    }
+                }
+                if let Some(final_state) = should_emit_now
+                    && let Some(tx) = &self.completion_tx
+                {
+                    let (exit_code, killed) = match final_state {
+                        TaskState::Exited { exit_code } => (exit_code, false),
+                        TaskState::Killed => (None, true),
+                        TaskState::Running => (None, false),
+                    };
+                    let tail = read_tail_from_file(&log_path, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+                    let _ = tx
+                        .send(TaskCompletionNotice {
+                            task_id: task_id.clone(),
+                            command,
+                            exit_code,
+                            killed,
+                            log_path: log_path.clone(),
+                            tail_output: tail.content,
+                            truncated: tail.truncated,
+                        })
+                        .await;
+                }
+                let partial = read_tail_from_file(&log_path, 80, 16 * 1024);
+                Ok(json!({
+                    "status": "running",
+                    "task_id": task_id,
+                    "log_path": log_path.display().to_string(),
+                    "partial_output": partial.content,
+                    "notice": format!("Command is still running after {wait_ms}ms; moved to background and will inject a completion event when finished."),
+                }))
+            }
+        }
+    }
+
+    pub fn status(&self, task_id: &str) -> Result<Value, String> {
+        let guard = self.tasks.lock().unwrap();
+        let rec = guard
+            .get(task_id)
+            .ok_or_else(|| format!("unknown task `{task_id}`"))?;
+        let tail = read_tail_from_file(&rec.log_path, 200, 32 * 1024);
+        let (status, exit_code) = match rec.state {
+            TaskState::Running => ("running", None),
+            TaskState::Exited { exit_code } => ("exited", exit_code),
+            TaskState::Killed => ("killed", None),
+        };
+        Ok(json!({
+            "task_id": task_id,
+            "command": rec.command,
+            "status": status,
+            "exit_code": exit_code,
+            "elapsed_ms": rec.started_at.elapsed().as_millis() as u64,
+            "log_path": rec.log_path.display().to_string(),
+            "output_tail": tail.content,
+            "truncated": tail.truncated,
+        }))
+    }
+
+    pub fn kill(&self, task_id: &str) -> Result<Value, String> {
+        let mut guard = self.tasks.lock().unwrap();
+        let rec = guard
+            .get_mut(task_id)
+            .ok_or_else(|| format!("unknown task `{task_id}`"))?;
+        if let Some(tx) = rec.kill_tx.take() {
+            let _ = tx.send(());
+            Ok(json!({ "task_id": task_id, "killing": true }))
+        } else {
+            Ok(json!({ "task_id": task_id, "killing": false, "notice": "task already finished" }))
+        }
+    }
+}
+
+fn build_shell_command(command: &str) -> Command {
+    if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    }
+}
+
+pub struct BashTool {
+    manager: BackgroundTaskManager,
+}
+
+impl BashTool {
+    pub fn new(manager: BackgroundTaskManager) -> Self {
+        Self { manager }
+    }
+}
+
+impl HostCapability for BashTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "bash".into(),
+            signature: "{ command: string, cwd?: string, wait_ms?: number, background?: boolean } -> { status, task_id, exit_code?, output?, log_path, notice? }".into(),
+            description: "Run a shell command with Pi-style tail truncation; long commands move cleanly to background and inject a completion event when finished.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let manager = self.manager.clone();
+        Box::pin(async move {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string `command`".to_string())?
+                .to_string();
+            let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_BASH_WAIT_MS);
+            let background = args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            manager.run_bash(command, cwd, wait_ms, background).await
+        })
+    }
+}
+
+pub struct TaskStatusTool {
+    manager: BackgroundTaskManager,
+}
+
+impl TaskStatusTool {
+    pub fn new(manager: BackgroundTaskManager) -> Self {
+        Self { manager }
+    }
+}
+
+impl HostCapability for TaskStatusTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "task.status".into(),
+            signature: "{ task_id: string } -> { status, exit_code?, elapsed_ms, log_path, output_tail }".into(),
+            description: "Inspect status and tail output of a background shell task.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let manager = self.manager.clone();
+        Box::pin(async move {
+            let task_id = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string `task_id`".to_string())?;
+            manager.status(task_id)
+        })
+    }
+}
+
+pub struct TaskKillTool {
+    manager: BackgroundTaskManager,
+}
+
+impl TaskKillTool {
+    pub fn new(manager: BackgroundTaskManager) -> Self {
+        Self { manager }
+    }
+}
+
+impl HostCapability for TaskKillTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "task.kill".into(),
+            signature: "{ task_id: string } -> { task_id, killing }".into(),
+            description: "Terminate a running background shell task.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let manager = self.manager.clone();
+        Box::pin(async move {
+            let task_id = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string `task_id`".to_string())?;
+            manager.kill(task_id)
+        })
+    }
+}

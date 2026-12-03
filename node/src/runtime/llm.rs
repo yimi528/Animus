@@ -114,6 +114,10 @@ pub fn run_js_tool_definition() -> Value {
                 "code": {
                     "type": "string",
                     "description": "Async JavaScript body to run inside the QuickJS sandbox."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Optional timeout override in milliseconds for longer scripts."
                 }
             },
             "required": ["code"],
@@ -213,4 +217,6 @@ fn extract_message_text(item: &Value) -> String {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RunJsArgs {
     pub code: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
