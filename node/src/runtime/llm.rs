@@ -327,7 +327,7 @@ pub fn run_js_tool_definition() -> Value {
     json!({
         "type": "function",
         "name": RUN_JS_TOOL_NAME,
-        "description": "Execute a restricted async JavaScript snippet in QuickJS. Use `await callTool(name, args)` to invoke registered host tools and `return` the result.",
+        "description": "Execute a restricted async JavaScript snippet in QuickJS. Use `await callTool(name, args)` to invoke registered host tools (pass optional `device` in `args` to run on a paired remote machine, or omit it for the current machine) and `return` the result.",
         "parameters": {
             "type": "object",
             "properties": {

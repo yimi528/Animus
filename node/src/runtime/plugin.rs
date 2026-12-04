@@ -25,17 +25,37 @@ struct RegisteredCapability {
     capability: Arc<dyn HostCapability>,
 }
 
+/// Optional router injected by the P2P network layer so any tool call carrying
+/// `{ device: "<label-or-peer-id>" }` transparently forwards to that peer.
+pub trait RemoteToolRouter: Send + Sync {
+    fn local_device_id(&self) -> &str;
+    fn local_endpoint_id(&self) -> &str;
+    fn invoke_remote<'a>(
+        &'a self,
+        device_ref: &'a str,
+        tool_name: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, String>>;
+}
+
 /// Hot-pluggable capability registry.
 /// Registering or unregistering a plugin immediately updates available tools
 /// and cleans up all capabilities owned by that plugin.
 #[derive(Clone, Default)]
 pub struct PluginRegistry {
     inner: Arc<RwLock<BTreeMap<String, RegisteredCapability>>>,
+    remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
 }
 
 impl PluginRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_remote_router(&self, router: Arc<dyn RemoteToolRouter>) {
+        if let Ok(mut guard) = self.remote_router.write() {
+            *guard = Some(router);
+        }
     }
 
     pub fn register_plugin(
@@ -119,7 +139,7 @@ impl PluginRegistry {
         let mut lines = vec![
             "[available_js_tools] Inside `run_js`, call tools via `await callTool(name, args)`."
                 .to_string(),
-            "Only summaries are listed below. Call `await callTool(\"get-tool-docs\", { names: [\"...\"] })` to inspect exact parameter signatures before calling an unfamiliar tool."
+            "Most file/shell tools accept an optional `device` parameter (paired device label or peer_id); omit `device` to target the current machine. Call `await callTool(\"get-tool-docs\", { names: [\"...\"] })` for exact parameter docs."
                 .to_string(),
         ];
         for spec in specs {
@@ -138,7 +158,38 @@ impl PluginRegistry {
         Ok(())
     }
 
-    pub async fn invoke(&self, tool_name: &str, args: Value) -> Result<Value, String> {
+    pub async fn invoke(&self, tool_name: &str, mut args: Value) -> Result<Value, String> {
+        let target_device = args
+            .as_object_mut()
+            .and_then(|obj| obj.remove("device"))
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty());
+
+        if let Some(device_ref) = target_device {
+            let router = self
+                .remote_router
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+
+            match router {
+                Some(r)
+                    if !device_ref.eq_ignore_ascii_case(r.local_device_id())
+                        && device_ref != r.local_endpoint_id() =>
+                {
+                    return r.invoke_remote(&device_ref, tool_name, args).await;
+                }
+                Some(_) => {
+                    // Explicitly addressed the current machine -> fall through to local execution.
+                }
+                None => {
+                    return Err(format!(
+                        "cannot route tool `{tool_name}` to remote device `{device_ref}`: P2P networking is not attached"
+                    ));
+                }
+            }
+        }
+
         let capability = {
             let guard = self
                 .inner

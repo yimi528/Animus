@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -24,6 +25,8 @@ pub struct PeerRecord {
     pub peer_id: String,
     pub label: String,
     pub scopes: BTreeSet<PeerScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_addr: Option<EndpointAddr>,
     pub added_at: i64,
 }
 
@@ -67,6 +70,16 @@ impl PeerStore {
         label: impl Into<String>,
         scopes: impl IntoIterator<Item = PeerScope>,
     ) -> Result<PeerRecord, String> {
+        self.upsert_peer_with_addr(peer_id, label, scopes, None)
+    }
+
+    pub fn upsert_peer_with_addr(
+        &self,
+        peer_id: impl Into<String>,
+        label: impl Into<String>,
+        scopes: impl IntoIterator<Item = PeerScope>,
+        endpoint_addr: Option<EndpointAddr>,
+    ) -> Result<PeerRecord, String> {
         let peer_id = peer_id.into();
         if peer_id.trim().is_empty() {
             return Err("peer_id must not be empty".to_string());
@@ -80,6 +93,7 @@ impl PeerStore {
             peer_id: peer_id.clone(),
             label: label.into(),
             scopes: scopes.into_iter().collect(),
+            endpoint_addr,
             added_at: now_ms,
         };
 
@@ -107,6 +121,19 @@ impl PeerStore {
 
     pub fn list_peers(&self) -> Vec<PeerRecord> {
         self.peers.read().unwrap().values().cloned().collect()
+    }
+
+    /// Resolves a paired device by exact `peer_id` or case-insensitive `label`.
+    pub fn resolve(&self, device_ref: &str) -> Option<PeerRecord> {
+        let guard = self.peers.read().unwrap();
+        if let Some(rec) = guard.get(device_ref) {
+            return Some(rec.clone());
+        }
+        let needle = device_ref.trim();
+        guard
+            .values()
+            .find(|rec| rec.label.eq_ignore_ascii_case(needle))
+            .cloned()
     }
 
     pub fn check_auth(&self, peer_id: &str, required: PeerScope) -> AuthResult {

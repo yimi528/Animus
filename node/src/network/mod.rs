@@ -10,8 +10,8 @@ use axum::{Json, Router, routing::get};
 use serde::Serialize;
 
 pub use p2p::{
-    ANIMUS_RPC_ALPN, AuthResult, IncomingNotification, P2pNode, PeerRecord, PeerScope, PeerStore,
-    RpcRequest, RpcResponse,
+    ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, IncomingNotification, IrohRemoteRouter,
+    P2pNode, PeerRecord, PeerScope, PeerStore, RpcRequest, RpcResponse, attach_p2p_routing,
 };
 pub use state::ApiState;
 

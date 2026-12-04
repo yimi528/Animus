@@ -64,8 +64,8 @@ impl HostCapability for ReadTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "read".into(),
-            signature: "{ path: string, offset?: number, limit?: number } -> { content, start_line, end_line, total_lines, truncated, notice? }".into(),
-            description: "Read text file with 1-based line offset/limit and Pi-style head truncation.".into(),
+            signature: "{ path: string, offset?: number, limit?: number, device?: string } -> { content, start_line, end_line, total_lines, truncated, notice? }".into(),
+            description: "Read text file with 1-based line offset/limit and Pi-style head truncation (optional `device` targets a paired peer).".into(),
         }
     }
 
@@ -117,8 +117,8 @@ impl HostCapability for WriteTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "write".into(),
-            signature: "{ path: string, content: string } -> { path, bytes, lines }".into(),
-            description: "Atomically create or overwrite a text file (auto-creates parent dirs).".into(),
+            signature: "{ path: string, content: string, device?: string } -> { path, bytes, lines }".into(),
+            description: "Atomically create or overwrite a text file (optional `device` targets a paired peer).".into(),
         }
     }
 
@@ -160,8 +160,8 @@ impl HostCapability for EditTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "edit".into(),
-            signature: "{ path: string, oldText: string, newText: string } -> { path, replaced: true }".into(),
-            description: "Replace a single exact, unique occurrence of `oldText` with `newText` atomically.".into(),
+            signature: "{ path: string, oldText: string, newText: string, device?: string } -> { path, replaced: true }".into(),
+            description: "Replace a single exact, unique occurrence of `oldText` with `newText` atomically (optional `device` targets a paired peer).".into(),
         }
     }
 

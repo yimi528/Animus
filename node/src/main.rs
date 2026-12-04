@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use animus_node::network::{ApiState, P2pNode, PeerStore, build_api_router};
+use animus_node::network::{ApiState, P2pNode, PeerStore, attach_p2p_routing, build_api_router};
 use animus_node::runtime::{NodeConfig, PluginRegistry, register_coding_tools};
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use tokio::net::TcpListener;
@@ -46,7 +46,7 @@ async fn main() {
         &paths.device_key,
         peers,
         store,
-        plugins,
+        plugins.clone(),
         None,
         true,
     )
@@ -54,6 +54,7 @@ async fn main() {
     {
         Ok(p2p) => {
             println!("iroh p2p ready: endpoint_id={}", p2p.endpoint_id());
+            attach_p2p_routing(&plugins, p2p.clone()).expect("attach P2P tool routing");
             state = state.with_p2p(p2p);
         }
         Err(err) => {

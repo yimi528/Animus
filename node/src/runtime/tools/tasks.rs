@@ -349,8 +349,8 @@ impl HostCapability for BashTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "bash".into(),
-            signature: "{ command: string, cwd?: string, wait_ms?: number, background?: boolean } -> { status, task_id, exit_code?, output?, log_path, notice? }".into(),
-            description: "Run a shell command with Pi-style tail truncation; long commands move cleanly to background and inject a completion event when finished.".into(),
+            signature: "{ command: string, cwd?: string, wait_ms?: number, background?: boolean, device?: string } -> { status, task_id, exit_code?, output?, log_path, notice? }".into(),
+            description: "Run a shell command with Pi-style tail truncation (optional `device` runs on a paired peer; slow commands move cleanly to background).".into(),
         }
     }
 

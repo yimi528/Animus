@@ -24,7 +24,9 @@ pub use llm::{
     LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta, StreamDeltaField,
     run_js_tool_definition,
 };
-pub use plugin::{BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry};
+pub use plugin::{
+    BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry, RemoteToolRouter,
+};
 pub use sandbox::{JsSandbox, SandboxConfig, SandboxOutput};
 pub use tools::{
     BackgroundTaskManager, CORE_CODING_PLUGIN_ID, CORE_MEMORY_PLUGIN_ID, TaskCompletionNotice,

@@ -6,8 +6,12 @@ use std::time::Duration;
 use animus_node::core::{EventEnvelope, EventPayload, InputOrigin};
 use animus_node::network::{
     IncomingNotification, P2pNode, PeerScope, PeerStore, RpcRequest, RpcResponse,
+    attach_p2p_routing,
 };
-use animus_node::runtime::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
+use animus_node::runtime::{
+    BoxFuture, CapabilitySpec, HostCapability, JsSandbox, PluginRegistry, SandboxConfig,
+    register_coding_tools,
+};
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -250,6 +254,113 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
         .expect("notify channel open");
     assert_eq!(received.from_peer_id, pc_id);
     assert_eq!(received.message, "PC updated experience directory");
+
+    node_pc.shutdown().await;
+    node_mac.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_quickjs_reads_writes_edits_across_devices_via_optional_device_param() {
+    let dir_mac = TempDir::new("xdev-mac");
+    let dir_pc = TempDir::new("xdev-pc");
+    let paths_mac = DataPaths::from_root(&dir_mac.path);
+    let paths_pc = DataPaths::from_root(&dir_pc.path);
+    let ws_mac = dir_mac.path.join("ws");
+    let ws_pc = dir_pc.path.join("ws");
+    fs::create_dir_all(&ws_mac).unwrap();
+    fs::create_dir_all(&ws_pc).unwrap();
+
+    let store_mac = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_mac).unwrap());
+    let store_pc = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_pc).unwrap());
+
+    let plugins_mac = PluginRegistry::new();
+    register_coding_tools(&plugins_mac, ws_mac.clone(), paths_mac.blobs_dir.clone(), None).unwrap();
+
+    let plugins_pc = PluginRegistry::new();
+    register_coding_tools(&plugins_pc, ws_pc.clone(), paths_pc.blobs_dir.clone(), None).unwrap();
+
+    let peers_mac = PeerStore::load_or_empty(paths_mac.root().join("peers.json")).unwrap();
+    let peers_pc = PeerStore::load_or_empty(paths_pc.root().join("peers.json")).unwrap();
+
+    let node_mac = P2pNode::start(
+        "mac",
+        &paths_mac.device_key,
+        peers_mac.clone(),
+        store_mac,
+        plugins_mac.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_pc = P2pNode::start(
+        "pc",
+        &paths_pc.device_key,
+        peers_pc.clone(),
+        store_pc,
+        plugins_pc.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Mutually pair Mac <-> PC with RpcTool scope and direct addresses.
+    peers_mac
+        .upsert_peer_with_addr(
+            node_pc.endpoint_id(),
+            "pc",
+            [PeerScope::Capabilities, PeerScope::RpcTool],
+            Some(node_pc.endpoint_addr()),
+        )
+        .unwrap();
+    peers_pc
+        .upsert_peer_with_addr(
+            node_mac.endpoint_id(),
+            "mac",
+            [PeerScope::Capabilities, PeerScope::RpcTool],
+            Some(node_mac.endpoint_addr()),
+        )
+        .unwrap();
+
+    attach_p2p_routing(&plugins_mac, node_mac.clone()).unwrap();
+    attach_p2p_routing(&plugins_pc, node_pc.clone()).unwrap();
+
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+    let out = sandbox
+        .execute(
+            r#"
+            const devs = await callTool("devices.list");
+            // Omit `device` -> runs locally on Mac.
+            await callTool("write", { path: "local.txt", content: "written on mac" });
+            // Pass `device: "pc"` -> transparently runs over Iroh QUIC on PC.
+            await callTool("write", { path: "remote.txt", content: "hello pc", device: "pc" });
+            await callTool("edit", { path: "remote.txt", oldText: "pc", newText: "PC_WORLD", device: "pc" });
+            const remoteRead = await callTool("read", { path: "remote.txt", device: "pc" });
+            const remoteBash = await callTool("bash", { command: "echo ran_on_pc", device: "pc", wait_ms: 3000 });
+            return {
+                current: devs.current.device_id,
+                peer_count: devs.peers.length,
+                remote_content: remoteRead.content,
+                bash_out: remoteBash.output
+            };
+            "#,
+            plugins_mac,
+        )
+        .await
+        .expect("cross-device QuickJS workflow");
+
+    let val: Value = serde_json::from_str(&out.value_json).unwrap();
+    assert_eq!(val["current"], "mac");
+    assert_eq!(val["peer_count"], 1);
+    assert_eq!(val["remote_content"], "hello PC_WORLD");
+    assert_eq!(val["bash_out"], "ran_on_pc");
+
+    // Verify physical disk separation: local.txt only on Mac, remote.txt only on PC.
+    assert_eq!(fs::read_to_string(ws_mac.join("local.txt")).unwrap(), "written on mac");
+    assert!(!ws_mac.join("remote.txt").exists());
+    assert_eq!(fs::read_to_string(ws_pc.join("remote.txt")).unwrap(), "hello PC_WORLD");
+    assert!(!ws_pc.join("local.txt").exists());
 
     node_pc.shutdown().await;
     node_mac.shutdown().await;

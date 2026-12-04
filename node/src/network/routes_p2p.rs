@@ -46,6 +46,8 @@ struct UpsertPeerBody {
     peer_id: String,
     label: String,
     scopes: BTreeSet<PeerScope>,
+    #[serde(default)]
+    endpoint_addr: Option<EndpointAddr>,
 }
 
 async fn upsert_peer(
@@ -54,7 +56,7 @@ async fn upsert_peer(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let rec = state
         .peers
-        .upsert_peer(body.peer_id, body.label, body.scopes)
+        .upsert_peer_with_addr(body.peer_id, body.label, body.scopes, body.endpoint_addr)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     Ok(Json(json!(rec)))
 }
