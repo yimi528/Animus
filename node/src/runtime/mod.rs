@@ -7,6 +7,7 @@ pub mod compact;
 pub mod config;
 pub mod dreaming;
 pub mod engine;
+pub mod fix;
 pub mod llm;
 pub mod plugin;
 pub mod sandbox;
@@ -15,12 +16,14 @@ pub mod tools;
 pub use character::CharacterConfig;
 pub use compact::{CompactEngine, CompactOutcome};
 pub use config::{
-    BashSettings, BashSettingsPatch, LlmSettings, LlmSettingsPatch, NodeConfig, NodeConfigPatch,
-    P2pRelayMode, P2pSettings, P2pSettingsPatch, PublicLlmSettings, PublicNodeConfig,
-    SandboxSettings, SandboxSettingsPatch,
+    BashSettings, BashSettingsPatch, CloudSettings, CloudSettingsPatch, LlmSettings,
+    LlmSettingsPatch, NodeConfig, NodeConfigPatch, P2pRelayMode, P2pSettings, P2pSettingsPatch,
+    PublicCloudSettings, PublicLlmSettings, PublicNodeConfig, SandboxSettings,
+    SandboxSettingsPatch,
 };
 pub use dreaming::{DreamOutcome, DreamingEngine};
 pub use engine::{CharacterRuntime, RuntimeStreamEvent, TurnOutcome};
+pub use fix::{ConflictFixEngine, ConflictFixOutcome};
 pub use llm::{
     LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta, StreamDeltaField,
     run_js_tool_definition,

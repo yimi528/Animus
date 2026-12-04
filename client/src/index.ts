@@ -15,6 +15,7 @@ export type {
   P2pSettings,
   PeerRecord,
   PeerScope,
+  PublicCloudSettings,
   PublicLlmSettings,
   PublicNodeConfig,
   RuntimeStreamEvent,

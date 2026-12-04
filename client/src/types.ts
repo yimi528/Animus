@@ -22,6 +22,11 @@ export interface P2pSettings {
   udp_port: number | null;
 }
 
+export interface PublicCloudSettings {
+  sync_url: string | null;
+  sync_token_set: boolean;
+}
+
 export interface PublicNodeConfig {
   device_id: string;
   workspace_root: string;
@@ -29,6 +34,7 @@ export interface PublicNodeConfig {
   sandbox: SandboxSettings;
   bash: BashSettings;
   p2p: P2pSettings;
+  cloud: PublicCloudSettings;
 }
 
 export interface NodeConfigPatch {
@@ -51,6 +57,10 @@ export interface NodeConfigPatch {
     relay_mode?: P2pRelayMode;
     relay_url?: string | null;
     udp_port?: number | null;
+  };
+  cloud?: {
+    sync_url?: string | null;
+    sync_token?: string | null;
   };
 }
 

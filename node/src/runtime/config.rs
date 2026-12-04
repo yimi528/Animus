@@ -87,6 +87,16 @@ pub struct P2pSettings {
     pub udp_port: Option<u16>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CloudSettings {
+    /// Cloudflare Workers authoritative ledger base URL (e.g. `https://animus-sync.example.workers.dev`).
+    #[serde(default)]
+    pub sync_url: Option<String>,
+    /// Optional Bearer token verified by the Cloudflare Worker.
+    #[serde(default)]
+    pub sync_token: Option<String>,
+}
+
 /// Full hot-configurable settings for a local Animus node (`config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeConfig {
@@ -100,6 +110,8 @@ pub struct NodeConfig {
     pub bash: BashSettings,
     #[serde(default)]
     pub p2p: P2pSettings,
+    #[serde(default)]
+    pub cloud: CloudSettings,
 }
 
 impl NodeConfig {
@@ -111,6 +123,7 @@ impl NodeConfig {
             sandbox: SandboxSettings::default(),
             bash: BashSettings::default(),
             p2p: P2pSettings::default(),
+            cloud: CloudSettings::default(),
         }
     }
 
@@ -196,6 +209,14 @@ impl NodeConfig {
                 self.p2p.udp_port = v;
             }
         }
+        if let Some(cloud) = patch.cloud {
+            if let Some(v) = cloud.sync_url {
+                self.cloud.sync_url = v;
+            }
+            if let Some(v) = cloud.sync_token {
+                self.cloud.sync_token = v;
+            }
+        }
     }
 
     pub fn to_public(&self) -> PublicNodeConfig {
@@ -210,6 +231,14 @@ impl NodeConfig {
             sandbox: self.sandbox.clone(),
             bash: self.bash.clone(),
             p2p: self.p2p.clone(),
+            cloud: PublicCloudSettings {
+                sync_url: self.cloud.sync_url.clone(),
+                sync_token_set: self
+                    .cloud
+                    .sync_token
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            },
         }
     }
 }
@@ -223,6 +252,13 @@ pub struct PublicNodeConfig {
     pub sandbox: SandboxSettings,
     pub bash: BashSettings,
     pub p2p: P2pSettings,
+    pub cloud: PublicCloudSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicCloudSettings {
+    pub sync_url: Option<String>,
+    pub sync_token_set: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +276,13 @@ pub struct NodeConfigPatch {
     pub sandbox: Option<SandboxSettingsPatch>,
     pub bash: Option<BashSettingsPatch>,
     pub p2p: Option<P2pSettingsPatch>,
+    pub cloud: Option<CloudSettingsPatch>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CloudSettingsPatch {
+    pub sync_url: Option<Option<String>>,
+    pub sync_token: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
