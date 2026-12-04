@@ -22,8 +22,9 @@ pub fn register_memory_tools(
     device_id: impl Into<String>,
     store: StoreHandle,
 ) -> Result<(), String> {
+    let character_id = character_id.into();
     let ctx = MemoryToolContext {
-        character_id: character_id.into(),
+        character_id: character_id.clone(),
         device_id: device_id.into(),
         store,
     };
@@ -36,7 +37,7 @@ pub fn register_memory_tools(
         Arc::new(MemoryReadTool(ctx.clone())),
         Arc::new(MemoryUpdateRecentTool(ctx)),
     ];
-    registry.register_plugin(CORE_MEMORY_PLUGIN_ID, capabilities)?;
+    registry.register_plugin(CORE_MEMORY_PLUGIN_ID, Some(character_id), capabilities)?;
     Ok(())
 }
 

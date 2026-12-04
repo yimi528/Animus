@@ -49,8 +49,10 @@ impl JsSandbox {
         &self,
         code: &str,
         plugins: PluginRegistry,
+        cid_from_runtime: Option<String>,
     ) -> Result<SandboxOutput, String> {
-        self.execute_with_timeout(code, plugins, None).await
+        self.execute_with_timeout(code, plugins, None, cid_from_runtime)
+            .await
     }
 
     pub async fn execute_with_timeout(
@@ -58,6 +60,7 @@ impl JsSandbox {
         code: &str,
         plugins: PluginRegistry,
         timeout_override: Option<Duration>,
+        cid_from_runtime: Option<String>,
     ) -> Result<SandboxOutput, String> {
         let mut effective_timeout = timeout_override.unwrap_or(self.config.default_timeout);
         if let Some(cap) = self.config.max_timeout {
@@ -94,13 +97,15 @@ impl JsSandbox {
                 .map_err(|e| format!("failed to expose __host_log: {e}"))?;
 
             let plugins_for_js = plugins.clone();
+            let cid_for_js = cid_from_runtime.clone();
             let call_fn = Function::new(
                 ctx.clone(),
                 Async(move |name: String, args_json: String| {
                     let reg = plugins_for_js.clone();
+                    let cid = cid_for_js.clone();
                     async move {
                         let outcome = match serde_json::from_str::<serde_json::Value>(&args_json) {
-                            Ok(parsed) => match reg.invoke(&name, parsed).await {
+                            Ok(parsed) => match reg.invoke(&name, parsed, cid).await {
                                 Ok(val) => json!({ "ok": true, "value": val }),
                                 Err(err) => json!({ "ok": false, "error": err }),
                             },

@@ -67,7 +67,7 @@ async fn tool_summary_prefix_omits_signatures_and_get_tool_docs_discovers_them()
     .unwrap();
 
     // Top-level context text contains concise summaries only, NOT parameter signatures.
-    let summary_text = plugins.describe_for_context();
+    let summary_text = plugins.describe_for_context(Some("cloudra"));
     assert!(summary_text.contains("get-tool-docs"));
     assert!(summary_text.contains("- read:"));
     assert!(summary_text.contains("- edit:"));
@@ -80,6 +80,7 @@ async fn tool_summary_prefix_omits_signatures_and_get_tool_docs_discovers_them()
         .execute(
             r#"return await callTool("get-tool-docs", { names: ["edit", "bash", "nonexistent"] });"#,
             plugins,
+            Some("cloudra".into()),
         )
         .await
         .expect("get-tool-docs call");
@@ -277,6 +278,94 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
         return res.events.some(e => e.payload.content === "ORIGINAL_PRE_COMPACT_USER_MESSAGE");
         "#
     );
-    let expanded = sandbox.execute(&expand_script, plugins).await.unwrap();
+    let expanded = sandbox
+        .execute(&expand_script, plugins, Some("cloudra".into()))
+        .await
+        .unwrap();
     assert_eq!(expanded.value_json, "true");
+}
+
+#[tokio::test]
+async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
+    let dir = TempDir::new("char-plugin-isolation");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+
+    let plugins = PluginRegistry::new();
+    plugins.register_tool_docs_capability().unwrap();
+
+    // Register `core.memory` for TWO distinct characters into the SAME shared PluginRegistry.
+    animus_node::runtime::register_memory_tools(&plugins, "cloudra", "mac", store.clone()).unwrap();
+    animus_node::runtime::register_memory_tools(&plugins, "alice", "mac", store.clone()).unwrap();
+
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+
+    // Cloudra writes her own UserRecent memory.
+    sandbox
+        .execute(
+            r#"await callTool("memory.update_recent", { content: "Cloudra secret note" });"#,
+            plugins.clone(),
+            Some("cloudra".into()),
+        )
+        .await
+        .unwrap();
+
+    // Alice writes her own UserRecent memory.
+    sandbox
+        .execute(
+            r#"await callTool("memory.update_recent", { content: "Alice secret note" });"#,
+            plugins.clone(),
+            Some("alice".into()),
+        )
+        .await
+        .unwrap();
+
+    // Each character reads ONLY their own memory despite sharing the same PluginRegistry.
+    let cloudra_read = sandbox
+        .execute(
+            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+            plugins.clone(),
+            Some("cloudra".into()),
+        )
+        .await
+        .unwrap();
+    let alice_read = sandbox
+        .execute(
+            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+            plugins.clone(),
+            Some("alice".into()),
+        )
+        .await
+        .unwrap();
+
+    assert!(cloudra_read.value_json.contains("Cloudra secret note"));
+    assert!(!cloudra_read.value_json.contains("Alice secret note"));
+    assert!(alice_read.value_json.contains("Alice secret note"));
+    assert!(!alice_read.value_json.contains("Cloudra secret note"));
+
+    // Unregistering Alice's memory plugin leaves Cloudra's memory plugin intact.
+    let removed = plugins
+        .unregister_plugin(animus_node::runtime::CORE_MEMORY_PLUGIN_ID, Some("alice".into()))
+        .unwrap();
+    assert!(removed.contains(&"memory.read".to_string()));
+
+    let cloudra_still_ok = sandbox
+        .execute(
+            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+            plugins.clone(),
+            Some("cloudra".into()),
+        )
+        .await
+        .unwrap();
+    assert!(cloudra_still_ok.value_json.contains("Cloudra secret note"));
+
+    let alice_err = sandbox
+        .execute(
+            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+            plugins,
+            Some("alice".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(alice_err.contains("unknown or unloaded tool"));
 }

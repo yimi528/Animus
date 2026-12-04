@@ -69,7 +69,7 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
 
     let plugins_mac = PluginRegistry::new();
     plugins_mac
-        .register_plugin("remote-demo", vec![Arc::new(EchoTool)])
+        .register_plugin("remote-demo", None, vec![Arc::new(EchoTool)])
         .unwrap();
     let plugins_pc = PluginRegistry::new();
 
@@ -141,6 +141,7 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
             RpcRequest::InvokeTool {
                 tool_name: "remote.echo".into(),
                 arguments_json: r#"{"text":"nope"}"#.into(),
+                character_id: None,
             },
         )
         .await
@@ -224,6 +225,7 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
             RpcRequest::InvokeTool {
                 tool_name: "remote.echo".into(),
                 arguments_json: r#"{"text":"hello_iroh"}"#.into(),
+                character_id: None,
             },
         )
         .await
@@ -346,6 +348,7 @@ async fn agent_quickjs_reads_writes_edits_across_devices_via_optional_device_par
             };
             "#,
             plugins_mac,
+            None,
         )
         .await
         .expect("cross-device QuickJS workflow");

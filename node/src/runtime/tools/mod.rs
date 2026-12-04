@@ -58,6 +58,6 @@ pub fn register_coding_tools(
         Arc::new(TaskStatusTool::new(manager.clone())),
         Arc::new(TaskKillTool::new(manager.clone())),
     ];
-    registry.register_plugin(CORE_CODING_PLUGIN_ID, capabilities)?;
+    registry.register_plugin(CORE_CODING_PLUGIN_ID, None, capabilities)?;
     Ok(manager)
 }

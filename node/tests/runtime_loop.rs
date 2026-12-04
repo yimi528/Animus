@@ -71,7 +71,7 @@ async fn js_sandbox_enforces_timeout_and_hot_pluggable_tools() {
 
     // Infinite loop must be interrupted cleanly without hanging the runtime.
     let loop_err = sandbox
-        .execute("while (true) {}", plugins.clone())
+        .execute("while (true) {}", plugins.clone(), None)
         .await
         .expect_err("infinite loop should fail");
     assert!(
@@ -81,7 +81,7 @@ async fn js_sandbox_enforces_timeout_and_hot_pluggable_tools() {
 
     // Hot-register a plugin and call it from QuickJS via `await callTool(...)`.
     plugins
-        .register_plugin("math-plugin", vec![Arc::new(MathAddCapability)])
+        .register_plugin("math-plugin", None, vec![Arc::new(MathAddCapability)])
         .expect("register plugin");
 
     let out = sandbox
@@ -92,6 +92,7 @@ async fn js_sandbox_enforces_timeout_and_hot_pluggable_tools() {
             return { doubled: r.sum * 2 };
             "#,
             plugins.clone(),
+            None,
         )
         .await
         .expect("sandbox execution should succeed");
@@ -100,7 +101,7 @@ async fn js_sandbox_enforces_timeout_and_hot_pluggable_tools() {
 
     // Hot-unregister disposes the capability immediately.
     let removed = plugins
-        .unregister_plugin("math-plugin")
+        .unregister_plugin("math-plugin", None)
         .expect("unregister plugin");
     assert_eq!(removed, vec!["math.add"]);
 
@@ -108,6 +109,7 @@ async fn js_sandbox_enforces_timeout_and_hot_pluggable_tools() {
         .execute(
             r#"return await callTool("math.add", { a: 1, b: 2 });"#,
             plugins,
+            None,
         )
         .await
         .expect_err("unloaded tool must fail");
@@ -266,7 +268,7 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).expect("open store"));
     let plugins = PluginRegistry::new();
     plugins
-        .register_plugin("math", vec![Arc::new(MathAddCapability)])
+        .register_plugin("math", None, vec![Arc::new(MathAddCapability)])
         .unwrap();
 
     let llm = Arc::new(ScriptedTwoStepLlm {

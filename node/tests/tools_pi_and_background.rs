@@ -71,6 +71,7 @@ async fn pi_file_tools_work_via_quickjs_with_pagination_and_unique_edit() {
             return { page1, page2 };
             "#,
             plugins.clone(),
+            None,
         )
         .await
         .expect("file workflow in sandbox");
@@ -94,6 +95,7 @@ async fn pi_file_tools_work_via_quickjs_with_pagination_and_unique_edit() {
             return await callTool("edit", { path: "dup.txt", oldText: "foo", newText: "bar" });
             "#,
             plugins,
+            None,
         )
         .await
         .expect_err("duplicate oldText must be rejected");
@@ -151,6 +153,7 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
         .execute(
             r#"return await callTool("bash", { command: "echo fast_ok", wait_ms: 3000 });"#,
             plugins.clone(),
+            None,
         )
         .await
         .expect("fast bash");
@@ -164,6 +167,7 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
         .execute(
             r#"return await callTool("bash", { command: "sleep 0.25 && echo bg_done_payload", wait_ms: 50 });"#,
             plugins.clone(),
+            None,
         )
         .await
         .expect("slow bash");
@@ -219,6 +223,7 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
             return { started, st, killed };
             "#,
             plugins,
+            None,
         )
         .await
         .expect("background kill flow");

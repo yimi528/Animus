@@ -218,7 +218,10 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
         e_c2.event_id, e_c2.event_id
     );
 
-    let out = sandbox.execute(&script, plugins).await.unwrap();
+    let out = sandbox
+        .execute(&script, plugins, Some("cloudra".into()))
+        .await
+        .unwrap();
     let val: Value = serde_json::from_str(&out.value_json).unwrap();
     assert_eq!(val["direct_count"], 1);
     assert_eq!(val["full_count"], 2);

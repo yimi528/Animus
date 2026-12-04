@@ -259,7 +259,7 @@ async fn dispatch_request(
 
     match request {
         RpcRequest::GetCapabilities => {
-            let tools = plugins.list_specs().into_iter().map(|s| s.name).collect();
+            let tools = plugins.list_specs(None).into_iter().map(|s| s.name).collect();
             RpcResponse::Capabilities {
                 device_id: local_device_id.to_string(),
                 endpoint_id: local_endpoint_id.to_string(),
@@ -317,8 +317,9 @@ async fn dispatch_request(
         RpcRequest::InvokeTool {
             tool_name,
             arguments_json,
+            character_id,
         } => match serde_json::from_str::<serde_json::Value>(&arguments_json) {
-            Ok(args) => match plugins.invoke(&tool_name, args).await {
+            Ok(args) => match plugins.invoke(&tool_name, args, character_id).await {
                 Ok(val) => RpcResponse::ToolOutput {
                     output_json: val.to_string(),
                 },

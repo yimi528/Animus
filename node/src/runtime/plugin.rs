@@ -35,6 +35,7 @@ pub trait RemoteToolRouter: Send + Sync {
         device_ref: &'a str,
         tool_name: &'a str,
         args: Value,
+        cid_from_runtime: Option<String>,
     ) -> BoxFuture<'a, Result<Value, String>>;
 }
 
@@ -43,7 +44,7 @@ pub trait RemoteToolRouter: Send + Sync {
 /// and cleans up all capabilities owned by that plugin.
 #[derive(Clone, Default)]
 pub struct PluginRegistry {
-    inner: Arc<RwLock<BTreeMap<String, RegisteredCapability>>>,
+    inner: Arc<RwLock<BTreeMap<(String, Option<String>), RegisteredCapability>>>,
     remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
 }
 
@@ -61,6 +62,7 @@ impl PluginRegistry {
     pub fn register_plugin(
         &self,
         plugin_id: impl Into<String>,
+        cid_from_runtime: Option<String>,
         capabilities: Vec<Arc<dyn HostCapability>>,
     ) -> Result<Vec<String>, String> {
         let plugin_id = plugin_id.into();
@@ -76,25 +78,26 @@ impl PluginRegistry {
         // Check for name collisions against other plugins before mutating.
         for cap in &capabilities {
             let name = cap.spec().name;
-            if let Some(existing) = guard.get(&name)
+            if let Some(existing) = guard.get(&(name.clone(), cid_from_runtime.clone()))
                 && existing.plugin_id != plugin_id
             {
                 return Err(format!(
-                    "capability `{name}` is already owned by plugin `{}`",
+                    "capability `{name}` is already owned by plugin `{}` \
+                    in scope {cid_from_runtime:?}",
                     existing.plugin_id
                 ));
             }
         }
 
-        // Replace any previous registration from the same plugin (supports hot reload).
-        guard.retain(|_, entry| entry.plugin_id != plugin_id);
+        // Replace any previous registration from the same plugin in the same scope (supports hot reload).
+        guard.retain(|(_, cid), entry| entry.plugin_id != plugin_id || cid != &cid_from_runtime);
 
         let mut registered = Vec::with_capacity(capabilities.len());
         for cap in capabilities {
             let name = cap.spec().name;
             registered.push(name.clone());
             guard.insert(
-                name,
+                (name, cid_from_runtime.clone()),
                 RegisteredCapability {
                     plugin_id: plugin_id.clone(),
                     capability: cap,
@@ -104,8 +107,12 @@ impl PluginRegistry {
         Ok(registered)
     }
 
-    /// Unregisters a plugin and disposes all capabilities it registered.
-    pub fn unregister_plugin(&self, plugin_id: &str) -> Result<Vec<String>, String> {
+    /// Unregisters a plugin and disposes all capabilities it registered in the given scope.
+    pub fn unregister_plugin(
+        &self,
+        plugin_id: &str,
+        cid_from_runtime: Option<String>,
+    ) -> Result<Vec<String>, String> {
         let mut guard = self
             .inner
             .write()
@@ -113,26 +120,43 @@ impl PluginRegistry {
 
         let removed: Vec<String> = guard
             .iter()
-            .filter(|(_, entry)| entry.plugin_id == plugin_id)
-            .map(|(name, _)| name.clone())
+            .filter(|((_, cid), entry)| entry.plugin_id == plugin_id && cid == &cid_from_runtime)
+            .map(|((name, _), _)| name.clone())
             .collect();
 
-        guard.retain(|_, entry| entry.plugin_id != plugin_id);
+        guard.retain(|(_, cid), entry| entry.plugin_id != plugin_id || cid != &cid_from_runtime);
         Ok(removed)
     }
 
-    pub fn list_specs(&self) -> Vec<CapabilitySpec> {
+    /// Lists all capabilities visible to `cid_from_runtime` (global `None` tools plus
+    /// character-scoped tools, with character-scoped overriding global on name collision).
+    pub fn list_specs(&self, cid_from_runtime: Option<&str>) -> Vec<CapabilitySpec> {
         let Ok(guard) = self.inner.read() else {
             return Vec::new();
         };
-        guard.values().map(|e| e.capability.spec()).collect()
+        let mut merged: BTreeMap<String, CapabilitySpec> = BTreeMap::new();
+        // Insert global specs first.
+        for ((name, cid), entry) in guard.iter() {
+            if cid.is_none() {
+                merged.insert(name.clone(), entry.capability.spec());
+            }
+        }
+        // Overlay character-scoped specs so they take precedence without duplicates.
+        if let Some(target_cid) = cid_from_runtime {
+            for ((name, cid), entry) in guard.iter() {
+                if cid.as_deref() == Some(target_cid) {
+                    merged.insert(name.clone(), entry.capability.spec());
+                }
+            }
+        }
+        merged.into_values().collect()
     }
 
     /// Compact summary-only directory injected at the top of `LocalContext`.
     /// Parameter schemas are intentionally omitted here and discovered on demand
     /// via `await callTool("get-tool-docs", { names?: string[] })`.
-    pub fn describe_for_context(&self) -> String {
-        let specs = self.list_specs();
+    pub fn describe_for_context(&self, cid_from_runtime: Option<&str>) -> String {
+        let specs = self.list_specs(cid_from_runtime);
         if specs.is_empty() {
             return "[available_js_tools] None registered.".to_string();
         }
@@ -154,11 +178,16 @@ impl PluginRegistry {
         let cap: Arc<dyn HostCapability> = Arc::new(GetToolDocsCapability {
             registry: self.clone(),
         });
-        self.register_plugin("core.meta", vec![cap])?;
+        self.register_plugin("core.meta", None, vec![cap])?;
         Ok(())
     }
 
-    pub async fn invoke(&self, tool_name: &str, mut args: Value) -> Result<Value, String> {
+    pub async fn invoke(
+        &self,
+        tool_name: &str,
+        mut args: Value,
+        cid_from_runtime: Option<String>,
+    ) -> Result<Value, String> {
         let target_device = args
             .as_object_mut()
             .and_then(|obj| obj.remove("device"))
@@ -177,7 +206,9 @@ impl PluginRegistry {
                     if !device_ref.eq_ignore_ascii_case(r.local_device_id())
                         && device_ref != r.local_endpoint_id() =>
                 {
-                    return r.invoke_remote(&device_ref, tool_name, args).await;
+                    return r
+                        .invoke_remote(&device_ref, tool_name, args, cid_from_runtime)
+                        .await;
                 }
                 Some(_) => {
                     // Explicitly addressed the current machine -> fall through to local execution.
@@ -190,19 +221,36 @@ impl PluginRegistry {
             }
         }
 
+        // Scope-aware handling for `get-tool-docs` so a character sees its own scoped tool docs.
+        if tool_name == GET_TOOL_DOCS_NAME {
+            let registered = {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| "plugin registry lock poisoned".to_string())?;
+                guard.contains_key(&(GET_TOOL_DOCS_NAME.to_string(), cid_from_runtime.clone()))
+                    || guard.contains_key(&(GET_TOOL_DOCS_NAME.to_string(), None))
+            };
+            if registered {
+                return Ok(render_tool_docs(self, args, cid_from_runtime.as_deref()));
+            }
+        }
+
         let capability = {
             let guard = self
                 .inner
                 .read()
                 .map_err(|_| "plugin registry lock poisoned".to_string())?;
             guard
-                .get(tool_name)
+                .get(&(tool_name.to_string(), cid_from_runtime))
+                .or_else(|| guard.get(&(tool_name.to_string(), None)))
                 .map(|entry| Arc::clone(&entry.capability))
                 .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))?
         };
         capability.invoke(args).await
     }
 }
+
 
 pub const GET_TOOL_DOCS_NAME: &str = "get-tool-docs";
 
@@ -221,49 +269,55 @@ impl HostCapability for GetToolDocsCapability {
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
         let registry = self.registry.clone();
-        Box::pin(async move {
-            let requested: Option<Vec<String>> = args
-                .get("names")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                });
+        Box::pin(async move { Ok(render_tool_docs(&registry, args, None)) })
+    }
+}
 
-            let all = registry.list_specs();
-            let mut docs = Vec::new();
-            let mut missing = Vec::new();
+fn render_tool_docs(
+    registry: &PluginRegistry,
+    args: Value,
+    cid_from_runtime: Option<&str>,
+) -> Value {
+    let requested: Option<Vec<String>> = args
+        .get("names")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        });
 
-            match requested {
-                None => {
-                    for spec in all {
-                        docs.push(serde_json::json!({
-                            "name": spec.name,
-                            "signature": spec.signature,
-                            "description": spec.description,
-                        }));
-                    }
-                }
-                Some(names) => {
-                    for name in names {
-                        if let Some(spec) = all.iter().find(|s| s.name == name) {
-                            docs.push(serde_json::json!({
-                                "name": spec.name,
-                                "signature": spec.signature,
-                                "description": spec.description,
-                            }));
-                        } else {
-                            missing.push(name);
-                        }
-                    }
+    let all = registry.list_specs(cid_from_runtime);
+    let mut docs = Vec::new();
+    let mut missing = Vec::new();
+
+    match requested {
+        None => {
+            for spec in all {
+                docs.push(serde_json::json!({
+                    "name": spec.name,
+                    "signature": spec.signature,
+                    "description": spec.description,
+                }));
+            }
+        }
+        Some(names) => {
+            for name in names {
+                if let Some(spec) = all.iter().find(|s| s.name == name) {
+                    docs.push(serde_json::json!({
+                        "name": spec.name,
+                        "signature": spec.signature,
+                        "description": spec.description,
+                    }));
+                } else {
+                    missing.push(name);
                 }
             }
-
-            Ok(serde_json::json!({
-                "tools": docs,
-                "missing": missing,
-            }))
-        })
+        }
     }
+
+    serde_json::json!({
+        "tools": docs,
+        "missing": missing,
+    })
 }

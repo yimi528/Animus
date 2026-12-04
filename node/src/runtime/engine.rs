@@ -118,7 +118,7 @@ impl CharacterRuntime {
         let instructions = format!(
             "{}\n\n{}",
             config.base_instructions.trim(),
-            plugins.describe_for_context()
+            plugins.describe_for_context(Some(&config.character_id))
         );
         let context = LocalContext::build_initial(
             &state,
@@ -178,7 +178,8 @@ impl CharacterRuntime {
             let instructions = format!(
                 "{}\n\n{}",
                 self.config.base_instructions.trim(),
-                self.plugins.describe_for_context()
+                self.plugins
+                    .describe_for_context(Some(&self.config.character_id))
             );
             self.context = LocalContext::build_initial(
                 &self.state,
@@ -460,7 +461,12 @@ impl CharacterRuntime {
         let timeout_override = args.timeout_ms.map(Duration::from_millis);
         match self
             .sandbox
-            .execute_with_timeout(&args.code, self.plugins.clone(), timeout_override)
+            .execute_with_timeout(
+                &args.code,
+                self.plugins.clone(),
+                timeout_override,
+                Some(self.config.character_id.clone()),
+            )
             .await
         {
             Ok(out) => {

@@ -26,6 +26,8 @@ pub enum RpcRequest {
     InvokeTool {
         tool_name: String,
         arguments_json: String,
+        #[serde(default)]
+        character_id: Option<String>,
     },
 }
 

@@ -45,6 +45,7 @@ impl RemoteToolRouter for IrohRemoteRouter {
         device_ref: &'a str,
         tool_name: &'a str,
         args: Value,
+        cid_from_runtime: Option<String>,
     ) -> BoxFuture<'a, Result<Value, String>> {
         let node = self.node.clone();
         let device_ref = device_ref.to_string();
@@ -61,6 +62,7 @@ impl RemoteToolRouter for IrohRemoteRouter {
                     RpcRequest::InvokeTool {
                         tool_name: tool_name.clone(),
                         arguments_json,
+                        character_id: cid_from_runtime,
                     },
                 )
                 .await?;
@@ -146,6 +148,7 @@ pub fn attach_p2p_routing(registry: &PluginRegistry, node: P2pNode) -> Result<()
     registry.set_remote_router(Arc::new(IrohRemoteRouter::new(node.clone())));
     registry.register_plugin(
         CORE_P2P_PLUGIN_ID,
+        None,
         vec![Arc::new(DevicesListTool { node })],
     )?;
     Ok(())

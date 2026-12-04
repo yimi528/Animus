@@ -1,7 +1,8 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::runtime::{NodeConfigPatch, PublicNodeConfig};
@@ -36,10 +37,18 @@ async fn patch_config(
     Ok(Json(updated.to_public()))
 }
 
-async fn list_tools(State(state): State<ApiState>) -> Json<Value> {
+#[derive(Debug, Default, Deserialize)]
+struct ScopeQuery {
+    character_id: Option<String>,
+}
+
+async fn list_tools(
+    State(state): State<ApiState>,
+    Query(query): Query<ScopeQuery>,
+) -> Json<Value> {
     let specs: Vec<Value> = state
         .plugins
-        .list_specs()
+        .list_specs(query.character_id.as_deref())
         .into_iter()
         .map(|s| {
             json!({
@@ -55,10 +64,11 @@ async fn list_tools(State(state): State<ApiState>) -> Json<Value> {
 async fn unregister_plugin(
     State(state): State<ApiState>,
     Path(plugin_id): Path<String>,
+    Query(query): Query<ScopeQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let removed = state
         .plugins
-        .unregister_plugin(&plugin_id)
+        .unregister_plugin(&plugin_id, query.character_id)
         .map_err(internal_err)?;
     Ok(Json(json!({
         "plugin_id": plugin_id,
