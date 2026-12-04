@@ -4,6 +4,7 @@ pub mod p2p;
 pub mod routes_characters;
 pub mod routes_config;
 pub mod routes_p2p;
+pub mod routes_sync;
 pub mod state;
 
 use axum::{Json, Router, routing::get};
@@ -33,6 +34,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_config::router())
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
+        .merge(routes_sync::router())
         .with_state(state)
 }
 

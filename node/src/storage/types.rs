@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::core::{CoreError, EventEnvelope, SyncChannel};
@@ -53,6 +54,15 @@ pub struct StoredEvent {
 pub enum AppendOutcome {
     Inserted { local_seq: i64 },
     AlreadyExists,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExperienceSummary {
+    pub experience_id: Uuid,
+    pub character_id: String,
+    pub title: Option<String>,
+    pub pending_count: usize,
+    pub approx_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

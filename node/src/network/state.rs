@@ -4,8 +4,8 @@ use std::sync::{Arc, RwLock};
 
 use crate::network::p2p::{P2pNode, PeerStore};
 use crate::runtime::{
-    CharacterConfig, CharacterRuntime, JsSandbox, LlmProvider, NodeConfig, PluginRegistry,
-    ResponsesClient, register_memory_tools,
+    BackgroundCoordinator, CharacterConfig, CharacterRuntime, JsSandbox, LlmProvider, NodeConfig,
+    PluginRegistry, ResponsesClient, register_memory_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -18,6 +18,7 @@ pub struct ApiState {
     pub config: Arc<RwLock<NodeConfig>>,
     pub peers: PeerStore,
     pub p2p: Option<P2pNode>,
+    pub coordinator: BackgroundCoordinator,
     /// Optional custom provider (used by tests or custom backends).
     pub llm_override: Option<Arc<dyn LlmProvider>>,
 }
@@ -31,15 +32,23 @@ impl ApiState {
     ) -> Self {
         let peers = PeerStore::load_or_empty(paths.root().join("peers.json"))
             .expect("load or initialize peers.json");
+        let config = Arc::new(RwLock::new(config));
+        let coordinator = BackgroundCoordinator::new(paths.clone(), store.clone(), Arc::clone(&config));
         Self {
             paths,
             store,
             plugins,
-            config: Arc::new(RwLock::new(config)),
+            config,
             peers,
             p2p: None,
+            coordinator,
             llm_override: None,
         }
+    }
+
+    pub fn with_cloud_http_client(mut self, client: reqwest::Client) -> Self {
+        self.coordinator = self.coordinator.with_http_client(client);
+        self
     }
 
     pub fn with_p2p(mut self, p2p: P2pNode) -> Self {

@@ -210,6 +210,97 @@ impl CloudSyncClient {
         Ok((priority, stream))
     }
 
+    /// Uploads local pending `stream` events for ONLY the specified `experience_ids`
+    /// without pushing other unrelated local experiences.
+    pub async fn sync_selected_experiences(
+        &self,
+        store: &StoreHandle,
+        device_id: &str,
+        experience_ids: &[Uuid],
+        batch_limit: usize,
+    ) -> Result<SyncRoundReport, String> {
+        let limit = batch_limit.clamp(1, 500);
+        let pending = store
+            .list_pending_stream_for_experiences(experience_ids.to_vec(), limit)
+            .await
+            .map_err(|e| format!("failed to list selected experience pending events: {e}"))?;
+        let since_cloud_seq = store
+            .get_cursor(SyncChannel::Stream)
+            .await
+            .map_err(|e| format!("failed to read stream cursor: {e}"))?;
+
+        let envelopes: Vec<EventEnvelope> = pending.into_iter().map(|s| s.envelope).collect();
+        let pushed_count = envelopes.len();
+
+        let payload = SyncRequestWire {
+            device_id,
+            channel: channel_wire_name(SyncChannel::Stream),
+            since_cloud_seq,
+            limit,
+            pending_events: &envelopes,
+        };
+
+        let url = format!("{}/api/v1/sync", self.base_url);
+        let mut req = self.http.post(&url).json(&payload);
+        if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("cloud sync request failed: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("cloud sync rejected with HTTP {status}: {body}"));
+        }
+
+        let wire: SyncResponseWire = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid cloud sync response JSON: {e}"))?;
+
+        let acked_count = wire.acked.len();
+        let rejected_count = wire.rejected_event_ids.len();
+        let pulled_count = wire.remote_events.len();
+        let next_cursor = wire.next_cursor;
+
+        let batch = SyncBatch {
+            channel: SyncChannel::Stream,
+            acked: wire
+                .acked
+                .into_iter()
+                .map(|a| SyncedAck {
+                    event_id: a.event_id,
+                    cloud_seq: a.cloud_seq,
+                })
+                .collect(),
+            rejected_event_ids: wire.rejected_event_ids,
+            remote_events: wire
+                .remote_events
+                .into_iter()
+                .map(|r| (r.cloud_seq, r.event))
+                .collect(),
+            new_cursor: (next_cursor > since_cloud_seq).then_some(next_cursor),
+        };
+
+        store
+            .apply_sync_batch(batch)
+            .await
+            .map_err(|e| format!("failed to apply sync batch locally: {e}"))?;
+
+        Ok(SyncRoundReport {
+            channel: SyncChannel::Stream,
+            pushed_count,
+            acked_count,
+            rejected_count,
+            pulled_count,
+            next_cursor,
+        })
+    }
+
     /// Attempts to acquire or renew a global exclusive task lease (e.g. Dreaming, Heartbeat).
     pub async fn acquire_lease(
         &self,

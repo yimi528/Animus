@@ -7,7 +7,9 @@ use uuid::Uuid;
 use crate::core::{EventEnvelope, SyncChannel};
 
 use super::sqlite::SqliteStore;
-use super::types::{AppendOutcome, StorageError, StoredEvent, SyncBatch};
+use super::types::{
+    AppendOutcome, PendingExperienceSummary, StorageError, StoredEvent, SyncBatch,
+};
 
 const CHANNEL_CAPACITY: usize = 256;
 
@@ -35,6 +37,14 @@ enum DbCommand {
     },
     ListPending {
         channel: SyncChannel,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
+    },
+    ListPendingExperiences {
+        reply: oneshot::Sender<Result<Vec<PendingExperienceSummary>, StorageError>>,
+    },
+    ListPendingStreamForExperiences {
+        experience_ids: Vec<Uuid>,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
     },
@@ -93,6 +103,18 @@ impl StoreHandle {
                             reply,
                         } => {
                             let _ = reply.send(store.list_pending(channel, limit));
+                        }
+                        DbCommand::ListPendingExperiences { reply } => {
+                            let _ = reply.send(store.list_pending_experiences());
+                        }
+                        DbCommand::ListPendingStreamForExperiences {
+                            experience_ids,
+                            limit,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                store.list_pending_stream_for_experiences(&experience_ids, limit),
+                            );
                         }
                         DbCommand::GetCursor { channel, reply } => {
                             let _ = reply.send(store.get_cursor(channel));
@@ -169,6 +191,31 @@ impl StoreHandle {
         self.send(
             DbCommand::ListPending {
                 channel,
+                limit,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn list_pending_experiences(
+        &self,
+    ) -> Result<Vec<PendingExperienceSummary>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::ListPendingExperiences { reply }, rx)
+            .await
+    }
+
+    pub async fn list_pending_stream_for_experiences(
+        &self,
+        experience_ids: Vec<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::ListPendingStreamForExperiences {
+                experience_ids,
                 limit,
                 reply,
             },

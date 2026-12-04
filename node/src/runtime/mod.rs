@@ -11,14 +11,15 @@ pub mod fix;
 pub mod llm;
 pub mod plugin;
 pub mod sandbox;
+pub mod scheduler;
 pub mod tools;
 
 pub use character::CharacterConfig;
 pub use compact::{CompactEngine, CompactOutcome};
 pub use config::{
     BashSettings, BashSettingsPatch, CloudSettings, CloudSettingsPatch, LlmSettings,
-    LlmSettingsPatch, NodeConfig, NodeConfigPatch, P2pRelayMode, P2pSettings, P2pSettingsPatch,
-    PublicCloudSettings, PublicLlmSettings, PublicNodeConfig, SandboxSettings,
+    LlmSettingsPatch, MeteredStreamPolicy, NodeConfig, NodeConfigPatch, P2pRelayMode, P2pSettings,
+    P2pSettingsPatch, PublicCloudSettings, PublicLlmSettings, PublicNodeConfig, SandboxSettings,
     SandboxSettingsPatch,
 };
 pub use dreaming::{DreamOutcome, DreamingEngine};
@@ -32,6 +33,11 @@ pub use plugin::{
     BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry, RemoteToolRouter,
 };
 pub use sandbox::{JsSandbox, SandboxConfig, SandboxOutput};
+pub use scheduler::{
+    BACKUP_INTERVAL_MS, BackgroundCoordinator, BackupSyncStatus, FullBackupOutcome,
+    MeteredDecision, MeteredPromptScope, PendingMeteredPrompt, StreamUploadOutcome,
+    detect_metered_network,
+};
 pub use tools::{
     BackgroundTaskManager, CORE_CODING_PLUGIN_ID, CORE_MEMORY_PLUGIN_ID, TaskCompletionNotice,
     register_coding_tools, register_default_toolset, register_memory_tools,

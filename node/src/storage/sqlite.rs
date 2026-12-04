@@ -10,7 +10,8 @@ use super::backup::backup_connection_to;
 use super::paths::DataPaths;
 use super::schema::{configure_connection, init_schema};
 use super::types::{
-    AppendOutcome, StorageError, StoredEvent, SyncBatch, SyncState, channel_as_str,
+    AppendOutcome, PendingExperienceSummary, StorageError, StoredEvent, SyncBatch, SyncState,
+    channel_as_str,
 };
 
 /// Single-writer local SQLite ledger. Owned by the dedicated `animus-sqlite`
@@ -272,6 +273,103 @@ impl SqliteStore {
             out.push(row??);
         }
         Ok(out)
+    }
+
+    /// Aggregates local pending `stream` events grouped by `experience_id` so the UI
+    /// or API can display per-project upload queues with titles and approximate byte sizes.
+    pub fn list_pending_experiences(&self) -> Result<Vec<PendingExperienceSummary>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT experience_id, character_id, COUNT(*) AS cnt, SUM(LENGTH(payload_json)) AS bytes
+             FROM events
+             WHERE sync_state = 'pending'
+               AND channel = 'stream'
+               AND experience_id IS NOT NULL
+             GROUP BY experience_id, character_id
+             ORDER BY MAX(occurred_at) DESC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let exp_str: String = row.get(0)?;
+            let character_id: String = row.get(1)?;
+            let cnt: i64 = row.get(2)?;
+            let bytes: i64 = row.get(3)?;
+            Ok((exp_str, character_id, cnt, bytes))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (exp_str, character_id, cnt, bytes) = row?;
+            let experience_id = Uuid::parse_str(&exp_str).map_err(|_| {
+                StorageError::CorruptData(format!("invalid experience_id `{exp_str}`"))
+            })?;
+            let title = self.lookup_experience_title(&character_id, experience_id)?;
+            out.push(PendingExperienceSummary {
+                experience_id,
+                character_id,
+                title,
+                pending_count: usize::try_from(cnt).unwrap_or(0),
+                approx_bytes: usize::try_from(bytes).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Lists local pending `stream` events belonging exclusively to the requested
+    /// `experience_ids` set, preserving local chronological order.
+    pub fn list_pending_stream_for_experiences(
+        &self,
+        experience_ids: &[Uuid],
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        if experience_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: std::collections::HashSet<Uuid> = experience_ids.iter().copied().collect();
+        let all_pending = self.list_pending(SyncChannel::Stream, usize::MAX)?;
+        let out = all_pending
+            .into_iter()
+            .filter(|ev| {
+                ev.envelope
+                    .payload
+                    .experience_id()
+                    .is_some_and(|id| wanted.contains(&id))
+            })
+            .take(limit)
+            .collect();
+        Ok(out)
+    }
+
+    fn lookup_experience_title(
+        &self,
+        character_id: &str,
+        experience_id: Uuid,
+    ) -> Result<Option<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM events
+             WHERE character_id = ?1
+               AND experience_id = ?2
+               AND channel = 'priority'
+               AND sync_state != 'rejected'
+             ORDER BY local_seq DESC",
+        )?;
+        let rows = stmt.query_map(params![character_id, experience_id.to_string()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let raw = row?;
+            if let Ok(payload) = serde_json::from_str::<crate::core::EventPayload>(&raw) {
+                match payload {
+                    crate::core::EventPayload::ExperienceUpdated {
+                        title: Some(t), ..
+                    }
+                    | crate::core::EventPayload::ExperienceCreated {
+                        title: Some(t), ..
+                    } => return Ok(Some(t)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {

@@ -13,4 +13,7 @@ pub use handle::StoreHandle;
 pub use paths::{DataPaths, resolve_root_from_env};
 pub use sqlite::SqliteStore;
 pub use sync::{CloudSyncClient, LeaseGuard, LeaseStatus, SyncRoundReport};
-pub use types::{AppendOutcome, StorageError, StoredEvent, SyncBatch, SyncState, SyncedAck};
+pub use types::{
+    AppendOutcome, PendingExperienceSummary, StorageError, StoredEvent, SyncBatch, SyncState,
+    SyncedAck,
+};

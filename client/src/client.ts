@@ -1,17 +1,22 @@
 import type {
+  BackupSyncStatus,
   CharacterConfig,
   CharacterMemorySnapshot,
   CharacterPatch,
   CompactOutcome,
   CompactReference,
   ExperienceSummary,
+  FullBackupOutcome,
   MemoryLayerName,
+  MeteredDecision,
   NetworkIdentity,
   NodeConfigPatch,
   PeerRecord,
   PeerScope,
+  PrioritySyncResponse,
   PublicNodeConfig,
   RuntimeStreamEvent,
+  StreamUploadOutcome,
   ToolSpec,
   TurnOutcome,
 } from "./types.js";
@@ -167,6 +172,46 @@ export class AnimusClient {
       `/api/v1/characters/${encodeURIComponent(characterId)}/compact`,
       { extra_references: extraReferences },
     );
+  }
+
+  // --- Cloud Sync, Per-Experience Stream Upload & 24h Backup ---
+
+  async getSyncStatus(): Promise<BackupSyncStatus> {
+    return this.jsonRequest("GET", "/api/v1/sync/status");
+  }
+
+  async triggerPrioritySync(): Promise<PrioritySyncResponse> {
+    return this.jsonRequest("POST", "/api/v1/sync/priority");
+  }
+
+  async uploadExperiences(
+    experienceIds: string[],
+    forceOnMetered = false,
+  ): Promise<StreamUploadOutcome> {
+    return this.jsonRequest("POST", "/api/v1/sync/experiences", {
+      experience_ids: experienceIds,
+      force_on_metered: forceOnMetered,
+    });
+  }
+
+  async triggerFullBackup(options?: {
+    localOnly?: boolean;
+    forceOnMetered?: boolean;
+  }): Promise<FullBackupOutcome> {
+    return this.jsonRequest("POST", "/api/v1/backup/full", {
+      local_only: options?.localOnly ?? false,
+      force_on_metered: options?.forceOnMetered ?? false,
+    });
+  }
+
+  async respondMeteredDecision(
+    decision: MeteredDecision,
+    remember = false,
+  ): Promise<StreamUploadOutcome> {
+    return this.jsonRequest("POST", "/api/v1/backup/metered-decision", {
+      decision,
+      remember,
+    });
   }
 
   // --- Messaging (Non-streaming & Field-tagged SSE Streaming) ---

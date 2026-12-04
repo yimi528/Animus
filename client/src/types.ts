@@ -22,9 +22,14 @@ export interface P2pSettings {
   udp_port: number | null;
 }
 
+export type MeteredStreamPolicy = "ask" | "allow" | "block";
+
 export interface PublicCloudSettings {
   sync_url: string | null;
   sync_token_set: boolean;
+  metered_network_override: boolean | null;
+  metered_stream_policy: MeteredStreamPolicy;
+  backup_retention_count: number;
 }
 
 export interface PublicNodeConfig {
@@ -61,6 +66,9 @@ export interface NodeConfigPatch {
   cloud?: {
     sync_url?: string | null;
     sync_token?: string | null;
+    metered_network_override?: boolean | null;
+    metered_stream_policy?: MeteredStreamPolicy;
+    backup_retention_count?: number;
   };
 }
 
@@ -88,6 +96,67 @@ export interface CharacterMemorySnapshot {
   self_identity: { content: string; revision: number };
   user_long_term: { content: string; revision: number };
   user_recent: { content: string; revision: number };
+}
+
+export interface PendingExperienceSummary {
+  experience_id: string;
+  character_id: string;
+  title: string | null;
+  pending_count: number;
+  approx_bytes: number;
+}
+
+export type MeteredDecision = "allow" | "skip";
+
+export type MeteredPromptScope =
+  | "full_backup"
+  | { selected_experiences: { experience_ids: string[] } };
+
+export interface PendingMeteredPrompt {
+  created_at_ms: number;
+  scope: MeteredPromptScope;
+  pending_event_count: number;
+  approx_bytes: number;
+}
+
+export interface BackupSyncStatus {
+  cloud_configured: boolean;
+  is_metered_network: boolean;
+  metered_network_override: boolean | null;
+  metered_stream_policy: MeteredStreamPolicy;
+  last_full_backup_at_ms: number | null;
+  next_auto_backup_at_ms: number | null;
+  last_backup_path: string | null;
+  pending_metered_prompt: PendingMeteredPrompt | null;
+  pending_experiences: PendingExperienceSummary[];
+}
+
+export type StreamUploadOutcome =
+  | {
+      status: "uploaded";
+      pushed_count: number;
+      acked_count: number;
+      pulled_count: number;
+    }
+  | { status: "skipped_cloud_not_configured" }
+  | { status: "skipped_metered_blocked" }
+  | {
+      status: "awaiting_metered_confirmation";
+      prompt: PendingMeteredPrompt;
+    };
+
+export interface FullBackupOutcome {
+  backup_path: string;
+  completed_at_ms: number;
+  pruned_old_backups: number;
+  stream_upload: StreamUploadOutcome;
+}
+
+export interface PrioritySyncResponse {
+  cloud_configured: boolean;
+  acked_count: number;
+  rejected_count: number;
+  pulled_count: number;
 }
 
 export interface ExperienceSummary {

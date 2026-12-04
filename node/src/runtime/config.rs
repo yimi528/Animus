@@ -87,7 +87,23 @@ pub struct P2pSettings {
     pub udp_port: Option<u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MeteredStreamPolicy {
+    /// Ask the user before uploading large Stream data on a metered network.
+    #[default]
+    Ask,
+    /// Always allow Stream uploads even on a metered network ("don't remind me again").
+    Allow,
+    /// Always skip cloud Stream uploads on a metered network ("don't remind me again").
+    Block,
+}
+
+fn default_backup_retention_count() -> usize {
+    7
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudSettings {
     /// Cloudflare Workers authoritative ledger base URL (e.g. `https://animus-sync.example.workers.dev`).
     #[serde(default)]
@@ -95,6 +111,27 @@ pub struct CloudSettings {
     /// Optional Bearer token verified by the Cloudflare Worker.
     #[serde(default)]
     pub sync_token: Option<String>,
+    /// Optional manual override for metered network detection (`None` = auto-detect OS state).
+    #[serde(default)]
+    pub metered_network_override: Option<bool>,
+    /// Policy governing cloud Stream uploads when on a metered network.
+    #[serde(default)]
+    pub metered_stream_policy: MeteredStreamPolicy,
+    /// Number of rolling local SQLite backup snapshots to keep.
+    #[serde(default = "default_backup_retention_count")]
+    pub backup_retention_count: usize,
+}
+
+impl Default for CloudSettings {
+    fn default() -> Self {
+        Self {
+            sync_url: None,
+            sync_token: None,
+            metered_network_override: None,
+            metered_stream_policy: MeteredStreamPolicy::Ask,
+            backup_retention_count: default_backup_retention_count(),
+        }
+    }
 }
 
 /// Full hot-configurable settings for a local Animus node (`config.json`).
@@ -216,6 +253,15 @@ impl NodeConfig {
             if let Some(v) = cloud.sync_token {
                 self.cloud.sync_token = v;
             }
+            if let Some(v) = cloud.metered_network_override {
+                self.cloud.metered_network_override = v;
+            }
+            if let Some(v) = cloud.metered_stream_policy {
+                self.cloud.metered_stream_policy = v;
+            }
+            if let Some(v) = cloud.backup_retention_count {
+                self.cloud.backup_retention_count = v.clamp(1, 100);
+            }
         }
     }
 
@@ -238,6 +284,9 @@ impl NodeConfig {
                     .sync_token
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty()),
+                metered_network_override: self.cloud.metered_network_override,
+                metered_stream_policy: self.cloud.metered_stream_policy,
+                backup_retention_count: self.cloud.backup_retention_count,
             },
         }
     }
@@ -259,6 +308,9 @@ pub struct PublicNodeConfig {
 pub struct PublicCloudSettings {
     pub sync_url: Option<String>,
     pub sync_token_set: bool,
+    pub metered_network_override: Option<bool>,
+    pub metered_stream_policy: MeteredStreamPolicy,
+    pub backup_retention_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +335,9 @@ pub struct NodeConfigPatch {
 pub struct CloudSettingsPatch {
     pub sync_url: Option<Option<String>>,
     pub sync_token: Option<Option<String>>,
+    pub metered_network_override: Option<Option<bool>>,
+    pub metered_stream_policy: Option<MeteredStreamPolicy>,
+    pub backup_retention_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

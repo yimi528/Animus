@@ -62,6 +62,9 @@ async fn main() {
         }
     }
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    state.coordinator.spawn_background_loops(shutdown_rx);
+
     let listener = TcpListener::bind(addr)
         .await
         .expect("failed to bind local HTTP listener");
@@ -73,7 +76,10 @@ async fn main() {
     );
 
     axum::serve(listener, build_api_router(state))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
         .await
         .expect("HTTP server exited with error");
 }
