@@ -1,4 +1,8 @@
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::core::{EventEnvelope, SyncChannel};
@@ -237,6 +241,96 @@ impl CloudSyncClient {
         resp.json::<LeaseStatus>()
             .await
             .map_err(|e| format!("invalid cloud lease response JSON: {e}"))
+    }
+
+    /// Acquires an exclusive lease and spawns a background watchdog that periodically
+    /// renews it. If renewal fails because another device took over or local wall time
+    /// reaches expiry without a successful renewal, the guard triggers cancellation.
+    pub async fn acquire_lease_with_watchdog(
+        &self,
+        lease_key: impl Into<String>,
+        device_id: impl Into<String>,
+        ttl: Duration,
+        renew_interval: Duration,
+    ) -> Result<Option<LeaseGuard>, String> {
+        let lease_key = lease_key.into();
+        let device_id = device_id.into();
+        let ttl_ms = ttl.as_millis().clamp(1_000, 3_600_000) as u64;
+        let effective_ttl = Duration::from_millis(ttl_ms);
+
+        let status = self.acquire_lease(&lease_key, &device_id, ttl_ms).await?;
+        if !status.acquired {
+            return Ok(None);
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let client = self.clone();
+        let interval = renew_interval.min(effective_ttl / 2).max(Duration::from_millis(50));
+
+        let task = tokio::spawn(async move {
+            let mut deadline = Instant::now() + effective_ttl;
+            let mut ticker = tokio::time::interval(interval);
+            // Consume the immediate first tick so we wait one full interval before renewing.
+            ticker.tick().await;
+
+            loop {
+                ticker.tick().await;
+                if Instant::now() >= deadline {
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+
+                match client.acquire_lease(&lease_key, &device_id, ttl_ms).await {
+                    Ok(resp) if resp.acquired => {
+                        deadline = Instant::now() + effective_ttl;
+                    }
+                    Ok(_) => {
+                        // Another device legitimately holds the lease now.
+                        let _ = cancel_tx.send(true);
+                        break;
+                    }
+                    Err(_) => {
+                        // Cloud unreachable: if we're past the local safety deadline, stop work.
+                        if Instant::now() >= deadline {
+                            let _ = cancel_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Some(LeaseGuard {
+            cancel_rx,
+            task,
+        }))
+    }
+}
+
+/// Active lease handle returned by `CloudSyncClient::acquire_lease_with_watchdog`.
+/// Dropping the guard aborts the background renewal watchdog cleanly.
+pub struct LeaseGuard {
+    cancel_rx: watch::Receiver<bool>,
+    task: JoinHandle<()>,
+}
+
+impl LeaseGuard {
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    /// Resolves as soon as the watchdog detects lease loss or expiry.
+    pub async fn cancelled(&mut self) {
+        if *self.cancel_rx.borrow() {
+            return;
+        }
+        let _ = self.cancel_rx.wait_for(|v| *v).await;
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

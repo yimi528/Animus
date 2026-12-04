@@ -350,7 +350,10 @@ async fn cloud_sync_handler(
 async fn cloud_lease_handler(
     State(state): State<TestCloudState>,
     Json(req): Json<LeaseReq>,
-) -> Json<LeaseResp> {
+) -> Result<Json<LeaseResp>, (StatusCode, String)> {
+    if state.fail_with_503.load(Ordering::SeqCst) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "simulated outage".into()));
+    }
     let now = state.now_ms();
     let new_expires = now + req.ttl_ms.clamp(1_000, 3_600_000);
     let conn = state.conn.lock().unwrap();
@@ -374,12 +377,12 @@ async fn cloud_lease_handler(
         )
         .unwrap();
 
-    Json(LeaseResp {
+    Ok(Json(LeaseResp {
         acquired: holder == req.device_id,
         lease_key: req.lease_key,
         holder_device_id: holder,
         expires_at,
-    })
+    }))
 }
 
 async fn spawn_test_cloud() -> (String, TestCloudState) {
@@ -740,4 +743,42 @@ async fn exclusive_lease_acquisition_rejection_and_expiry_takeover() {
         .unwrap();
     assert!(mac_takeover.acquired);
     assert_eq!(mac_takeover.holder_device_id, "mac");
+}
+
+#[tokio::test]
+async fn lease_watchdog_renews_while_healthy_and_cancels_when_lost() {
+    use std::time::Duration;
+
+    let (base_url, cloud) = spawn_test_cloud().await;
+    let client = loopback_sync_client(&base_url);
+
+    // VPS grabs a 1s lease with 100ms watchdog renewal.
+    let mut guard = client
+        .acquire_lease_with_watchdog(
+            "dream:cloudra",
+            "vps",
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap()
+        .expect("vps should acquire lease");
+
+    // Let watchdog renew a couple of times -> must stay alive.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!guard.is_cancelled());
+
+    // Simulate VPS pause: cloud clock jumps past expiry and Mac legitimately takes over.
+    *cloud.clock_offset_ms.lock().unwrap() = 5_000;
+    let mac = client
+        .acquire_lease("dream:cloudra", "mac", 30_000)
+        .await
+        .unwrap();
+    assert!(mac.acquired);
+
+    // On the very next watchdog tick (~100ms), VPS detects acquired=false and fires cancel.
+    tokio::time::timeout(Duration::from_secs(1), guard.cancelled())
+        .await
+        .expect("watchdog must fire cancellation promptly when lease is lost");
+    assert!(guard.is_cancelled());
 }
