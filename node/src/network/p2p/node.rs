@@ -1,10 +1,11 @@
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 
 use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, RelayMode};
+use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl};
 use tokio::sync::mpsc;
 
-use crate::runtime::PluginRegistry;
+use crate::runtime::{P2pRelayMode, P2pSettings, PluginRegistry};
 use crate::storage::StoreHandle;
 
 use super::identity::load_or_create_secret_key;
@@ -41,14 +42,61 @@ impl P2pNode {
         notify_tx: Option<mpsc::Sender<IncomingNotification>>,
         use_relays: bool,
     ) -> Result<Self, String> {
+        let settings = P2pSettings {
+            relay_mode: if use_relays {
+                P2pRelayMode::Default
+            } else {
+                P2pRelayMode::Disabled
+            },
+            relay_url: None,
+            udp_port: None,
+        };
+        Self::start_with_settings(
+            device_id, key_path, peers, store, plugins, notify_tx, &settings,
+        )
+        .await
+    }
+
+    /// Starts an embedded Iroh endpoint honoring full `P2pSettings` (custom
+    /// self-hosted VPS relay URL and/or fixed UDP port).
+    pub async fn start_with_settings(
+        device_id: impl Into<String>,
+        key_path: &Path,
+        peers: PeerStore,
+        store: StoreHandle,
+        plugins: PluginRegistry,
+        notify_tx: Option<mpsc::Sender<IncomingNotification>>,
+        settings: &P2pSettings,
+    ) -> Result<Self, String> {
         let device_id = device_id.into();
         let secret_key = load_or_create_secret_key(key_path)?;
 
-        let builder = if use_relays {
-            Endpoint::builder(presets::N0)
-        } else {
-            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+        let mut builder = match settings.relay_mode {
+            P2pRelayMode::Default => Endpoint::builder(presets::N0),
+            P2pRelayMode::Disabled => {
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            }
+            P2pRelayMode::Custom => {
+                let raw_url = settings
+                    .relay_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "p2p.relay_mode is `custom` but p2p.relay_url is empty".to_string()
+                    })?;
+                let parsed: RelayUrl = raw_url
+                    .parse()
+                    .map_err(|e| format!("invalid p2p.relay_url `{raw_url}`: {e}"))?;
+                let relay_map = RelayMap::from(parsed);
+                Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(relay_map))
+            }
         };
+
+        if let Some(port) = settings.udp_port {
+            builder = builder
+                .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+                .map_err(|e| format!("failed to configure p2p.udp_port {port}: {e}"))?;
+        }
 
         let endpoint = builder
             .secret_key(secret_key)

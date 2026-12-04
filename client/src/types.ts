@@ -14,12 +14,21 @@ export interface BashSettings {
   default_wait_ms: number;
 }
 
+export type P2pRelayMode = "default" | "custom" | "disabled";
+
+export interface P2pSettings {
+  relay_mode: P2pRelayMode;
+  relay_url: string | null;
+  udp_port: number | null;
+}
+
 export interface PublicNodeConfig {
   device_id: string;
   workspace_root: string;
   llm: PublicLlmSettings;
   sandbox: SandboxSettings;
   bash: BashSettings;
+  p2p: P2pSettings;
 }
 
 export interface NodeConfigPatch {
@@ -37,6 +46,11 @@ export interface NodeConfigPatch {
   };
   bash?: {
     default_wait_ms?: number;
+  };
+  p2p?: {
+    relay_mode?: P2pRelayMode;
+    relay_url?: string | null;
+    udp_port?: number | null;
   };
 }
 

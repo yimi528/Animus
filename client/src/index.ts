@@ -11,6 +11,8 @@ export type {
   MemoryLayerName,
   NetworkIdentity,
   NodeConfigPatch,
+  P2pRelayMode,
+  P2pSettings,
   PeerRecord,
   PeerScope,
   PublicLlmSettings,

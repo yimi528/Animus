@@ -41,14 +41,14 @@ async fn main() {
 
     // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
     let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
-    match P2pNode::start(
+    match P2pNode::start_with_settings(
         &config.device_id,
         &paths.device_key,
         peers,
         store,
         plugins.clone(),
         None,
-        true,
+        &config.p2p,
     )
     .await
     {

@@ -16,7 +16,8 @@ pub use character::CharacterConfig;
 pub use compact::{CompactEngine, CompactOutcome};
 pub use config::{
     BashSettings, BashSettingsPatch, LlmSettings, LlmSettingsPatch, NodeConfig, NodeConfigPatch,
-    PublicLlmSettings, PublicNodeConfig, SandboxSettings, SandboxSettingsPatch,
+    P2pRelayMode, P2pSettings, P2pSettingsPatch, PublicLlmSettings, PublicNodeConfig,
+    SandboxSettings, SandboxSettingsPatch,
 };
 pub use dreaming::{DreamOutcome, DreamingEngine};
 pub use engine::{CharacterRuntime, RuntimeStreamEvent, TurnOutcome};

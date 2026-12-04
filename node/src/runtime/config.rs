@@ -66,6 +66,27 @@ impl Default for BashSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum P2pRelayMode {
+    #[default]
+    Default,
+    Custom,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct P2pSettings {
+    #[serde(default)]
+    pub relay_mode: P2pRelayMode,
+    /// Self-hosted VPS relay URL (e.g. `https://relay.example.com`) when `relay_mode == custom`.
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    /// Optional fixed UDP port for direct QUIC inbound (useful when opening one firewall port on a VPS).
+    #[serde(default)]
+    pub udp_port: Option<u16>,
+}
+
 /// Full hot-configurable settings for a local Animus node (`config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeConfig {
@@ -77,6 +98,8 @@ pub struct NodeConfig {
     pub sandbox: SandboxSettings,
     #[serde(default)]
     pub bash: BashSettings,
+    #[serde(default)]
+    pub p2p: P2pSettings,
 }
 
 impl NodeConfig {
@@ -87,6 +110,7 @@ impl NodeConfig {
             llm: LlmSettings::default(),
             sandbox: SandboxSettings::default(),
             bash: BashSettings::default(),
+            p2p: P2pSettings::default(),
         }
     }
 
@@ -161,6 +185,17 @@ impl NodeConfig {
         {
             self.bash.default_wait_ms = v;
         }
+        if let Some(p2p) = patch.p2p {
+            if let Some(v) = p2p.relay_mode {
+                self.p2p.relay_mode = v;
+            }
+            if let Some(v) = p2p.relay_url {
+                self.p2p.relay_url = v;
+            }
+            if let Some(v) = p2p.udp_port {
+                self.p2p.udp_port = v;
+            }
+        }
     }
 
     pub fn to_public(&self) -> PublicNodeConfig {
@@ -174,6 +209,7 @@ impl NodeConfig {
             },
             sandbox: self.sandbox.clone(),
             bash: self.bash.clone(),
+            p2p: self.p2p.clone(),
         }
     }
 }
@@ -186,6 +222,7 @@ pub struct PublicNodeConfig {
     pub llm: PublicLlmSettings,
     pub sandbox: SandboxSettings,
     pub bash: BashSettings,
+    pub p2p: P2pSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +239,14 @@ pub struct NodeConfigPatch {
     pub llm: Option<LlmSettingsPatch>,
     pub sandbox: Option<SandboxSettingsPatch>,
     pub bash: Option<BashSettingsPatch>,
+    pub p2p: Option<P2pSettingsPatch>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct P2pSettingsPatch {
+    pub relay_mode: Option<P2pRelayMode>,
+    pub relay_url: Option<Option<String>>,
+    pub udp_port: Option<Option<u16>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
