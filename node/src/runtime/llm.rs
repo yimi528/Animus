@@ -108,7 +108,15 @@ pub struct ResponsesClient {
 
 impl ResponsesClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
-        Self::with_http_client(reqwest::Client::new(), base_url, api_key)
+        let mut builder = reqwest::Client::builder();
+        if let Ok(ca_path) = std::env::var("SSL_CERT_FILE")
+            && let Ok(pem) = std::fs::read(&ca_path)
+            && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+        let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_http_client(http, base_url, api_key)
     }
 
     pub fn with_http_client(
