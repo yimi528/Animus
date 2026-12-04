@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use animus_node::network::{ApiState, build_api_router};
+use animus_node::network::{ApiState, P2pNode, PeerStore, build_api_router};
 use animus_node::runtime::{NodeConfig, PluginRegistry, register_coding_tools};
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use tokio::net::TcpListener;
@@ -36,7 +36,31 @@ async fn main() {
     )
     .expect("register built-in coding tools");
 
-    let state = ApiState::new(paths.clone(), store, plugins, config);
+    let peers = PeerStore::load_or_empty(paths.root().join("peers.json"))
+        .expect("load or initialize peers.json");
+
+    // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
+    let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
+    match P2pNode::start(
+        &config.device_id,
+        &paths.device_key,
+        peers,
+        store,
+        plugins,
+        None,
+        true,
+    )
+    .await
+    {
+        Ok(p2p) => {
+            println!("iroh p2p ready: endpoint_id={}", p2p.endpoint_id());
+            state = state.with_p2p(p2p);
+        }
+        Err(err) => {
+            eprintln!("warning: iroh p2p failed to start (continuing offline): {err}");
+        }
+    }
+
     let listener = TcpListener::bind(addr)
         .await
         .expect("failed to bind local HTTP listener");

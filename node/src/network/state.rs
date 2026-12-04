@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use crate::network::p2p::{P2pNode, PeerStore};
 use crate::runtime::{
     CharacterConfig, CharacterRuntime, JsSandbox, LlmProvider, NodeConfig, PluginRegistry,
     ResponsesClient, register_memory_tools,
@@ -15,6 +16,8 @@ pub struct ApiState {
     pub store: StoreHandle,
     pub plugins: PluginRegistry,
     pub config: Arc<RwLock<NodeConfig>>,
+    pub peers: PeerStore,
+    pub p2p: Option<P2pNode>,
     /// Optional custom provider (used by tests or custom backends).
     pub llm_override: Option<Arc<dyn LlmProvider>>,
 }
@@ -26,13 +29,23 @@ impl ApiState {
         plugins: PluginRegistry,
         config: NodeConfig,
     ) -> Self {
+        let peers = PeerStore::load_or_empty(paths.root().join("peers.json"))
+            .expect("load or initialize peers.json");
         Self {
             paths,
             store,
             plugins,
             config: Arc::new(RwLock::new(config)),
+            peers,
+            p2p: None,
             llm_override: None,
         }
+    }
+
+    pub fn with_p2p(mut self, p2p: P2pNode) -> Self {
+        self.peers = p2p.peers().clone();
+        self.p2p = Some(p2p);
+        self
     }
 
     pub fn with_llm_override(mut self, llm: Arc<dyn LlmProvider>) -> Self {

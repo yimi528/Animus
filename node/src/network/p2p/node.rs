@@ -1,0 +1,288 @@
+use std::path::Path;
+
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, RelayMode};
+use tokio::sync::mpsc;
+
+use crate::runtime::PluginRegistry;
+use crate::storage::StoreHandle;
+
+use super::identity::load_or_create_secret_key;
+use super::peers::{AuthResult, PeerStore};
+use super::protocol::{ANIMUS_RPC_ALPN, RpcRequest, RpcResponse};
+
+const MAX_RPC_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingNotification {
+    pub from_peer_id: String,
+    pub character_id: String,
+    pub experience_id: Option<uuid::Uuid>,
+    pub message: String,
+}
+
+/// Embedded Iroh P2P node handling authenticated QUIC RPCs between paired devices.
+#[derive(Clone)]
+pub struct P2pNode {
+    endpoint: Endpoint,
+    device_id: String,
+    peers: PeerStore,
+}
+
+impl P2pNode {
+    /// Starts an embedded Iroh endpoint using the persistent key at `key_path`.
+    /// When `use_relays` is false (e.g., offline LAN or local tests), skips public relays.
+    pub async fn start(
+        device_id: impl Into<String>,
+        key_path: &Path,
+        peers: PeerStore,
+        store: StoreHandle,
+        plugins: PluginRegistry,
+        notify_tx: Option<mpsc::Sender<IncomingNotification>>,
+        use_relays: bool,
+    ) -> Result<Self, String> {
+        let device_id = device_id.into();
+        let secret_key = load_or_create_secret_key(key_path)?;
+
+        let builder = if use_relays {
+            Endpoint::builder(presets::N0)
+        } else {
+            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+        };
+
+        let endpoint = builder
+            .secret_key(secret_key)
+            .alpns(vec![ANIMUS_RPC_ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(|e| format!("failed to bind Iroh endpoint: {e}"))?;
+
+        let accept_endpoint = endpoint.clone();
+        let accept_device_id = device_id.clone();
+        let accept_peers = peers.clone();
+
+        tokio::spawn(async move {
+            while let Some(incoming) = accept_endpoint.accept().await {
+                let peers_c = accept_peers.clone();
+                let store_c = store.clone();
+                let plugins_c = plugins.clone();
+                let device_c = accept_device_id.clone();
+                let local_ep_id = accept_endpoint.id().to_string();
+                let notify_c = notify_tx.clone();
+
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let remote_peer_id = conn.remote_id().to_string();
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+
+                    let response = match recv.read_to_end(MAX_RPC_BYTES).await {
+                        Ok(raw) => match serde_json::from_slice::<RpcRequest>(&raw) {
+                            Ok(req) => {
+                                dispatch_request(
+                                    &remote_peer_id,
+                                    req,
+                                    &device_c,
+                                    &local_ep_id,
+                                    &peers_c,
+                                    &store_c,
+                                    &plugins_c,
+                                    notify_c.as_ref(),
+                                )
+                                .await
+                            }
+                            Err(e) => RpcResponse::Error {
+                                code: "bad_request".to_string(),
+                                message: format!("invalid RPC JSON: {e}"),
+                            },
+                        },
+                        Err(e) => RpcResponse::Error {
+                            code: "bad_request".to_string(),
+                            message: format!("failed to read RPC request: {e}"),
+                        },
+                    };
+
+                    if let Ok(bytes) = serde_json::to_vec(&response) {
+                        let _ = send.write_all(&bytes).await;
+                    }
+                    let _ = send.finish();
+                    let _ = conn.closed().await;
+                });
+            }
+        });
+
+        Ok(Self {
+            endpoint,
+            device_id,
+            peers,
+        })
+    }
+
+    pub fn endpoint_id(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn peers(&self) -> &PeerStore {
+        &self.peers
+    }
+
+    /// Dials a peer by `EndpointAddr` over Iroh QUIC and sends a single RPC.
+    pub async fn call_peer(
+        &self,
+        target: EndpointAddr,
+        request: RpcRequest,
+    ) -> Result<RpcResponse, String> {
+        let conn = self
+            .endpoint
+            .connect(target, ANIMUS_RPC_ALPN)
+            .await
+            .map_err(|e| format!("failed to connect to peer: {e}"))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("failed to open bidirectional QUIC stream: {e}"))?;
+
+        let req_bytes =
+            serde_json::to_vec(&request).map_err(|e| format!("serialize RPC request: {e}"))?;
+        send.write_all(&req_bytes)
+            .await
+            .map_err(|e| format!("write RPC request: {e}"))?;
+        send.finish()
+            .map_err(|e| format!("finish RPC request stream: {e}"))?;
+
+        let resp_bytes = recv
+            .read_to_end(MAX_RPC_BYTES)
+            .await
+            .map_err(|e| format!("read RPC response: {e}"))?;
+
+        let resp: RpcResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| format!("parse RPC response: {e}"))?;
+
+        conn.close(0u32.into(), b"done");
+        Ok(resp)
+    }
+
+    pub async fn shutdown(self) {
+        self.endpoint.close().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_request(
+    remote_peer_id: &str,
+    request: RpcRequest,
+    local_device_id: &str,
+    local_endpoint_id: &str,
+    peers: &PeerStore,
+    store: &StoreHandle,
+    plugins: &PluginRegistry,
+    notify_tx: Option<&mpsc::Sender<IncomingNotification>>,
+) -> RpcResponse {
+    match peers.check_auth(remote_peer_id, request.required_scope()) {
+        AuthResult::Allowed => {}
+        AuthResult::UnauthorizedPeer => {
+            return RpcResponse::Error {
+                code: "unauthorized".to_string(),
+                message: format!("peer `{remote_peer_id}` is not paired"),
+            };
+        }
+        AuthResult::ForbiddenScope => {
+            return RpcResponse::Error {
+                code: "forbidden".to_string(),
+                message: format!(
+                    "peer `{remote_peer_id}` lacks scope `{:?}`",
+                    request.required_scope()
+                ),
+            };
+        }
+    }
+
+    match request {
+        RpcRequest::GetCapabilities => {
+            let tools = plugins.list_specs().into_iter().map(|s| s.name).collect();
+            RpcResponse::Capabilities {
+                device_id: local_device_id.to_string(),
+                endpoint_id: local_endpoint_id.to_string(),
+                tools,
+            }
+        }
+        RpcRequest::PullExperienceTail {
+            character_id,
+            experience_id,
+            after_event_id,
+        } => match store
+            .load_experience_stream(&character_id, experience_id)
+            .await
+        {
+            Ok(all) => {
+                let events = match after_event_id {
+                    None => all,
+                    Some(anchor) => {
+                        if let Some(pos) = all.iter().position(|e| e.event_id == anchor) {
+                            all.into_iter().skip(pos + 1).collect()
+                        } else {
+                            all
+                        }
+                    }
+                };
+                RpcResponse::ExperienceTail {
+                    character_id,
+                    experience_id,
+                    provisional: true,
+                    events,
+                }
+            }
+            Err(e) => RpcResponse::Error {
+                code: "internal".to_string(),
+                message: format!("failed to load experience stream: {e}"),
+            },
+        },
+        RpcRequest::Notify {
+            character_id,
+            experience_id,
+            message,
+        } => {
+            if let Some(tx) = notify_tx {
+                let _ = tx
+                    .send(IncomingNotification {
+                        from_peer_id: remote_peer_id.to_string(),
+                        character_id,
+                        experience_id,
+                        message,
+                    })
+                    .await;
+            }
+            RpcResponse::Ack { ok: true }
+        }
+        RpcRequest::InvokeTool {
+            tool_name,
+            arguments_json,
+        } => match serde_json::from_str::<serde_json::Value>(&arguments_json) {
+            Ok(args) => match plugins.invoke(&tool_name, args).await {
+                Ok(val) => RpcResponse::ToolOutput {
+                    output_json: val.to_string(),
+                },
+                Err(err) => RpcResponse::Error {
+                    code: "tool_error".to_string(),
+                    message: err,
+                },
+            },
+            Err(e) => RpcResponse::Error {
+                code: "bad_request".to_string(),
+                message: format!("invalid arguments_json: {e}"),
+            },
+        },
+    }
+}

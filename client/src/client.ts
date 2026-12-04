@@ -6,7 +6,10 @@ import type {
   CompactReference,
   ExperienceSummary,
   MemoryLayerName,
+  NetworkIdentity,
   NodeConfigPatch,
+  PeerRecord,
+  PeerScope,
   PublicNodeConfig,
   RuntimeStreamEvent,
   ToolSpec,
@@ -54,6 +57,29 @@ export class AnimusClient {
 
   async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
     return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+  }
+
+  // --- P2P Network & Peer Pairing ---
+
+  async getNetworkIdentity(): Promise<NetworkIdentity> {
+    return this.jsonRequest("GET", "/api/v1/network/identity");
+  }
+
+  async listPeers(): Promise<PeerRecord[]> {
+    const res = await this.jsonRequest<{ peers: PeerRecord[] }>("GET", "/api/v1/network/peers");
+    return res.peers;
+  }
+
+  async pairPeer(peerId: string, label: string, scopes: PeerScope[]): Promise<PeerRecord> {
+    return this.jsonRequest("POST", "/api/v1/network/peers", {
+      peer_id: peerId,
+      label,
+      scopes,
+    });
+  }
+
+  async unpairPeer(peerId: string): Promise<{ peer_id: string; removed: boolean }> {
+    return this.jsonRequest("DELETE", `/api/v1/network/peers/${encodeURIComponent(peerId)}`);
   }
 
   // --- Characters ---

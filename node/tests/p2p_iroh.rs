@@ -1,0 +1,256 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use animus_node::core::{EventEnvelope, EventPayload, InputOrigin};
+use animus_node::network::{
+    IncomingNotification, P2pNode, PeerScope, PeerStore, RpcRequest, RpcResponse,
+};
+use animus_node::runtime::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
+use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("animus-{prefix}-{}", Uuid::now_v7()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct EchoTool;
+
+impl HostCapability for EchoTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "remote.echo".into(),
+            signature: "{ text: string } -> { echoed: string }".into(),
+            description: "Echoes text on the target device.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing `text`".to_string())?;
+            Ok(json!({ "echoed": format!("mac:{text}") }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_tool() {
+    let dir_mac = TempDir::new("p2p-mac");
+    let dir_pc = TempDir::new("p2p-pc");
+    let paths_mac = DataPaths::from_root(&dir_mac.path);
+    let paths_pc = DataPaths::from_root(&dir_pc.path);
+
+    let store_mac = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_mac).unwrap());
+    let store_pc = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_pc).unwrap());
+
+    let plugins_mac = PluginRegistry::new();
+    plugins_mac
+        .register_plugin("remote-demo", vec![Arc::new(EchoTool)])
+        .unwrap();
+    let plugins_pc = PluginRegistry::new();
+
+    let peers_mac = PeerStore::load_or_empty(paths_mac.root().join("peers.json")).unwrap();
+    let peers_pc = PeerStore::load_or_empty(paths_pc.root().join("peers.json")).unwrap();
+
+    let (notify_tx, mut notify_rx) = mpsc::channel::<IncomingNotification>(8);
+
+    // Start two real embedded Iroh QUIC endpoints (LAN/local mode without external relays).
+    let node_mac = P2pNode::start(
+        "mac",
+        &paths_mac.device_key,
+        peers_mac.clone(),
+        store_mac.clone(),
+        plugins_mac,
+        Some(notify_tx),
+        false,
+    )
+    .await
+    .expect("start mac iroh node");
+
+    let node_pc = P2pNode::start(
+        "pc",
+        &paths_pc.device_key,
+        peers_pc,
+        store_pc,
+        plugins_pc,
+        None,
+        false,
+    )
+    .await
+    .expect("start pc iroh node");
+
+    let mac_addr = node_mac.endpoint_addr();
+    let pc_id = node_pc.endpoint_id();
+
+    // 1. Unpaired PC must be rejected with `unauthorized`.
+    let unauth = node_pc
+        .call_peer(mac_addr.clone(), RpcRequest::GetCapabilities)
+        .await
+        .expect("RPC roundtrip");
+    assert!(
+        matches!(unauth, RpcResponse::Error { ref code, .. } if code == "unauthorized"),
+        "expected unauthorized, got {unauth:?}"
+    );
+
+    // 2. Pair PC with only `Capabilities` scope: GetCapabilities works, InvokeTool is forbidden.
+    peers_mac
+        .upsert_peer(&pc_id, "My PC", [PeerScope::Capabilities])
+        .unwrap();
+
+    let caps = node_pc
+        .call_peer(mac_addr.clone(), RpcRequest::GetCapabilities)
+        .await
+        .expect("capabilities RPC");
+    match caps {
+        RpcResponse::Capabilities {
+            device_id, tools, ..
+        } => {
+            assert_eq!(device_id, "mac");
+            assert!(tools.contains(&"remote.echo".to_string()));
+        }
+        other => panic!("expected Capabilities, got {other:?}"),
+    }
+
+    let forbidden = node_pc
+        .call_peer(
+            mac_addr.clone(),
+            RpcRequest::InvokeTool {
+                tool_name: "remote.echo".into(),
+                arguments_json: r#"{"text":"nope"}"#.into(),
+            },
+        )
+        .await
+        .expect("forbidden RPC");
+    assert!(
+        matches!(forbidden, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "expected forbidden, got {forbidden:?}"
+    );
+
+    // 3. Seed Mac with a local pending (unsynced) experience, grant ExperiencePull, and pull tail.
+    let exp_id = Uuid::now_v7();
+    let e1 = EventEnvelope::new(
+        Uuid::now_v7(),
+        "cloudra",
+        100,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "first unsynced line".into(),
+        },
+    )
+    .unwrap();
+    let e2 = EventEnvelope::new(
+        Uuid::now_v7(),
+        "cloudra",
+        110,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "latest unsynced line".into(),
+        },
+    )
+    .unwrap();
+    store_mac
+        .append_local_batch(vec![e1.clone(), e2.clone()])
+        .await
+        .unwrap();
+
+    peers_mac
+        .upsert_peer(
+            &pc_id,
+            "My PC",
+            [
+                PeerScope::Capabilities,
+                PeerScope::ExperiencePull,
+                PeerScope::Notify,
+                PeerScope::RpcTool,
+            ],
+        )
+        .unwrap();
+
+    let pulled = node_pc
+        .call_peer(
+            mac_addr.clone(),
+            RpcRequest::PullExperienceTail {
+                character_id: "cloudra".into(),
+                experience_id: exp_id,
+                after_event_id: Some(e1.event_id),
+            },
+        )
+        .await
+        .expect("pull tail RPC");
+    match pulled {
+        RpcResponse::ExperienceTail {
+            provisional,
+            events,
+            ..
+        } => {
+            assert!(provisional);
+            assert_eq!(events, vec![e2]);
+        }
+        other => panic!("expected ExperienceTail, got {other:?}"),
+    }
+
+    // 4. Remote tool invocation and lightweight notification succeed once authorized.
+    let rpc_out = node_pc
+        .call_peer(
+            mac_addr.clone(),
+            RpcRequest::InvokeTool {
+                tool_name: "remote.echo".into(),
+                arguments_json: r#"{"text":"hello_iroh"}"#.into(),
+            },
+        )
+        .await
+        .expect("invoke tool RPC");
+    match rpc_out {
+        RpcResponse::ToolOutput { output_json } => {
+            assert!(output_json.contains("mac:hello_iroh"));
+        }
+        other => panic!("expected ToolOutput, got {other:?}"),
+    }
+
+    let ack = node_pc
+        .call_peer(
+            mac_addr,
+            RpcRequest::Notify {
+                character_id: "cloudra".into(),
+                experience_id: Some(exp_id),
+                message: "PC updated experience directory".into(),
+            },
+        )
+        .await
+        .expect("notify RPC");
+    assert_eq!(ack, RpcResponse::Ack { ok: true });
+
+    let received = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+        .await
+        .expect("notify recv timeout")
+        .expect("notify channel open");
+    assert_eq!(received.from_peer_id, pc_id);
+    assert_eq!(received.message, "PC updated experience directory");
+
+    node_pc.shutdown().await;
+    node_mac.shutdown().await;
+}

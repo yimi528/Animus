@@ -76,6 +76,22 @@ export interface ExperienceSummary {
   latest_checkpoint_id: string | null;
 }
 
+export type PeerScope = "capabilities" | "experience_pull" | "notify" | "rpc_tool";
+
+export interface PeerRecord {
+  peer_id: string;
+  label: string;
+  scopes: PeerScope[];
+  added_at: number;
+}
+
+export interface NetworkIdentity {
+  enabled: boolean;
+  device_id: string;
+  endpoint_id: string | null;
+  endpoint_addr: unknown;
+}
+
 export interface ToolSpec {
   name: string;
   signature: string;

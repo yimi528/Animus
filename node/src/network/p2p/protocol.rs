@@ -1,0 +1,69 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::core::EventEnvelope;
+
+use super::peers::PeerScope;
+
+pub const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcRequest {
+    GetCapabilities,
+    PullExperienceTail {
+        character_id: String,
+        experience_id: Uuid,
+        #[serde(default)]
+        after_event_id: Option<Uuid>,
+    },
+    Notify {
+        character_id: String,
+        #[serde(default)]
+        experience_id: Option<Uuid>,
+        message: String,
+    },
+    InvokeTool {
+        tool_name: String,
+        arguments_json: String,
+    },
+}
+
+impl RpcRequest {
+    pub fn required_scope(&self) -> PeerScope {
+        match self {
+            RpcRequest::GetCapabilities => PeerScope::Capabilities,
+            RpcRequest::PullExperienceTail { .. } => PeerScope::ExperiencePull,
+            RpcRequest::Notify { .. } => PeerScope::Notify,
+            RpcRequest::InvokeTool { .. } => PeerScope::RpcTool,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcResponse {
+    Capabilities {
+        device_id: String,
+        endpoint_id: String,
+        tools: Vec<String>,
+    },
+    /// Stream events fetched directly from a peer before cloud sync completes.
+    /// Explicitly marked `provisional: true` (AGENTS.md §5.2).
+    ExperienceTail {
+        character_id: String,
+        experience_id: Uuid,
+        provisional: bool,
+        events: Vec<EventEnvelope>,
+    },
+    Ack {
+        ok: bool,
+    },
+    ToolOutput {
+        output_json: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}

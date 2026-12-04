@@ -1,12 +1,18 @@
 //! Local HTTP/SSE server for desktop/CLI clients and embedded Iroh P2P transport.
 
+pub mod p2p;
 pub mod routes_characters;
 pub mod routes_config;
+pub mod routes_p2p;
 pub mod state;
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 
+pub use p2p::{
+    ANIMUS_RPC_ALPN, AuthResult, IncomingNotification, P2pNode, PeerRecord, PeerScope, PeerStore,
+    RpcRequest, RpcResponse,
+};
 pub use state::ApiState;
 
 #[derive(Debug, Serialize)]
@@ -26,6 +32,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .route("/health", get(health))
         .merge(routes_config::router())
         .merge(routes_characters::router())
+        .merge(routes_p2p::router())
         .with_state(state)
 }
 
