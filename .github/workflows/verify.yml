@@ -1,0 +1,29 @@
+name: Verify P2P contributions
+on: [push]
+permissions:
+  contents: read
+jobs:
+  peer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked --test p2p_iroh
+      - run: cargo build --locked --bin animus-node
+      - name: Run the quickstart with two isolated nodes
+        run: |
+          set -euo pipefail
+          for port in 8787 8788; do
+            ANIMUS_DATA_DIR="$RUNNER_TEMP/animus-$port" ANIMUS_ADDR="127.0.0.1:$port" target/debug/animus-node > "$RUNNER_TEMP/log-$port" 2>&1 &
+          done
+          for port in 8787 8788; do
+            curl -fsS --retry 30 --retry-all-errors --retry-delay 1 "http://127.0.0.1:$port/api/v1/network/identity" | jq -e 'select(.enabled and .endpoint_addr != null)' > "$port.json"
+          done
+          jq '{peer_id:.endpoint_id, label:"A", scopes:["capabilities"], endpoint_addr:.endpoint_addr}' 8787.json | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8788/api/v1/network/peers
+          jq '{target:.endpoint_addr, request:{type:"get_capabilities"}}' 8788.json | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8787/api/v1/network/rpc | jq -e --slurpfile b 8788.json 'select(.type == "capabilities" and .endpoint_id == $b[0].endpoint_id) | {device_id,tools}'
