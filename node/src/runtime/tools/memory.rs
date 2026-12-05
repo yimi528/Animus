@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::core::{
     CoreState, EventEnvelope, EventPayload, ExperienceStatus, MemoryLayer, MemoryUpdateSource,
 };
+use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
 use crate::storage::StoreHandle;
 
@@ -21,6 +22,7 @@ pub fn register_memory_tools(
     character_id: impl Into<String>,
     device_id: impl Into<String>,
     store: StoreHandle,
+    peer: Option<P2pNode>,
 ) -> Result<(), String> {
     let character_id = character_id.into();
     let ctx = MemoryToolContext {
@@ -30,7 +32,7 @@ pub fn register_memory_tools(
     };
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
         Arc::new(ExperienceListTool(ctx.clone())),
-        Arc::new(ExperienceOpenTool(ctx.clone())),
+        Arc::new(ExperienceOpenTool(ctx.clone(), peer)),
         Arc::new(ExperienceExpandCompactTool(ctx.clone())),
         Arc::new(ExperienceCreateTool(ctx.clone())),
         Arc::new(ExperienceUpdateTool(ctx.clone())),
@@ -153,19 +155,20 @@ impl HostCapability for ExperienceListTool {
     }
 }
 
-struct ExperienceOpenTool(MemoryToolContext);
+struct ExperienceOpenTool(MemoryToolContext, Option<P2pNode>);
 
 impl HostCapability for ExperienceOpenTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.open".into(),
-            signature: "{ experience_id: string, offset?: number, limit?: number } -> { experience_id, total, events }".into(),
-            description: "Read structured raw stream events for an Experience (filter inside QuickJS).".into(),
+            signature: "{ experience_id: string, source_peer?: string, offset?: number, limit?: number } -> { experience_id, total, events }".into(),
+            description: "Read events for an experience.".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
+        let peer = self.1.clone();
         Box::pin(async move {
             let exp_id_str = args
                 .get("experience_id")
@@ -182,21 +185,40 @@ impl HostCapability for ExperienceOpenTool {
                 .and_then(Value::as_u64)
                 .unwrap_or(100) as usize;
 
-            let stream = ctx
+            let mut stream = ctx
                 .store
                 .load_experience_stream(&ctx.character_id, exp_id)
                 .await
                 .map_err(|e| format!("failed to load stream: {e}"))?;
 
+            let mut provisional_ids = Vec::new();
+            if let Some(source) = args.get("source_peer") {
+                let source = source.as_str().ok_or("source_peer must be a string")?;
+                let node = peer.as_ref().ok_or("P2P unavailable on this device")?;
+                let tail = node.pull_paired_tail(source, &ctx.character_id, exp_id,
+                    stream.last().map(|event| event.event_id)).await?;
+                let mut seen: BTreeSet<_> = stream.iter().map(|event| event.event_id).collect();
+                for event in tail {
+                    if seen.insert(event.event_id) {
+                        provisional_ids.push(event.event_id);
+                        stream.push(event);
+                    }
+                }
+            }
+
             let total = stream.len();
             let page: Vec<_> = stream.into_iter().skip(offset).take(limit).collect();
 
-            Ok(json!({
+            let mut result = json!({
                 "experience_id": exp_id,
                 "offset": offset,
                 "total": total,
                 "events": page,
-            }))
+            });
+            if args.get("source_peer").is_some() {
+                result["provisional_event_ids"] = json!(provisional_ids);
+            }
+            Ok(result)
         })
     }
 }

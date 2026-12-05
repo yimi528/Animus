@@ -222,6 +222,37 @@ impl P2pNode {
         Ok(resp)
     }
 
+    /// Read an unconfirmed tail from a paired device without committing it locally.
+    pub async fn pull_paired_tail(
+        &self,
+        source: &str,
+        character: &str,
+        experience: uuid::Uuid,
+        after_event_id: Option<uuid::Uuid>,
+    ) -> Result<Vec<crate::core::EventEnvelope>, String> {
+        let peer = self.peers.resolve(source).ok_or_else(|| format!("unknown paired device: {source}"))?;
+        let id: iroh::EndpointId = peer.peer_id.parse().map_err(|_| "invalid paired endpoint ID")?;
+        let addr = peer.endpoint_addr.unwrap_or_else(|| EndpointAddr::from(id));
+        if addr.id != id {
+            return Err("paired address does not match endpoint ID".into());
+        }
+        let request = RpcRequest::PullExperienceTail {
+            character_id: character.to_owned(),
+            experience_id: experience,
+            after_event_id,
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), self.call_peer(addr, request))
+            .await.map_err(|_| format!("source device {source} did not respond"))??;
+        match response {
+            RpcResponse::ExperienceTail { character_id, experience_id, events, provisional: true }
+                if character_id == character && experience_id == experience
+                    && events.iter().all(|event| event.character_id == character
+                        && event.payload.experience_id() == Some(experience)) => Ok(events),
+            RpcResponse::Error { code, message } => Err(format!("{source}: {code}: {message}")),
+            _ => Err("unexpected experience tail from source".into()),
+        }
+    }
+
     pub async fn shutdown(self) {
         self.endpoint.close().await;
     }

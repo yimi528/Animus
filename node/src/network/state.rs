@@ -138,6 +138,7 @@ impl ApiState {
             character_id,
             &node_cfg.device_id,
             self.store.clone(),
+            self.p2p.clone(),
         )?;
 
         CharacterRuntime::load(
