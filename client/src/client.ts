@@ -75,11 +75,18 @@ export class AnimusClient {
     return res.peers;
   }
 
-  async pairPeer(peerId: string, label: string, scopes: PeerScope[]): Promise<PeerRecord> {
+  /** Pass the remote node's getNetworkIdentity().endpoint_addr when available. */
+  async pairPeer(
+    peerId: string,
+    label: string,
+    scopes: PeerScope[],
+    endpointAddr?: NetworkIdentity["endpoint_addr"],
+  ): Promise<PeerRecord> {
     return this.jsonRequest("POST", "/api/v1/network/peers", {
       peer_id: peerId,
       label,
       scopes,
+      endpoint_addr: endpointAddr,
     });
   }
 
