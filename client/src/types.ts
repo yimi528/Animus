@@ -175,6 +175,7 @@ export interface PeerRecord {
   peer_id: string;
   label: string;
   scopes: PeerScope[];
+  endpoint_addr?: NetworkIdentity["endpoint_addr"];
   added_at: number;
 }
 
