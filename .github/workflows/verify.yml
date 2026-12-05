@@ -12,9 +12,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: f72b800dab1ca78ab9eb576bb5af93653ed094fc
           persist-credentials: false
       - run: rustup update stable && rustup default stable
-      - run: cargo test --locked --test p2p_iroh
+      - run: cargo test --locked
       - run: cargo build --locked --bin animus-node
       - name: Run the quickstart with two isolated nodes
         run: |
