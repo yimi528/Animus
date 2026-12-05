@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Animus</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header><h1>Animus</h1><button id="reload">重新连接</button></header>
+  <main>
+    <nav aria-label="对话选择">
+      <label>角色<select id="character" disabled></select></label>
+      <label>经历<select id="experience" disabled></select></label>
+    </nav>
+    <section id="messages" aria-label="对话记录"></section>
+    <footer><p id="status" role="status"></p>
+      <form><textarea id="input" rows="2" aria-label="消息" placeholder="写给你的角色…" required disabled></textarea>
+      <button id="send" disabled>发送</button></form>
+    </footer>
+  </main>
+  <script src="./renderer.js" type="module"></script>
+</body>
+</html>

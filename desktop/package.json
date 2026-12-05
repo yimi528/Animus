@@ -1,0 +1,15 @@
+{
+  "name": "@animus/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "build": "tsc -p ../client/tsconfig.json --noEmit false --outDir dist/sdk",
+    "start": "pnpm run build && electron ."
+  },
+  "devDependencies": {
+    "electron": "44.11.6",
+    "typescript": "^5.8.0"
+  }
+}
