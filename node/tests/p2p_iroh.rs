@@ -94,9 +94,9 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
     let node_pc = P2pNode::start(
         "pc",
         &paths_pc.device_key,
-        peers_pc,
-        store_pc,
-        plugins_pc,
+        peers_pc.clone(),
+        store_pc.clone(),
+        plugins_pc.clone(),
         None,
         false,
     )
@@ -194,6 +194,20 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
             ],
         )
         .unwrap();
+
+    // Opening on PC combines a cached prefix with Mac's pending tail for this character.
+    peers_pc.upsert_peer_with_addr(node_mac.endpoint_id(), "Mac",
+        [PeerScope::Capabilities], Some(mac_addr.clone())).unwrap();
+    store_pc.append_local_batch(vec![e1.clone()]).await.unwrap();
+    animus_node::runtime::tools::memory::register_memory_tools_with_peer(
+        &plugins_pc, "cloudra", "pc", store_pc.clone(), Some(node_pc.clone()),
+    ).unwrap();
+    let opened = plugins_pc.invoke("experience.open", json!({
+        "experience_id": exp_id, "source_peer": "Mac"
+    }), Some("cloudra".into())).await.unwrap();
+    assert_eq!(opened["events"], json!([e1, e2]));
+    assert_eq!(opened["provisional_event_ids"], json!([e2.event_id]));
+    assert_eq!(store_pc.load_experience_stream("cloudra", exp_id).await.unwrap(), vec![e1.clone()]);
 
     let pulled = node_pc
         .call_peer(
