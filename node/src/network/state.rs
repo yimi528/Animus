@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use crate::network::p2p::{P2pNode, PeerStore};
 use crate::runtime::{
     BackgroundCoordinator, CharacterConfig, CharacterRuntime, JsSandbox, LlmProvider, NodeConfig,
-    PluginRegistry, ResponsesClient, tools::memory::register_memory_tools_with_peer,
+    PluginRegistry, ResponsesClient, register_memory_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -133,7 +133,7 @@ impl ApiState {
         // Ensure `get-tool-docs` and this character's memory tools are registered.
         let plugins = self.plugins.clone();
         plugins.register_tool_docs_capability()?;
-        register_memory_tools_with_peer(
+        register_memory_tools(
             &plugins,
             character_id,
             &node_cfg.device_id,

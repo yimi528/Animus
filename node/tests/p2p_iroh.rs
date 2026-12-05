@@ -199,7 +199,7 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
     peers_pc.upsert_peer_with_addr(node_mac.endpoint_id(), "Mac",
         [PeerScope::Capabilities], Some(mac_addr.clone())).unwrap();
     store_pc.append_local_batch(vec![e1.clone()]).await.unwrap();
-    animus_node::runtime::tools::memory::register_memory_tools_with_peer(
+    animus_node::runtime::register_memory_tools(
         &plugins_pc, "cloudra", "pc", store_pc.clone(), Some(node_pc.clone()),
     ).unwrap();
     let opened = plugins_pc.invoke("experience.open", json!({

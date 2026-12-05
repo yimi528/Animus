@@ -22,15 +22,6 @@ pub fn register_memory_tools(
     character_id: impl Into<String>,
     device_id: impl Into<String>,
     store: StoreHandle,
-) -> Result<(), String> {
-    register_memory_tools_with_peer(registry, character_id, device_id, store, None)
-}
-
-pub fn register_memory_tools_with_peer(
-    registry: &PluginRegistry,
-    character_id: impl Into<String>,
-    device_id: impl Into<String>,
-    store: StoreHandle,
     peer: Option<P2pNode>,
 ) -> Result<(), String> {
     let character_id = character_id.into();
@@ -171,7 +162,7 @@ impl HostCapability for ExperienceOpenTool {
         CapabilitySpec {
             name: "experience.open".into(),
             signature: "{ experience_id: string, source_peer?: string, offset?: number, limit?: number } -> { experience_id, total, events }".into(),
-            description: "Read cached events. To include pending events from a paired source, pass its label or endpoint ID as source_peer. provisional_event_ids identifies additions awaiting cloud confirmation.".into(),
+            description: "Read events for an experience.".into(),
         }
     }
 
