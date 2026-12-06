@@ -25,3 +25,34 @@ pnpm --dir desktop start
 ```
 
 桌面端启动时会自动检查并拉起本机 `animus-node`，单机体验无需配置 Cloudflare。打开右侧「配置与角色」填入接口地址、API Key 和模型即可开始对话；支持多角色切换、文件拖拽/点选附带本地路径、界面组件换肤（内置默认、`Cloudra`、`Caffeine Ink` 以及本地自定义组件包导入），以及设备节点图与手动/定时备份同步。
+
+## 安卓客户端（内嵌 Iroh P2P 节点）
+
+安卓端位于 `android/`，使用原生 Kotlin + Jetpack Compose 编写，并内嵌交叉编译的 Rust Iroh 动态库（`libanimus_iroh.so`）。手机安装 APK 后本身就是一个拥有独立持久身份的 Animus 对等节点，不依赖桌面浏览器壳，也不要求手机运行本地 bash。
+
+### 1. 构建 APK
+
+准备好 Android SDK / NDK 与 Rust `aarch64-linux-android` target 后，运行一键构建脚本：
+
+```bash
+./scripts/build_android_apk.sh
+```
+
+构建产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`，传到手机直接安装即可。
+
+### 2. 固定主机端口并配对连接
+
+在电脑或 VPS 节点上运行端口固定脚本（默认固定 UDP 端口 `54259`，也可自行指定端口号），脚本会自动写入 `config.json` 并打印可供手机直接粘贴的 `Endpoint ID` 与 `Direct IP:Port`：
+
+```bash
+./scripts/pin_p2p_port.sh 54259
+```
+
+> 若此前未固定过端口，运行脚本后请重启一次桌面端或 `animus-node` 使固定端口生效。
+
+随后完成一次双向信任配对即可直连：
+
+1. 打开手机上的 Animus，复制手机自己的 **Endpoint ID**，在桌面端右侧底部「活动空间 / 节点配对」中把手机添加为已配对设备。
+2. 在手机右上角打开「节点配对」面板，填入上一步脚本输出的 **Host Endpoint ID** 与 **Direct IP:Port**（同局域网 Wi-Fi 或 ZeroTier 下均可毫秒级 QUIC 直连；若节点已配置公网自托管 Relay，也可填写自定义 Relay URL），点击 **Pair & Connect** 即可直接进入角色列表并开始流式对话。
+
+> **过渡说明**：目前需要手动运行脚本固定端口并复制粘贴 `Endpoint ID` / `IP:Port` 仅为早期过渡方案；后续会在桌面端与安卓端加入**扫描二维码一键完成双向配对与地址交换**的功能，彻底省去手动填写的繁琐步骤。
