@@ -237,3 +237,86 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
         .expect("channel open");
     assert!(kill_notice.killed);
 }
+
+#[tokio::test]
+async fn read_tool_detects_png_jpeg_gif_webp_by_magic_and_ignores_misleading_extensions() {
+    use animus_node::runtime::tools::fs::ReadTool;
+    use animus_node::runtime::HostCapability;
+
+    let tmp = TempDir::new("read-images");
+    let tool = ReadTool::new(tmp.path.clone());
+
+    // Valid magic-byte fixtures (including misleading .txt extension for PNG).
+    let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01];
+    let jpg = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+    let gif = *b"GIF89a\x01\x00\x01\x00";
+    let webp = *b"RIFF\x12\x00\x00\x00WEBPVP8 ";
+
+    std::fs::write(tmp.path.join("sample.txt"), png).unwrap();
+    std::fs::write(tmp.path.join("a.jpg"), jpg).unwrap();
+    std::fs::write(tmp.path.join("b.gif"), gif).unwrap();
+    std::fs::write(tmp.path.join("c.webp"), webp).unwrap();
+    std::fs::write(tmp.path.join("fake.png"), "actually plain text\n").unwrap();
+    std::fs::write(tmp.path.join("empty.bin"), b"").unwrap();
+    std::fs::write(tmp.path.join("tiny.txt"), b"hi!").unwrap();
+    std::fs::write(tmp.path.join("blob.bin"), [0x00, 0xff, 0xfe, 0x01]).unwrap();
+
+    for (file, expected_mime) in [
+        ("sample.txt", "image/png"),
+        ("a.jpg", "image/jpeg"),
+        ("b.gif", "image/gif"),
+        ("c.webp", "image/webp"),
+    ] {
+        let val = tool
+            .invoke(serde_json::json!({ "path": file }))
+            .await
+            .unwrap_or_else(|e| panic!("expected image read to succeed for {file}: {e}"));
+        assert_eq!(val["kind"], "image");
+        assert_eq!(val["mime_type"], expected_mime);
+        assert_eq!(val["attached"], true);
+        let data_url = val["__animus_media"]["data_url"]
+            .as_str()
+            .expect("data_url present");
+        assert!(
+            data_url.starts_with(&format!("data:{expected_mime};base64,")),
+            "unexpected data_url: {data_url}"
+        );
+    }
+
+    for text_file in ["fake.png", "empty.bin", "tiny.txt"] {
+        let val = tool
+            .invoke(serde_json::json!({ "path": text_file }))
+            .await
+            .unwrap_or_else(|e| panic!("expected text read to succeed for {text_file}: {e}"));
+        assert!(val.get("content").is_some());
+        assert!(val.get("__animus_media").is_none());
+    }
+
+    let err = tool
+        .invoke(serde_json::json!({ "path": "blob.bin" }))
+        .await
+        .expect_err("non-image invalid UTF-8 binary must error");
+    assert!(err.contains("failed to read"));
+}
+
+#[tokio::test]
+async fn read_tool_rejects_oversized_image() {
+    use animus_node::runtime::tools::fs::ReadTool;
+    use animus_node::runtime::HostCapability;
+
+    let tmp = TempDir::new("read-oversized-img");
+    let tool = ReadTool::new(tmp.path.clone());
+
+    let mut oversized = vec![0u8; 10 * 1024 * 1024 + 1];
+    oversized[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    std::fs::write(tmp.path.join("huge.png"), oversized).unwrap();
+
+    let err = tool
+        .invoke(serde_json::json!({ "path": "huge.png" }))
+        .await
+        .expect_err("oversized image must be rejected");
+    assert!(
+        err.contains("exceeds max image size"),
+        "unexpected error: {err}"
+    );
+}

@@ -7,6 +7,7 @@ description = "Animus — A ghost wandering across your devices."
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 futures-util = "0.3"
 iroh = "1.6"
 reqwest = { version = "0.13", features = ["json", "stream"] }

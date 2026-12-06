@@ -1,13 +1,73 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use base64::Engine;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 
 use super::truncate::{DEFAULT_MAX_BYTES, slice_head};
+
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+pub const ANIMUS_MEDIA_FIELD: &str = "__animus_media";
+
+/// Sniffs image MIME type strictly from file header magic bytes.
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+pub fn encode_image_data_url(mime_type: &str, bytes: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:{mime_type};base64,{b64}")
+}
+
+/// Reads a local image file on demand for replay hydration if it still exists,
+/// stays within `MAX_IMAGE_BYTES`, and matches an image magic header.
+pub fn read_local_image_data_url(path: &Path, expected_mime: Option<&str>) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let detected = detect_image_mime(&bytes)?;
+    if let Some(expected) = expected_mime
+        && expected != detected
+    {
+        return None;
+    }
+    Some(encode_image_data_url(detected, &bytes))
+}
+
+fn sniff_file_image_mime(path: &Path) -> Result<Option<&'static str>, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let mut header = [0u8; 12];
+    let mut read_len = 0;
+    while read_len < header.len() {
+        let n = file
+            .read(&mut header[read_len..])
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+    }
+    Ok(detect_image_mime(&header[..read_len]))
+}
 
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -117,8 +177,8 @@ impl HostCapability for ReadTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "read".into(),
-            signature: "{ path: string, offset?: number, limit?: number, device?: string } -> { content, start_line, end_line, total_lines, truncated, notice? }".into(),
-            description: "Read text file with 1-based line offset/limit and Pi-style head truncation (optional `device` targets a paired peer).".into(),
+            signature: "{ path: string, offset?: number, limit?: number, device?: string } -> { content, start_line, end_line, total_lines, truncated, notice? } | { path, kind: \"image\", mime_type, bytes, attached: true }".into(),
+            description: "Read text file with 1-based line offset/limit and Pi-style head truncation, or attach an image (PNG/JPEG/GIF/WebP up to 10 MiB) for visual inspection (optional `device` targets a paired peer).".into(),
         }
     }
 
@@ -139,6 +199,37 @@ impl HostCapability for ReadTool {
                 .map(|v| v as usize);
 
             let path = resolve_contained_path(&root, raw_path)?;
+            if let Some(mime_type) = sniff_file_image_mime(&path)? {
+                let meta = fs::metadata(&path)
+                    .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
+                let file_len = meta.len();
+                if file_len > MAX_IMAGE_BYTES as u64 {
+                    return Err(format!(
+                        "image `{}` ({file_len} bytes) exceeds max image size of {MAX_IMAGE_BYTES} bytes",
+                        path.display()
+                    ));
+                }
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+                let data_url = encode_image_data_url(mime_type, &bytes);
+                let path_str = path.display().to_string();
+                let byte_len = bytes.len() as u64;
+                return Ok(json!({
+                    "path": path_str,
+                    "kind": "image",
+                    "mime_type": mime_type,
+                    "bytes": byte_len,
+                    "attached": true,
+                    ANIMUS_MEDIA_FIELD: {
+                        "kind": "image",
+                        "mime_type": mime_type,
+                        "bytes": byte_len,
+                        "source_path": path_str,
+                        "data_url": data_url,
+                    }
+                }));
+            }
+
             let content = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
             let slice = slice_head(&content, offset, limit, DEFAULT_MAX_BYTES);

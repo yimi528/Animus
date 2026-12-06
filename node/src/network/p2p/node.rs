@@ -13,7 +13,7 @@ use super::identity::load_or_create_secret_key;
 use super::peers::{AuthResult, PeerScope, PeerStore};
 use super::protocol::{ANIMUS_RPC_ALPN, RpcRequest, RpcResponse};
 
-const MAX_RPC_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+const MAX_RPC_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (fits base64-encoded 10 MiB images)
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingNotification {
