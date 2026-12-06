@@ -66,6 +66,21 @@ impl PluginRegistry {
         }
     }
 
+    pub fn is_local_device(&self, device_ref: &str) -> bool {
+        let router = self
+            .remote_router
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        match router {
+            Some(r) => {
+                device_ref.eq_ignore_ascii_case(r.local_device_id())
+                    || device_ref == r.local_endpoint_id()
+            }
+            None => false,
+        }
+    }
+
     pub fn register_plugin(
         &self,
         plugin_id: impl Into<String>,

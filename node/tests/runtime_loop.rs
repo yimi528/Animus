@@ -381,6 +381,26 @@ async fn runtime_read_image_delivers_input_image_and_hydrates_or_falls_back_on_r
     let config = CharacterConfig::new("cloudra", "Cloudra", "Be concise.", "gpt-5");
     let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
     let plugins = PluginRegistry::new();
+    struct LocalOnlyRouter;
+    impl animus_node::runtime::RemoteToolRouter for LocalOnlyRouter {
+        fn local_device_id(&self) -> &str {
+            "mac"
+        }
+        fn local_endpoint_id(&self) -> &str {
+            "ep-mac-local"
+        }
+        fn invoke_remote<'a>(
+            &'a self,
+            device_ref: &'a str,
+            _tool_name: &'a str,
+            _args: serde_json::Value,
+            _cid_from_runtime: Option<String>,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            let dev = device_ref.to_string();
+            Box::pin(async move { Err(format!("unexpected remote call to {dev}")) })
+        }
+    }
+    plugins.set_remote_router(Arc::new(LocalOnlyRouter));
     plugins
         .register_plugin("fs", None, vec![Arc::new(ReadTool::new(dir.path.clone()))])
         .unwrap();
@@ -465,5 +485,114 @@ async fn runtime_read_image_delivers_input_image_and_hydrates_or_falls_back_on_r
     assert!(
         fallback_ok,
         "reloaded context after image deletion must fall back to [image_unavailable:]"
+    );
+}
+
+#[tokio::test]
+async fn runtime_read_image_normalizes_self_device_casing_for_reload_hydration() {
+    use animus_node::core::{FunctionCallOutputContent, InputContentPart};
+    use animus_node::runtime::tools::fs::ReadTool;
+
+    struct SelfDeviceImageLlm {
+        turn: AtomicUsize,
+    }
+
+    impl LlmProvider for SelfDeviceImageLlm {
+        fn complete<'a>(
+            &'a self,
+            _request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            let step = self.turn.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if step == 0 {
+                    Ok(vec![ModelOutputItem::ToolCall {
+                        call_id: "call_self_case".into(),
+                        tool_name: RUN_JS_TOOL_NAME.into(),
+                        arguments_json: json!({
+                            "code": r#"return await callTool("read", { path: "self.png", device: "MAC" });"#
+                        })
+                        .to_string(),
+                    }])
+                } else {
+                    Ok(vec![ModelOutputItem::Message {
+                        text: "ok".into(),
+                    }])
+                }
+            })
+        }
+    }
+
+    let dir = TempDir::new("runtime-self-case-img");
+    let paths = DataPaths::from_root(&dir.path);
+    let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02];
+    std::fs::write(dir.path.join("self.png"), png).unwrap();
+
+    let config = CharacterConfig::new("cloudra", "Cloudra", "Be concise.", "gpt-5");
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    struct LocalOnlyRouter;
+    impl animus_node::runtime::RemoteToolRouter for LocalOnlyRouter {
+        fn local_device_id(&self) -> &str {
+            "mac"
+        }
+        fn local_endpoint_id(&self) -> &str {
+            "ep-mac-local"
+        }
+        fn invoke_remote<'a>(
+            &'a self,
+            device_ref: &'a str,
+            _tool_name: &'a str,
+            _args: serde_json::Value,
+            _cid_from_runtime: Option<String>,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            let dev = device_ref.to_string();
+            Box::pin(async move { Err(format!("unexpected remote call to {dev}")) })
+        }
+    }
+    plugins.set_remote_router(Arc::new(LocalOnlyRouter));
+    plugins
+        .register_plugin("fs", None, vec![Arc::new(ReadTool::new(dir.path.clone()))])
+        .unwrap();
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+    let llm = Arc::new(SelfDeviceImageLlm {
+        turn: AtomicUsize::new(0),
+    });
+
+    let mut runtime = CharacterRuntime::load(
+        config.clone(),
+        "mac",
+        store.clone(),
+        llm.clone(),
+        plugins.clone(),
+        sandbox.clone(),
+    )
+    .await
+    .unwrap();
+
+    runtime
+        .handle_user_input("read self.png on MAC")
+        .await
+        .expect("turn");
+    drop(runtime);
+
+    let reloaded = CharacterRuntime::load(config, "mac", store, llm, plugins, sandbox)
+        .await
+        .unwrap();
+    let hydrated = reloaded.context().items().iter().any(|item| {
+        matches!(
+            item,
+            ContextItem::FunctionCallOutput {
+                output: FunctionCallOutputContent::Parts(parts),
+                ..
+            } if parts.iter().any(|p| matches!(
+                p,
+                InputContentPart::InputImage { image_url }
+                    if image_url.starts_with("data:image/png;base64,")
+            ))
+        )
+    });
+    assert!(
+        hydrated,
+        "self-targeted device with different casing must normalize to local device_id and hydrate on reload"
     );
 }

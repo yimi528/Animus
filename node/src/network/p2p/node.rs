@@ -171,7 +171,9 @@ impl P2pNode {
                         let _ = send.write_all(&bytes).await;
                     }
                     let _ = send.finish();
-                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                    // Match client `call_peer` timeout (30s) so large remote image
+                    // payloads (~13.3 MiB base64) finish draining over relays.
+                    let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
                 });
             }
         });

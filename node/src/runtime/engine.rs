@@ -117,7 +117,9 @@ impl CharacterRuntime {
                 .map_err(|e| format!("failed to load experience stream: {e}"))?,
             None => Vec::new(),
         };
-        hydrate_local_attachments(&mut stream, &device_id);
+        if let Some(exp_id) = resume_exp {
+            hydrate_local_attachments(&mut stream, &state, exp_id, &device_id);
+        }
 
         let instructions = format!(
             "{}\n\n{}",
@@ -188,7 +190,9 @@ impl CharacterRuntime {
                     .map_err(|e| format!("failed to reload experience stream: {e}"))?,
                 None => Vec::new(),
             };
-            hydrate_local_attachments(&mut stream, &self.device_id);
+            if let Some(exp_id) = resume_exp {
+                hydrate_local_attachments(&mut stream, &new_state, exp_id, &self.device_id);
+            }
             let instructions = format!(
                 "{}\n\n{}",
                 self.config.base_instructions.trim(),
@@ -267,7 +271,7 @@ impl CharacterRuntime {
                 .load_experience_stream(&self.config.character_id, exp_id)
                 .await
                 .map_err(|e| format!("reload stream after compact: {e}"))?;
-            hydrate_local_attachments(&mut stream, &self.device_id);
+            hydrate_local_attachments(&mut stream, &self.state, exp_id, &self.device_id);
             let instructions = format!(
                 "{}\n\n{}",
                 self.config.base_instructions.trim(),
@@ -614,7 +618,10 @@ impl CharacterRuntime {
                     format!("logs:\n{}\nresult:\n{}", out.logs.join("\n"), out.value_json)
                 };
                 for att in &mut out.attachments {
-                    if att.source_device_id.is_none() {
+                    let is_self = att.source_device_id.as_deref().is_none_or(|d| {
+                        d.eq_ignore_ascii_case(&self.device_id) || self.plugins.is_local_device(d)
+                    });
+                    if is_self {
                         att.source_device_id = Some(self.device_id.clone());
                     }
                 }
@@ -702,22 +709,36 @@ impl CharacterRuntime {
 }
 
 /// Imperative-shell replay hydration: fills transient `inline_data_url` for
-/// image attachments that belong to this device and are still readable on disk.
+/// image attachments that belong to this device, are not covered by a
+/// `CompactCheckpoint` or revoked tombstone, and are still readable on disk.
 /// Remote or missing files stay `None` so pure `LocalContext` emits a graceful
 /// `[image_unavailable: ...]` fallback note.
-fn hydrate_local_attachments(events: &mut [EventEnvelope], local_device_id: &str) {
+fn hydrate_local_attachments(
+    events: &mut [EventEnvelope],
+    state: &CoreState,
+    experience_id: Uuid,
+    local_device_id: &str,
+) {
+    let covered_ids = state
+        .latest_checkpoint(experience_id)
+        .map(|cp| state.cumulative_covered_event_ids(cp.checkpoint_event_id))
+        .unwrap_or_default();
+
     for env in events {
+        if covered_ids.contains(&env.event_id) || state.revoked_event_ids.contains(&env.event_id) {
+            continue;
+        }
         if let EventPayload::AgentStepCompleted { tool_results, .. } = &mut env.payload {
             for res in tool_results {
                 for att in &mut res.attachments {
                     if att.inline_data_url.is_some() {
                         continue;
                     }
-                    let is_local = att
+                    let owner = att
                         .source_device_id
                         .as_deref()
-                        .is_none_or(|d| d == local_device_id);
-                    if is_local {
+                        .unwrap_or(&env.source_device_id);
+                    if owner.eq_ignore_ascii_case(local_device_id) {
                         att.inline_data_url = read_local_image_data_url(
                             Path::new(&att.source_path),
                             Some(&att.mime_type),
