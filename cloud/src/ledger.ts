@@ -16,6 +16,17 @@ const PRIORITY_TYPES = new Set([
   "experience_updated",
 ]);
 
+const VALID_MEMORY_LAYERS = new Set([
+  "self_identity",
+  "user_long_term",
+  "user_recent",
+]);
+
+type MemoryCommitResult =
+  | { status: "committed"; cloud_seq: number }
+  | { status: "conflict" }
+  | { status: "already_resolved" };
+
 function channelOf(payloadType: string): SyncChannel {
   return PRIORITY_TYPES.has(payloadType) ? "priority" : "stream";
 }
@@ -35,6 +46,7 @@ function experienceIdOf(payload: Record<string, unknown>): string | null {
 export async function handleSync(db: D1Database, req: SyncRequest): Promise<SyncResponse> {
   const acked: SyncedAck[] = [];
   const rejected_event_ids: string[] = [];
+  const conflictedLayers = new Set<string>();
   const limit = Math.min(Math.max(req.limit ?? 200, 1), 500);
 
   for (const ev of req.pending_events) {
@@ -59,10 +71,42 @@ export async function handleSync(db: D1Database, req: SyncRequest): Promise<Sync
     const payloadJson = JSON.stringify(ev.payload);
 
     if (ev.payload.type === "memory_updated") {
-      const committed = await commitMemoryUpdate(db, ev, evChannel, payloadJson);
-      if (committed !== null) {
-        acked.push({ event_id: ev.event_id, cloud_seq: committed });
+      const layer = typeof ev.payload.layer === "string" ? ev.payload.layer : "";
+      const baseRevision =
+        typeof ev.payload.base_revision === "number" ? ev.payload.base_revision : Number.NaN;
+      const localContent = typeof ev.payload.content === "string" ? ev.payload.content : "";
+
+      if (
+        !VALID_MEMORY_LAYERS.has(layer) ||
+        !Number.isInteger(baseRevision) ||
+        baseRevision < 0
+      ) {
+        rejected_event_ids.push(ev.event_id);
+        continue;
+      }
+
+      const layerKey = `${ev.character_id}\0${layer}`;
+      if (conflictedLayers.has(layerKey)) {
+        // An earlier pipelined update to this (character, layer) already conflicted in this batch.
+        // Reject subsequent derived updates so they cannot accidentally match a remote revision.
+        await recordConflict(db, ev, layer, baseRevision, localContent);
+        rejected_event_ids.push(ev.event_id);
+        continue;
+      }
+
+      const result = await commitMemoryUpdate(
+        db,
+        ev,
+        evChannel,
+        payloadJson,
+        layer,
+        baseRevision,
+        localContent,
+      );
+      if (result.status === "committed") {
+        acked.push({ event_id: ev.event_id, cloud_seq: result.cloud_seq });
       } else {
+        conflictedLayers.add(layerKey);
         rejected_event_ids.push(ev.event_id);
       }
       continue;
@@ -139,91 +183,137 @@ export async function handleSync(db: D1Database, req: SyncRequest): Promise<Sync
 
 /**
  * Atomic optimistic-concurrency commit for `memory_updated`.
- * Returns assigned `cloud_seq` on success, or `null` after recording an
- * immutable `conflict_recorded` event on revision mismatch.
+ * Executes revision initialization, optional single-resolution `resolved_conflicts`
+ * insert, conditional `cloud_events` insert, and conditional `memory_revisions`
+ * advance inside a single `db.batch` transaction so partial state is impossible.
  */
 async function commitMemoryUpdate(
   db: D1Database,
   ev: EventEnvelope,
   channel: SyncChannel,
   payloadJson: string,
-): Promise<number | null> {
-  const layer = String(ev.payload.layer ?? "");
-  const baseRevision = Number(ev.payload.base_revision ?? -1);
-  const localContent = String(ev.payload.content ?? "");
+  layer: string,
+  baseRevision: number,
+  localContent: string,
+): Promise<MemoryCommitResult> {
   const resolvesConflictId =
-    typeof ev.payload.resolves_conflict_id === "string"
+    typeof ev.payload.resolves_conflict_id === "string" &&
+    ev.payload.resolves_conflict_id.length > 0
       ? ev.payload.resolves_conflict_id
       : null;
 
-  // Ensure row exists with revision 0 before conditional update.
-  await db
-    .prepare(
-      `INSERT OR IGNORE INTO memory_revisions (character_id, layer, current_revision)
-       VALUES (?1, ?2, 0)`,
-    )
-    .bind(ev.character_id, layer)
-    .run();
+  const stmts: D1PreparedStatement[] = [
+    // 1. Ensure row exists with revision 0 inside the same transaction.
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO memory_revisions (character_id, layer, current_revision)
+         VALUES (?1, ?2, 0)`,
+      )
+      .bind(ev.character_id, layer),
+  ];
 
-  // If resolving a conflict, ensure single-resolution uniqueness first.
+  // 2. If resolving a conflict, guard single-resolution via PRIMARY KEY only when revision matches.
   if (resolvesConflictId) {
-    const already = await db
-      .prepare("SELECT conflict_event_id FROM resolved_conflicts WHERE conflict_event_id = ?1")
-      .bind(resolvesConflictId)
-      .first();
-    if (already) {
-      return null;
-    }
-  }
-
-  // Atomic conditional version advance: only succeeds if current_revision == base_revision.
-  const condUpdate = await db
-    .prepare(
-      `UPDATE memory_revisions
-       SET current_revision = ?1 + 1
-       WHERE character_id = ?2 AND layer = ?3 AND current_revision = ?1`,
-    )
-    .bind(baseRevision, ev.character_id, layer)
-    .run();
-
-  if ((condUpdate.meta?.changes ?? 0) === 1) {
-    const stmts: D1PreparedStatement[] = [];
-    if (resolvesConflictId) {
-      stmts.push(
-        db
-          .prepare(
-            `INSERT INTO resolved_conflicts (conflict_event_id, resolved_by_event_id, resolved_at)
-             VALUES (?1, ?2, ?3)`,
-          )
-          .bind(resolvesConflictId, ev.event_id, Date.now()),
-      );
-    }
     stmts.push(
       db
         .prepare(
-          `INSERT INTO cloud_events (
-            event_id, character_id, channel, experience_id,
-            occurred_at, source_device_id, payload_json
-          ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)
-          RETURNING cloud_seq`,
+          `INSERT INTO resolved_conflicts (conflict_event_id, resolved_by_event_id, resolved_at)
+           SELECT ?1, ?2, ?3
+           WHERE EXISTS (
+             SELECT 1 FROM memory_revisions
+             WHERE character_id = ?4 AND layer = ?5 AND current_revision = ?6
+           )`,
         )
-        .bind(
-          ev.event_id,
-          ev.character_id,
-          channel,
-          ev.occurred_at,
-          ev.source_device_id,
-          payloadJson,
-        ),
+        .bind(resolvesConflictId, ev.event_id, Date.now(), ev.character_id, layer, baseRevision),
     );
-
-    const results = await db.batch(stmts);
-    const lastResult = results[results.length - 1];
-    const row = (lastResult?.results?.[0] as { cloud_seq?: number } | undefined) ?? undefined;
-    return row?.cloud_seq ?? null;
   }
 
-  // Version mismatch: record immutable ConflictRecorded event on cloud ledger.
+  // 3. Conditionally append the authoritative event only if current_revision == baseRevision.
+  const insertEventIdx = stmts.length;
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO cloud_events (
+          event_id, character_id, channel, experience_id,
+          occurred_at, source_device_id, payload_json
+        )
+        SELECT ?1, ?2, ?3, NULL, ?4, ?5, ?6
+        WHERE EXISTS (
+          SELECT 1 FROM memory_revisions
+          WHERE character_id = ?2 AND layer = ?7 AND current_revision = ?8
+        )
+        RETURNING cloud_seq`,
+      )
+      .bind(
+        ev.event_id,
+        ev.character_id,
+        channel,
+        ev.occurred_at,
+        ev.source_device_id,
+        payloadJson,
+        layer,
+        baseRevision,
+      ),
+  );
+
+  // 4. Advance revision in the same atomic batch.
+  stmts.push(
+    db
+      .prepare(
+        `UPDATE memory_revisions
+         SET current_revision = ?1 + 1
+         WHERE character_id = ?2 AND layer = ?3 AND current_revision = ?1`,
+      )
+      .bind(baseRevision, ev.character_id, layer),
+  );
+
+  let results: D1Result[];
+  try {
+    results = await db.batch(stmts);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
+      // Concurrent retry of the same event_id: return existing cloud_seq idempotently.
+      const existing = await db
+        .prepare("SELECT cloud_seq FROM cloud_events WHERE event_id = ?1")
+        .bind(ev.event_id)
+        .first<{ cloud_seq: number }>();
+      if (existing) {
+        return { status: "committed", cloud_seq: existing.cloud_seq };
+      }
+
+      // Concurrent Fix resolving the same conflict_event_id: transaction rolled back cleanly.
+      if (resolvesConflictId) {
+        const already = await db
+          .prepare("SELECT conflict_event_id FROM resolved_conflicts WHERE conflict_event_id = ?1")
+          .bind(resolvesConflictId)
+          .first();
+        if (already) {
+          return { status: "already_resolved" };
+        }
+      }
+    }
+    throw err;
+  }
+
+  const insertResult = results[insertEventIdx];
+  const row = (insertResult?.results?.[0] as { cloud_seq?: number } | undefined) ?? undefined;
+  if (typeof row?.cloud_seq === "number") {
+    return { status: "committed", cloud_seq: row.cloud_seq };
+  }
+
+  // Version mismatch: none of the conditional writes took effect. Record immutable conflict.
+  await recordConflict(db, ev, layer, baseRevision, localContent);
+  return { status: "conflict" };
+}
+
+async function recordConflict(
+  db: D1Database,
+  ev: EventEnvelope,
+  layer: string,
+  baseRevision: number,
+  localContent: string,
+): Promise<void> {
   const current = await db
     .prepare(
       `SELECT current_revision FROM memory_revisions
@@ -256,8 +346,6 @@ async function commitMemoryUpdate(
       JSON.stringify(conflictPayload),
     )
     .run();
-
-  return null;
 }
 
 /**
