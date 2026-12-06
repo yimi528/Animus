@@ -426,3 +426,228 @@ async fn agent_quickjs_reads_writes_edits_across_devices_via_optional_device_par
     node_pc.shutdown().await;
     node_mac.shutdown().await;
 }
+
+#[tokio::test]
+async fn p2p_remote_read_image_delivers_input_image_to_caller_runtime() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use animus_node::core::{
+        ContextItem, FunctionCallOutputContent, InputContentPart, ModelOutputItem,
+    };
+    use animus_node::runtime::tools::fs::encode_image_data_url;
+    use animus_node::runtime::{
+        CharacterConfig, CharacterRuntime, LlmProvider, ModelRequest, RUN_JS_TOOL_NAME,
+    };
+
+    struct RemoteImageLlm {
+        turn: AtomicUsize,
+        expected_url: String,
+    }
+
+    impl LlmProvider for RemoteImageLlm {
+        fn complete<'a>(
+            &'a self,
+            request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            let step = self.turn.fetch_add(1, Ordering::SeqCst);
+            let expected_url = self.expected_url.clone();
+            let mut saw_expected_img = false;
+            let mut leaked_raw = false;
+            for item in request.input {
+                if let ContextItem::FunctionCallOutput {
+                    output: FunctionCallOutputContent::Parts(parts),
+                    ..
+                } = item
+                {
+                    for p in parts {
+                        match p {
+                            InputContentPart::InputText { text } => {
+                                if text.contains("__animus_media")
+                                    || text.contains("data:image/png;base64,")
+                                {
+                                    leaked_raw = true;
+                                }
+                            }
+                            InputContentPart::InputImage { image_url } => {
+                                if image_url == &expected_url {
+                                    saw_expected_img = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box::pin(async move {
+                if step == 0 {
+                    Ok(vec![ModelOutputItem::ToolCall {
+                        call_id: "call_p2p_img".into(),
+                        tool_name: RUN_JS_TOOL_NAME.into(),
+                        arguments_json: json!({
+                            "code": r#"return await callTool("read", { path: "remote_plot.png", device: "node-a" });"#
+                        })
+                        .to_string(),
+                    }])
+                } else {
+                    assert!(!leaked_raw, "sideband/base64 must not leak into InputText");
+                    assert!(
+                        saw_expected_img,
+                        "caller runtime must receive exact PNG InputImage from remote peer"
+                    );
+                    Ok(vec![ModelOutputItem::Message {
+                        text: "Inspected remote_plot.png from node-a.".into(),
+                    }])
+                }
+            })
+        }
+    }
+
+    let dir_a = TempDir::new("p2p-img-a");
+    let dir_b = TempDir::new("p2p-img-b");
+    let paths_a = DataPaths::from_root(&dir_a.path);
+    let paths_b = DataPaths::from_root(&dir_b.path);
+    let ws_a = dir_a.path.join("ws");
+    let ws_b = dir_b.path.join("ws");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::create_dir_all(&ws_b).unwrap();
+
+    let png_bytes = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xca, 0xfe, 0xba, 0xbe,
+    ];
+    let expected_url = encode_image_data_url("image/png", &png_bytes);
+    fs::write(ws_a.join("remote_plot.png"), &png_bytes).unwrap();
+
+    let store_a = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_a).unwrap());
+    let store_b = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_b).unwrap());
+
+    let plugins_a = PluginRegistry::new();
+    register_coding_tools(&plugins_a, ws_a.clone(), paths_a.blobs_dir.clone(), None).unwrap();
+    let plugins_b = PluginRegistry::new();
+    register_coding_tools(&plugins_b, ws_b.clone(), paths_b.blobs_dir.clone(), None).unwrap();
+
+    let peers_a = PeerStore::load_or_empty(paths_a.root().join("peers.json")).unwrap();
+    let peers_b = PeerStore::load_or_empty(paths_b.root().join("peers.json")).unwrap();
+
+    let node_a = P2pNode::start(
+        "node-a",
+        &paths_a.device_key,
+        peers_a.clone(),
+        store_a,
+        plugins_a.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_b = P2pNode::start(
+        "node-b",
+        &paths_b.device_key,
+        peers_b.clone(),
+        store_b.clone(),
+        plugins_b.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    peers_a
+        .upsert_peer_with_addr(
+            node_b.endpoint_id(),
+            "node-b",
+            [PeerScope::Capabilities, PeerScope::RpcTool],
+            Some(node_b.endpoint_addr()),
+        )
+        .unwrap();
+    peers_b
+        .upsert_peer_with_addr(
+            node_a.endpoint_id(),
+            "node-a",
+            [PeerScope::Capabilities, PeerScope::RpcTool],
+            Some(node_a.endpoint_addr()),
+        )
+        .unwrap();
+
+    attach_p2p_routing(&plugins_b, node_b.clone()).unwrap();
+
+    let config = CharacterConfig::new("cloudra", "Cloudra", "Be concise.", "gpt-5");
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+    let llm = Arc::new(RemoteImageLlm {
+        turn: AtomicUsize::new(0),
+        expected_url,
+    });
+
+    let mut runtime_b = CharacterRuntime::load(
+        config.clone(),
+        "node-b",
+        store_b.clone(),
+        llm.clone(),
+        plugins_b.clone(),
+        sandbox.clone(),
+    )
+    .await
+    .unwrap();
+
+    let outcome = runtime_b
+        .handle_user_input("Check remote_plot.png on node-a")
+        .await
+        .expect("p2p image read turn");
+    assert_eq!(
+        outcome.final_message.as_deref(),
+        Some("Inspected remote_plot.png from node-a.")
+    );
+    drop(runtime_b);
+
+    // Persisted SQLite event stores only lightweight metadata (no inline_data_url).
+    let stream = store_b
+        .load_experience_stream("cloudra", outcome.experience_id)
+        .await
+        .unwrap();
+    let persisted_att = stream
+        .iter()
+        .find_map(|env| match &env.payload {
+            EventPayload::AgentStepCompleted { tool_results, .. } => {
+                tool_results.first().and_then(|r| r.attachments.first())
+            }
+            _ => None,
+        })
+        .expect("persisted attachment metadata");
+    assert_eq!(persisted_att.source_device_id.as_deref(), Some("node-a"));
+    assert_eq!(persisted_att.inline_data_url, None);
+    assert!(persisted_att.source_path.ends_with("remote_plot.png"));
+
+    // Reloading Node B's runtime degrades remote image gracefully to [image_unavailable:].
+    let reloaded_b = CharacterRuntime::load(
+        config,
+        "node-b",
+        store_b,
+        llm,
+        plugins_b,
+        sandbox,
+    )
+    .await
+    .unwrap();
+    let degraded = reloaded_b.context().items().iter().any(|item| {
+        matches!(
+            item,
+            ContextItem::FunctionCallOutput {
+                output: FunctionCallOutputContent::Parts(parts),
+                ..
+            } if parts.len() == 1
+                && matches!(
+                    &parts[0],
+                    InputContentPart::InputText { text }
+                        if text.contains("[image_unavailable:")
+                            && text.contains("remote_plot.png")
+                            && text.contains("node-a")
+                )
+        )
+    });
+    assert!(
+        degraded,
+        "reloading remote attachment on another device must degrade gracefully"
+    );
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
