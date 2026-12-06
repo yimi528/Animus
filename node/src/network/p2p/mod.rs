@@ -8,7 +8,7 @@ pub mod protocol;
 pub mod router;
 
 pub use identity::load_or_create_secret_key;
-pub use node::{IncomingNotification, P2pNode};
+pub use node::{ClientRpcHandler, IncomingNotification, P2pNode};
 pub use peers::{AuthResult, PeerRecord, PeerScope, PeerStore};
 pub use protocol::{ANIMUS_RPC_ALPN, RpcRequest, RpcResponse};
 pub use router::{

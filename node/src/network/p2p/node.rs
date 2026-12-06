@@ -1,13 +1,31 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl};
 use tokio::sync::mpsc;
 
-use crate::runtime::{P2pRelayMode, P2pSettings, PluginRegistry};
+use crate::runtime::{BoxFuture, P2pRelayMode, P2pSettings, PluginRegistry, RuntimeStreamEvent};
 use crate::storage::StoreHandle;
+
+/// Callback handler mounted by `ApiState` so lightweight mobile/peer clients can
+/// manage characters, inspect memory, and stream chat turns over Iroh QUIC.
+pub trait ClientRpcHandler: Send + Sync {
+    fn handle_call<'a>(
+        &'a self,
+        action: &'a str,
+        payload_json: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
+    fn handle_chat_stream<'a>(
+        &'a self,
+        character_id: &'a str,
+        content: &'a str,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> BoxFuture<'a, Result<(), String>>;
+}
 
 use super::identity::load_or_create_secret_key;
 use super::peers::{AuthResult, PeerScope, PeerStore};
@@ -29,6 +47,7 @@ pub struct P2pNode {
     endpoint: Endpoint,
     device_id: String,
     peers: PeerStore,
+    client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>>,
 }
 
 impl P2pNode {
@@ -109,6 +128,9 @@ impl P2pNode {
         let accept_endpoint = endpoint.clone();
         let accept_device_id = device_id.clone();
         let accept_peers = peers.clone();
+        let client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>> =
+            Arc::new(RwLock::new(None));
+        let accept_client_handler = Arc::clone(&client_handler);
 
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
@@ -118,6 +140,7 @@ impl P2pNode {
                 let device_c = accept_device_id.clone();
                 let local_ep_id = accept_endpoint.id().to_string();
                 let notify_c = notify_tx.clone();
+                let handler_c = Arc::clone(&accept_client_handler);
 
                 tokio::spawn(async move {
                     let Ok(Ok(conn)) =
@@ -132,39 +155,112 @@ impl P2pNode {
                         return;
                     };
 
-                    let response = match tokio::time::timeout(
+                    let parsed_req = match tokio::time::timeout(
                         Duration::from_secs(15),
                         recv.read_to_end(MAX_RPC_BYTES),
                     )
                     .await
                     {
-                        Ok(Ok(raw)) => match serde_json::from_slice::<RpcRequest>(&raw) {
-                            Ok(req) => {
-                                dispatch_request(
-                                    &remote_peer_id,
-                                    req,
-                                    &device_c,
-                                    &local_ep_id,
-                                    &peers_c,
-                                    &store_c,
-                                    &plugins_c,
-                                    notify_c.as_ref(),
-                                )
-                                .await
-                            }
-                            Err(e) => RpcResponse::Error {
+                        Ok(Ok(raw)) => serde_json::from_slice::<RpcRequest>(&raw).map_err(|e| {
+                            RpcResponse::Error {
                                 code: "bad_request".to_string(),
                                 message: format!("invalid RPC JSON: {e}"),
-                            },
-                        },
-                        Ok(Err(e)) => RpcResponse::Error {
+                            }
+                        }),
+                        Ok(Err(e)) => Err(RpcResponse::Error {
                             code: "bad_request".to_string(),
                             message: format!("failed to read RPC request: {e}"),
-                        },
-                        Err(_) => RpcResponse::Error {
+                        }),
+                        Err(_) => Err(RpcResponse::Error {
                             code: "timeout".to_string(),
                             message: "RPC request read timed out".to_string(),
-                        },
+                        }),
+                    };
+
+                    if let Ok(RpcRequest::ClientChatStream {
+                        character_id,
+                        content,
+                    }) = &parsed_req
+                    {
+                        match peers_c.check_auth(&remote_peer_id, PeerScope::Capabilities) {
+                            AuthResult::Allowed => {
+                                let mounted = handler_c.read().ok().and_then(|g| g.clone());
+                                if let Some(handler) = mounted {
+                                    let (ev_tx, mut ev_rx) =
+                                        mpsc::channel::<RuntimeStreamEvent>(64);
+                                    let cid = character_id.clone();
+                                    let msg = content.clone();
+                                    let run_task = tokio::spawn(async move {
+                                        if let Err(err) =
+                                            handler.handle_chat_stream(&cid, &msg, ev_tx.clone()).await
+                                        {
+                                            let _ = ev_tx
+                                                .send(RuntimeStreamEvent::Error { message: err })
+                                                .await;
+                                        }
+                                    });
+                                    while let Some(ev) = ev_rx.recv().await {
+                                        if let Ok(mut line) = serde_json::to_string(&ev) {
+                                            line.push('\n');
+                                            if send.write_all(line.as_bytes()).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let _ = run_task.await;
+                                    let _ = send.finish();
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(30),
+                                        conn.closed(),
+                                    )
+                                    .await;
+                                    return;
+                                } else {
+                                    let err = RuntimeStreamEvent::Error {
+                                        message: "client chat handler not mounted on this node"
+                                            .to_string(),
+                                    };
+                                    if let Ok(mut line) = serde_json::to_string(&err) {
+                                        line.push('\n');
+                                        let _ = send.write_all(line.as_bytes()).await;
+                                    }
+                                    let _ = send.finish();
+                                    return;
+                                }
+                            }
+                            AuthResult::UnauthorizedPeer | AuthResult::ForbiddenScope => {
+                                let err = RuntimeStreamEvent::Error {
+                                    message: format!(
+                                        "unauthorized peer `{remote_peer_id}`: pair this device on the host node first"
+                                    ),
+                                };
+                                if let Ok(mut line) = serde_json::to_string(&err) {
+                                    line.push('\n');
+                                    let _ = send.write_all(line.as_bytes()).await;
+                                }
+                                let _ = send.finish();
+                                return;
+                            }
+                        }
+                    }
+
+                    let response = match parsed_req {
+                        Ok(req) => {
+                            let mounted = handler_c.read().ok().and_then(|g| g.clone());
+                            dispatch_request(
+                                &remote_peer_id,
+                                req,
+                                &device_c,
+                                &local_ep_id,
+                                &peers_c,
+                                &store_c,
+                                &plugins_c,
+                                notify_c.as_ref(),
+                                mounted.as_deref(),
+                            )
+                            .await
+                        }
+                        Err(err_resp) => err_resp,
                     };
 
                     if let Ok(bytes) = serde_json::to_vec(&response) {
@@ -182,7 +278,14 @@ impl P2pNode {
             endpoint,
             device_id,
             peers,
+            client_handler,
         })
+    }
+
+    pub fn set_client_handler(&self, handler: Arc<dyn ClientRpcHandler>) {
+        if let Ok(mut guard) = self.client_handler.write() {
+            *guard = Some(handler);
+        }
     }
 
     pub fn endpoint_id(&self) -> String {
@@ -288,6 +391,7 @@ async fn dispatch_request(
     store: &StoreHandle,
     plugins: &PluginRegistry,
     notify_tx: Option<&mpsc::Sender<IncomingNotification>>,
+    client_handler: Option<&dyn ClientRpcHandler>,
 ) -> RpcResponse {
     match peers.check_auth(remote_peer_id, request.required_scope()) {
         AuthResult::Allowed => {}
@@ -423,5 +527,27 @@ async fn dispatch_request(
                 },
             }
         }
+        RpcRequest::ClientCall {
+            action,
+            payload_json,
+        } => {
+            let Some(handler) = client_handler else {
+                return RpcResponse::Error {
+                    code: "unavailable".to_string(),
+                    message: "client RPC handler not mounted on this node".to_string(),
+                };
+            };
+            match handler.handle_call(&action, &payload_json).await {
+                Ok(body_json) => RpcResponse::ClientJson { body_json },
+                Err(message) => RpcResponse::Error {
+                    code: "client_error".to_string(),
+                    message,
+                },
+            }
+        }
+        RpcRequest::ClientChatStream { .. } => RpcResponse::Error {
+            code: "bad_request".to_string(),
+            message: "ClientChatStream must be handled on the streaming path".to_string(),
+        },
     }
 }

@@ -30,12 +30,25 @@ pub enum RpcRequest {
         #[serde(default)]
         character_id: Option<String>,
     },
+    /// Lightweight peer client API call (characters, memory, settings, compact/dream).
+    ClientCall {
+        action: String,
+        #[serde(default)]
+        payload_json: String,
+    },
+    /// Streaming chat turn over a single Iroh bidirectional QUIC stream (NDJSON lines).
+    ClientChatStream {
+        character_id: String,
+        content: String,
+    },
 }
 
 impl RpcRequest {
     pub fn required_scope(&self) -> PeerScope {
         match self {
-            RpcRequest::GetCapabilities => PeerScope::Capabilities,
+            RpcRequest::GetCapabilities
+            | RpcRequest::ClientCall { .. }
+            | RpcRequest::ClientChatStream { .. } => PeerScope::Capabilities,
             RpcRequest::PullExperienceTail { .. } => PeerScope::ExperiencePull,
             RpcRequest::Notify { .. } => PeerScope::Notify,
             RpcRequest::InvokeTool { .. } => PeerScope::RpcTool,
@@ -66,6 +79,9 @@ pub enum RpcResponse {
     },
     ToolOutput {
         output_json: String,
+    },
+    ClientJson {
+        body_json: String,
     },
     Error {
         code: String,

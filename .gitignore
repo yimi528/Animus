@@ -28,3 +28,10 @@ dist/
 dist-electron/
 .dev.vars
 *.icns
+
+# Android build artifacts (android/)
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/rust-bridge/target/

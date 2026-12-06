@@ -1,0 +1,79 @@
+package dev.animus.android
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+fun interface StreamCallback {
+    fun onEvent(eventJson: String)
+}
+
+object IrohBridge {
+    init {
+        System.loadLibrary("animus_iroh")
+    }
+
+    @JvmStatic
+    private external fun nativeStart(keyPath: String, relayUrl: String): String
+
+    @JvmStatic
+    private external fun nativeClientCall(
+        peerEndpointId: String,
+        action: String,
+        payloadJson: String,
+    ): String
+
+    @JvmStatic
+    private external fun nativeChatStream(
+        peerEndpointId: String,
+        characterId: String,
+        content: String,
+        callback: StreamCallback,
+    ): String
+
+    @JvmStatic
+    external fun nativeShutdown()
+
+    suspend fun start(keyPath: String, relayUrl: String = ""): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val resp = JSONObject(nativeStart(keyPath, relayUrl))
+                if (!resp.optBoolean("ok", false)) {
+                    error(resp.optString("error", "Failed to start Iroh node"))
+                }
+                resp.getJSONObject("data").getString("endpoint_id")
+            }
+        }
+
+    suspend fun clientCall(
+        peerEndpointId: String,
+        action: String,
+        payload: JSONObject = JSONObject(),
+    ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = nativeClientCall(peerEndpointId, action, payload.toString())
+            val resp = JSONObject(raw)
+            if (!resp.optBoolean("ok", false)) {
+                error(resp.optString("error", "P2P request failed"))
+            }
+            resp.optJSONObject("data") ?: JSONObject()
+        }
+    }
+
+    suspend fun chatStream(
+        peerEndpointId: String,
+        characterId: String,
+        content: String,
+        onEvent: (JSONObject) -> Unit,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = nativeChatStream(peerEndpointId, characterId, content) { line ->
+                runCatching { JSONObject(line) }.getOrNull()?.let(onEvent)
+            }
+            val resp = JSONObject(raw)
+            if (!resp.optBoolean("ok", false)) {
+                error(resp.optString("error", "Chat stream failed"))
+            }
+        }
+    }
+}

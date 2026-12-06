@@ -651,3 +651,126 @@ async fn p2p_remote_read_image_delivers_input_image_to_caller_runtime() {
     node_b.shutdown().await;
     node_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn p2p_client_rpc_lists_characters_updates_soul_and_enforces_pairing() {
+    let dir_host = TempDir::new("p2p-client-host");
+    let dir_phone = TempDir::new("p2p-client-phone");
+    let paths_host = DataPaths::from_root(&dir_host.path);
+    let paths_phone = DataPaths::from_root(&dir_phone.path);
+    paths_host.ensure_dirs().unwrap();
+    paths_phone.ensure_dirs().unwrap();
+
+    let store_host = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_host).unwrap());
+    let store_phone = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_phone).unwrap());
+    let plugins_host = PluginRegistry::new();
+    let plugins_phone = PluginRegistry::new();
+    let peers_host = PeerStore::load_or_empty(paths_host.root().join("peers.json")).unwrap();
+    let peers_phone = PeerStore::load_or_empty(paths_phone.root().join("peers.json")).unwrap();
+
+    let node_host = P2pNode::start(
+        "mac",
+        &paths_host.device_key,
+        peers_host.clone(),
+        store_host.clone(),
+        plugins_host.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_phone = P2pNode::start(
+        "android",
+        &paths_phone.device_key,
+        peers_phone,
+        store_phone,
+        plugins_phone,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let cfg_host = animus_node::runtime::NodeConfig::default_for_root(dir_host.path.clone());
+    let api_host = animus_node::network::ApiState::new(paths_host, store_host, plugins_host, cfg_host)
+        .with_p2p(node_host.clone());
+    api_host
+        .save_character(&animus_node::runtime::CharacterConfig::new(
+            "endra",
+            "Endra",
+            "You are Endra.",
+            "deepseek-v4-pro",
+        ))
+        .unwrap();
+
+    // Unpaired phone is rejected.
+    let denied = node_phone
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "list_characters".into(),
+                payload_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(denied, RpcResponse::Error { ref code, .. } if code == "unauthorized"));
+
+    // Pair phone on host -> ClientCall works end-to-end over Iroh QUIC.
+    peers_host
+        .upsert_peer(node_phone.endpoint_id(), "android-phone", [PeerScope::Capabilities])
+        .unwrap();
+
+    let listed = node_phone
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "list_characters".into(),
+                payload_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let RpcResponse::ClientJson { body_json } = listed else {
+        panic!("expected ClientJson, got {listed:?}");
+    };
+    let parsed: Value = serde_json::from_str(&body_json).unwrap();
+    assert_eq!(parsed["characters"][0]["character_id"], "endra");
+
+    let put_soul = node_phone
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "put_memory".into(),
+                payload_json: json!({
+                    "character_id": "endra",
+                    "layer": "soul",
+                    "content": "Mobile peer touched my soul."
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(put_soul, RpcResponse::ClientJson { .. }));
+
+    let mem = node_phone
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "get_memory".into(),
+                payload_json: json!({ "character_id": "endra" }).to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let RpcResponse::ClientJson { body_json } = mem else {
+        panic!("expected ClientJson memory");
+    };
+    let mem_val: Value = serde_json::from_str(&body_json).unwrap();
+    assert_eq!(mem_val["soul"]["content"], "Mobile peer touched my soul.");
+    assert_eq!(mem_val["soul"]["revision"], 1);
+
+    node_phone.shutdown().await;
+    node_host.shutdown().await;
+}

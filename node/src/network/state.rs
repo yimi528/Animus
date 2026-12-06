@@ -8,14 +8,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use uuid::Uuid;
 
-use crate::core::{CoreState, EventEnvelope, EventPayload, SyncChannel, WakeTriggerKind};
-use crate::network::p2p::{P2pNode, PeerStore};
+use crate::core::{
+    CompactTrigger, CoreState, EventEnvelope, EventPayload, InputOrigin, MemoryLayer,
+    MemoryUpdateSource, ModelOutputItem, SyncChannel, WakeTriggerKind,
+};
+use crate::network::p2p::{ClientRpcHandler, P2pNode, PeerStore};
 use crate::runtime::{
-    BackgroundCoordinator, CharacterConfig, CharacterRuntime, ConflictFixEngine, DreamOutcome,
-    DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt, PluginManager,
-    PluginRegistry, ResponsesClient, RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome,
-    TaskCompletionNotice, execute_readonly_poll_command, register_memory_tools,
-    register_plugin_reload_tool, register_wake_tools,
+    BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
+    DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt,
+    PluginManager, PluginRegistry, ResponsesClient, RuntimeStreamEvent, SecurityGuardrails,
+    StreamUploadOutcome, TaskCompletionNotice, execute_readonly_poll_command,
+    register_memory_tools, register_plugin_reload_tool, register_wake_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -137,7 +140,8 @@ impl ApiState {
 
     pub fn with_p2p(mut self, p2p: P2pNode) -> Self {
         self.peers = p2p.peers().clone();
-        self.p2p = Some(p2p);
+        self.p2p = Some(p2p.clone());
+        p2p.set_client_handler(Arc::new(self.clone()));
         self
     }
 
@@ -928,5 +932,333 @@ impl ApiState {
         Ok(rt.with_priority_notifier(Arc::new(move || {
             coordinator.notify_priority_change();
         })))
+    }
+}
+
+impl ClientRpcHandler for ApiState {
+    fn handle_call<'a>(
+        &'a self,
+        action: &'a str,
+        payload_json: &'a str,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let payload: serde_json::Value = if payload_json.trim().is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(payload_json)
+                    .map_err(|e| format!("invalid payload_json: {e}"))?
+            };
+
+            let out = match action {
+                "get_node_info" => {
+                    let cfg = self.config_snapshot();
+                    let endpoint_id = self
+                        .p2p
+                        .as_ref()
+                        .map(|p| p.endpoint_id())
+                        .unwrap_or_default();
+                    let peers = self.peers.list_peers();
+                    serde_json::json!({
+                        "device_id": cfg.device_id,
+                        "endpoint_id": endpoint_id,
+                        "default_model": cfg.llm.default_model,
+                        "peer_count": peers.len(),
+                    })
+                }
+                "list_characters" => {
+                    let chars = self.list_characters()?;
+                    let mut items = Vec::with_capacity(chars.len());
+                    for ch in chars {
+                        let soul_preview = match self.store.load_for_fold(&ch.character_id).await {
+                            Ok(events) => {
+                                let core = CoreState::fold(&ch.character_id, &events);
+                                core.memory(MemoryLayer::Soul)
+                                    .content
+                                    .chars()
+                                    .take(120)
+                                    .collect::<String>()
+                            }
+                            Err(_) => String::new(),
+                        };
+                        items.push(serde_json::json!({
+                            "character_id": ch.character_id,
+                            "display_name": ch.display_name,
+                            "model": ch.model,
+                            "base_instructions": ch.base_instructions,
+                            "soul_preview": soul_preview,
+                        }));
+                    }
+                    serde_json::json!({ "characters": items })
+                }
+                "create_character" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let display_name = payload
+                        .get("display_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id);
+                    let default_model = self.config_snapshot().llm.default_model;
+                    let model = payload
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&default_model);
+                    let base_instructions = payload
+                        .get("base_instructions")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Be direct, logical, and concise.");
+                    let cfg = CharacterConfig::new(id, display_name, base_instructions, model);
+                    self.save_character(&cfg)?;
+                    serde_json::to_value(&cfg).map_err(|e| e.to_string())?
+                }
+                "patch_character" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let mut cfg = self.load_character(id)?;
+                    if let Some(name) = payload.get("display_name").and_then(|v| v.as_str())
+                        && !name.trim().is_empty()
+                    {
+                        cfg.display_name = name.trim().to_string();
+                    }
+                    if let Some(model) = payload.get("model").and_then(|v| v.as_str())
+                        && !model.trim().is_empty()
+                    {
+                        cfg.model = model.trim().to_string();
+                    }
+                    if let Some(instr) = payload.get("base_instructions").and_then(|v| v.as_str()) {
+                        cfg.base_instructions = instr.to_string();
+                    }
+                    self.save_character(&cfg)?;
+                    self.evict_runtime(id);
+                    serde_json::to_value(&cfg).map_err(|e| e.to_string())?
+                }
+                "delete_character" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let deleted = self.delete_character(id)?;
+                    self.evict_runtime(id);
+                    serde_json::json!({ "character_id": id, "deleted": deleted })
+                }
+                "get_memory" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let events = self
+                        .store
+                        .load_for_fold(id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(id, &events);
+                    serde_json::json!({
+                        "character_id": id,
+                        "soul": {
+                            "content": core.memory(MemoryLayer::Soul).content,
+                            "revision": core.memory(MemoryLayer::Soul).revision,
+                        },
+                        "user_long_term": {
+                            "content": core.memory(MemoryLayer::UserLongTerm).content,
+                            "revision": core.memory(MemoryLayer::UserLongTerm).revision,
+                        },
+                        "user_recent": {
+                            "content": core.memory(MemoryLayer::UserRecent).content,
+                            "revision": core.memory(MemoryLayer::UserRecent).revision,
+                        },
+                    })
+                }
+                "put_memory" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let layer_str = payload
+                        .get("layer")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing layer".to_string())?;
+                    let content = payload
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing content".to_string())?
+                        .to_string();
+                    let layer = match layer_str {
+                        "soul" => MemoryLayer::Soul,
+                        "user_long_term" => MemoryLayer::UserLongTerm,
+                        "user_recent" => MemoryLayer::UserRecent,
+                        other => return Err(format!("unknown memory layer `{other}`")),
+                    };
+                    let events = self
+                        .store
+                        .load_for_fold(id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(id, &events);
+                    let base_revision = core.memory(layer).revision;
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let device_id = self.config_snapshot().device_id;
+                    let env = EventEnvelope::new(
+                        Uuid::now_v7(),
+                        id,
+                        now_ms,
+                        device_id,
+                        EventPayload::MemoryUpdated {
+                            layer,
+                            source: MemoryUpdateSource::Manual,
+                            content,
+                            base_revision,
+                            digested_event_ids: vec![],
+                            resolves_conflict_id: None,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.store
+                        .append_local(env)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.evict_runtime(id);
+                    self.coordinator.notify_priority_change();
+                    serde_json::json!({ "layer": layer_str, "revision": base_revision + 1 })
+                }
+                "get_active_stream" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let events = self
+                        .store
+                        .load_for_fold(id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(id, &events);
+                    let device_id = self.config_snapshot().device_id;
+                    let exp_id = core.resolve_active_experience_for_device(&device_id);
+                    let mut messages = Vec::new();
+                    if let Some(eid) = exp_id {
+                        let stream = self
+                            .store
+                            .load_experience_stream(id, eid)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        for ev in stream {
+                            if core.revoked_event_ids.contains(&ev.event_id) {
+                                continue;
+                            }
+                            match ev.payload {
+                                EventPayload::InputRecorded {
+                                    origin: InputOrigin::UserClient,
+                                    content,
+                                    ..
+                                } => {
+                                    messages.push(serde_json::json!({
+                                        "id": ev.event_id,
+                                        "role": "user",
+                                        "content": content,
+                                        "occurred_at": ev.occurred_at,
+                                    }));
+                                }
+                                EventPayload::InputRecorded {
+                                    origin: InputOrigin::ExternalTrigger,
+                                    content,
+                                    ..
+                                } => {
+                                    messages.push(serde_json::json!({
+                                        "id": ev.event_id,
+                                        "role": "trigger",
+                                        "content": content,
+                                        "occurred_at": ev.occurred_at,
+                                    }));
+                                }
+                                EventPayload::AgentStepCompleted { outputs, .. } => {
+                                    let mut reasoning = String::new();
+                                    let mut text = String::new();
+                                    for item in outputs {
+                                        match item {
+                                            ModelOutputItem::Reasoning { summary, .. } => {
+                                                for s in summary {
+                                                    if !reasoning.is_empty() {
+                                                        reasoning.push('\n');
+                                                    }
+                                                    reasoning.push_str(&s);
+                                                }
+                                            }
+                                            ModelOutputItem::Message { text: t } => {
+                                                text.push_str(&t);
+                                            }
+                                            ModelOutputItem::ToolCall { .. } => {}
+                                        }
+                                    }
+                                    if !text.is_empty() || !reasoning.is_empty() {
+                                        messages.push(serde_json::json!({
+                                            "id": ev.event_id,
+                                            "role": "assistant",
+                                            "content": text,
+                                            "reasoning": reasoning,
+                                            "occurred_at": ev.occurred_at,
+                                        }));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    serde_json::json!({
+                        "character_id": id,
+                        "experience_id": exp_id,
+                        "messages": messages,
+                    })
+                }
+                "trigger_compact" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let rt_arc = self.get_or_load_runtime(id).await?;
+                    let mut rt = rt_arc.lock().await;
+                    let outcome = rt.compact_now(CompactTrigger::Manual, vec![]).await?;
+                    serde_json::json!({ "outcome": format!("{outcome:?}") })
+                }
+                "trigger_dream" => {
+                    let id = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "missing character_id".to_string())?;
+                    let ch = self.load_character(id)?;
+                    let device_id = self.config_snapshot().device_id;
+                    let llm = self.current_llm();
+                    let outcome =
+                        DreamingEngine::run_once(id, &device_id, &ch.model, &self.store, &llm)
+                            .await?;
+                    self.evict_runtime(id);
+                    self.coordinator.notify_priority_change();
+                    serde_json::json!({ "outcome": format!("{outcome:?}") })
+                }
+                other => return Err(format!("unknown client action `{other}`")),
+            };
+
+            Ok(out.to_string())
+        })
+    }
+
+    fn handle_chat_stream<'a>(
+        &'a self,
+        character_id: &'a str,
+        content: &'a str,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let rt_arc = self.get_or_load_runtime(character_id).await?;
+            let mut rt = rt_arc.lock().await;
+            let _ = rt.refresh_from_ledger().await;
+            rt.handle_user_input_stream(content, event_tx).await?;
+            Ok(())
+        })
     }
 }
