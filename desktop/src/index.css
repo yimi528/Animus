@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f0f1f3;
+  --surface: #f7f8f9;
+  --surface-muted: #e8eaee;
+  --border: #d8dce2;
+  --border-strong: #c4c9d2;
+  --fg: #111215;
+  --fg-muted: #4b5058;
+  --accent: #10b981;
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 40%, transparent);
+  --danger: #ef4444;
+  --warning: #f59e0b;
+}
+
+:root[data-theme="dark"] {
+  --bg: #151619;
+  --surface: #1c1d21;
+  --surface-muted: #24262c;
+  --border: #30333b;
+  --border-strong: #434752;
+  --fg: #eceef2;
+  --fg-muted: #9aa0aa;
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Minimalist thin scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+.no-drag {
+  -webkit-app-region: no-drag;
+}

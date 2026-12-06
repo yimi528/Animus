@@ -187,6 +187,14 @@ pub enum EventPayload {
         references: Vec<CompactReference>,
         summary: String,
     },
+    /// Immutable tombstone revoking one or more prior stream events without
+    /// mutating or deleting history. Rebuilt contexts omit revoked events.
+    EventRevoked {
+        experience_id: Uuid,
+        target_event_ids: Vec<Uuid>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 impl EventPayload {
@@ -260,7 +268,8 @@ impl EventPayload {
             | EventPayload::ExperienceUpdated { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
-            | EventPayload::CompactCheckpoint { .. } => SyncChannel::Stream,
+            | EventPayload::CompactCheckpoint { .. }
+            | EventPayload::EventRevoked { .. } => SyncChannel::Stream,
         }
     }
 
@@ -271,7 +280,8 @@ impl EventPayload {
             | EventPayload::ExperienceUpdated { experience_id, .. }
             | EventPayload::InputRecorded { experience_id, .. }
             | EventPayload::AgentStepCompleted { experience_id, .. }
-            | EventPayload::CompactCheckpoint { experience_id, .. } => Some(*experience_id),
+            | EventPayload::CompactCheckpoint { experience_id, .. }
+            | EventPayload::EventRevoked { experience_id, .. } => Some(*experience_id),
         }
     }
 }

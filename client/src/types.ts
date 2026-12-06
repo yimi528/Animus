@@ -159,6 +159,25 @@ export interface PrioritySyncResponse {
   pulled_count: number;
 }
 
+export interface ActiveStreamResponse {
+  character_id: string;
+  experience_id: string | null;
+  events: Array<{
+    event_id: string;
+    character_id: string;
+    occurred_at: number;
+    source_device_id: string;
+    payload: Record<string, unknown> & { type: string };
+  }>;
+  revoked_event_ids: string[];
+}
+
+export interface RevokeEventsResponse {
+  character_id: string;
+  revoke_event_id: string;
+  revoked_count: number;
+}
+
 export interface ExperienceSummary {
   experience_id: string;
   title: string | null;

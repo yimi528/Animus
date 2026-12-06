@@ -1,0 +1,100 @@
+import type React from "react";
+import type {
+  BackupSyncStatus,
+  CharacterConfig,
+  CharacterMemorySnapshot,
+  CharacterPatch,
+  NetworkIdentity,
+  NodeConfigPatch,
+  PeerRecord,
+  PublicNodeConfig,
+} from "@animus/client";
+import type { ChatTurnItem } from "../components/ChatPane";
+import type { Locale, Messages } from "../i18n";
+import type { AppearanceSettings, ThemeMode } from "../theme";
+
+export type UiPluginSlotName = "sidebar.footer" | "chat.empty" | "inspector.extra";
+
+export interface UiPluginContext {
+  locale: Locale;
+  theme: ThemeMode;
+  accent: string;
+  characterName: string;
+  characterModel: string;
+  nodeOnline: boolean;
+  peerCount: number;
+}
+
+export interface InspectorSectionsState {
+  rightOpen: boolean;
+  instructionsOpen: boolean;
+  providerOpen: boolean;
+  advancedOpen: boolean;
+}
+
+/**
+ * Full headless state & actions passed to any swappable UI Shell plugin
+ * (built-in Minimal SVG, built-in Caffeine Coffeeroom, or user-imported full shells).
+ */
+export interface AnimusShellProps {
+  t: Messages;
+  appearance: AppearanceSettings;
+  onChangeAppearance: (next: AppearanceSettings) => void;
+  sections: InspectorSectionsState;
+  onChangeSections: (patch: Partial<InspectorSectionsState>) => void;
+  nodeOnline: boolean;
+  nodeConfig: PublicNodeConfig | null;
+  identity: NetworkIdentity | null;
+  peers: PeerRecord[];
+  syncStatus: BackupSyncStatus | null;
+  characters: CharacterConfig[];
+  selectedChar: CharacterConfig | null;
+  memory: CharacterMemorySnapshot | null;
+  chatItems: ChatTurnItem[];
+  isStreaming: boolean;
+  errorBanner: string | null;
+  onDismissError: () => void;
+  onSelectCharacter: (id: string) => void;
+  onCreateCharacter: (id: string, displayName: string) => Promise<void>;
+  onSend: (text: string) => void;
+  onStop: () => void;
+  onRevoke: (eventIds: string[]) => void;
+  attachedFiles: string[];
+  onPickFiles: () => Promise<void>;
+  onAddAttachedFiles: (paths: string[]) => void;
+  onRemoveAttachedFile: (filePath: string) => void;
+  onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
+  onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;
+  onTriggerCompact: () => Promise<void>;
+  onTriggerDream: () => Promise<void>;
+  onOpenActivitySpace: () => void;
+  onOpenBackup: () => void;
+  uiPlugins: UiPluginDefinition[];
+  onImportUiPlugin: () => Promise<void>;
+  onRemoveUiPlugin: (id: string) => Promise<void>;
+}
+
+export type SlotMountFn = (
+  container: HTMLElement,
+  slot: UiPluginSlotName,
+  ctx: UiPluginContext,
+) => void | (() => void);
+
+export interface UiPluginDefinition {
+  id: string;
+  name: string;
+  description?: string;
+  author?: string;
+  version?: string;
+  builtin?: boolean;
+  /** When true, the plugin owns its own complete palette and does not inherit the default accent color. */
+  ownsPalette?: boolean;
+  /** Optional full-window React Shell replacing the default SVG three-pane layout entirely. */
+  ShellComponent?: React.FC<AnimusShellProps>;
+  /** Optional CSS injected while this plugin is active. */
+  styleCss?: string;
+  /** Optional built-in slot renderer (for overlay/slot plugins). */
+  mountSlot?: SlotMountFn;
+  /** Optional user-imported JS widget/shell code. */
+  widgetCode?: string;
+}

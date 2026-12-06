@@ -1,6 +1,7 @@
 export { AnimusClient } from "./client.js";
 export type { AnimusClientOptions } from "./client.js";
 export type {
+  ActiveStreamResponse,
   BackupSyncStatus,
   BashSettings,
   CharacterConfig,
@@ -26,6 +27,7 @@ export type {
   PublicCloudSettings,
   PublicLlmSettings,
   PublicNodeConfig,
+  RevokeEventsResponse,
   RuntimeStreamEvent,
   SandboxSettings,
   ServerPushEvent,

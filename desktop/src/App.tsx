@@ -1,0 +1,585 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AnimusClient,
+  type ActiveStreamResponse,
+  type BackupSyncStatus,
+  type CharacterConfig,
+  type CharacterMemorySnapshot,
+  type CharacterPatch,
+  type MeteredDecision,
+  type NetworkIdentity,
+  type NodeConfigPatch,
+  type PeerRecord,
+  type PeerScope,
+  type PublicNodeConfig,
+} from "@animus/client";
+import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
+import { BackupModal } from "./components/BackupModal";
+import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
+import { LeftSidebar } from "./components/LeftSidebar";
+import { RightInspector } from "./components/RightInspector";
+import { MESSAGES } from "./i18n";
+import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
+import type {
+  InspectorSectionsState,
+  UiPluginContext,
+  UiPluginDefinition,
+} from "./plugins/types";
+import {
+  loadAppearance,
+  saveAndApplyAppearance,
+  type AppearanceSettings,
+} from "./theme";
+
+function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
+  const revoked = new Set(res.revoked_event_ids);
+  const items: ChatTurnItem[] = [];
+
+  for (const ev of res.events) {
+    const isRevoked = revoked.has(ev.event_id);
+    const p = ev.payload;
+    if (p.type === "input_recorded") {
+      const origin = String(p.origin ?? "");
+      const content = String(p.content ?? "");
+      items.push({
+        id: ev.event_id,
+        eventIds: [ev.event_id],
+        role: origin === "user_client" ? "user" : "system",
+        text: content,
+        revoked: isRevoked,
+      });
+    } else if (p.type === "agent_step_completed") {
+      const outputs = Array.isArray(p.outputs) ? (p.outputs as Array<Record<string, unknown>>) : [];
+      const reasoningParts: string[] = [];
+      const toolLogs: string[] = [];
+      const messageParts: string[] = [];
+
+      for (const out of outputs) {
+        if (out.type === "reasoning" && Array.isArray(out.summary)) {
+          reasoningParts.push(...out.summary.map(String));
+        } else if (out.type === "tool_call") {
+          toolLogs.push(`call ${String(out.tool_name ?? "tool")}`);
+        } else if (out.type === "message") {
+          messageParts.push(String(out.text ?? ""));
+        }
+      }
+
+      if (messageParts.length > 0 || toolLogs.length > 0 || reasoningParts.length > 0) {
+        items.push({
+          id: ev.event_id,
+          eventIds: [ev.event_id],
+          role: "assistant",
+          text: messageParts.join("\n"),
+          reasoning: reasoningParts.join("\n") || undefined,
+          toolLog: toolLogs.length > 0 ? toolLogs : undefined,
+          revoked: isRevoked,
+        });
+      }
+    }
+  }
+  return items;
+}
+
+export const App: React.FC = () => {
+  const apiUrl = window.animusDesktop?.apiUrl || "http://127.0.0.1:8787";
+  const client = useMemo(() => new AnimusClient({ baseUrl: apiUrl }), [apiUrl]);
+
+  const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearance());
+  const t = MESSAGES[appearance.locale];
+  const [uiPlugins, setUiPlugins] = useState<UiPluginDefinition[]>(() => mergeUiPlugins([]));
+  const [nodeOnline, setNodeOnline] = useState(false);
+  const [nodeConfig, setNodeConfig] = useState<PublicNodeConfig | null>(null);
+  const [identity, setIdentity] = useState<NetworkIdentity | null>(null);
+  const [peers, setPeers] = useState<PeerRecord[]>([]);
+  const [syncStatus, setSyncStatus] = useState<BackupSyncStatus | null>(null);
+
+  const [characters, setCharacters] = useState<CharacterConfig[]>([]);
+  const [selectedCharId, setSelectedCharId] = useState<string | null>(null);
+  const [memory, setMemory] = useState<CharacterMemorySnapshot | null>(null);
+
+  const [activeExpId, setActiveExpId] = useState<string | null>(null);
+  const [chatItems, setChatItems] = useState<ChatTurnItem[]>([]);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const [sections, setSections] = useState<InspectorSectionsState>({
+    rightOpen: true,
+    instructionsOpen: false,
+    providerOpen: false,
+    advancedOpen: false,
+  });
+  const handleChangeSections = useCallback((patch: Partial<InspectorSectionsState>) => {
+    setSections((prev) => ({ ...prev, ...patch }));
+  }, []);
+  const [activityModalOpen, setActivityModalOpen] = useState(false);
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+
+  const selectedChar = useMemo(
+    () => characters.find((c) => c.character_id === selectedCharId) ?? null,
+    [characters, selectedCharId],
+  );
+
+  const activePlugin = useMemo(
+    () => uiPlugins.find((p) => p.id === appearance.activePluginId) ?? null,
+    [uiPlugins, appearance.activePluginId],
+  );
+
+  const pluginCtx = useMemo<UiPluginContext>(
+    () => ({
+      locale: appearance.locale,
+      theme: appearance.theme,
+      accent: appearance.accent,
+      characterName: selectedChar?.display_name ?? "",
+      characterModel: selectedChar?.model ?? "",
+      nodeOnline,
+      peerCount: peers.length,
+    }),
+    [appearance, selectedChar, nodeOnline, peers.length],
+  );
+
+  // Load user-imported UI plugins from Electron userData on startup
+  useEffect(() => {
+    void (async () => {
+      try {
+        const packs = await window.animusDesktop?.listUserUiPlugins?.();
+        if (packs) setUiPlugins(mergeUiPlugins(packs));
+      } catch {
+        // running in plain browser without Electron preload
+      }
+    })();
+  }, []);
+
+  // Apply theme, accent, and active UI plugin stylesheet
+  useEffect(() => {
+    saveAndApplyAppearance(appearance);
+  }, [appearance]);
+
+  useEffect(() => {
+    applyActivePluginStyle(activePlugin);
+  }, [activePlugin]);
+
+  const refreshGlobal = useCallback(async () => {
+    try {
+      const [cfg, chars, id, peerList, sync] = await Promise.all([
+        client.getConfig(),
+        client.listCharacters(),
+        client.getNetworkIdentity(),
+        client.listPeers(),
+        client.getSyncStatus(),
+      ]);
+      setNodeOnline(true);
+      setNodeConfig(cfg);
+      setCharacters(chars);
+      setIdentity(id);
+      setPeers(peerList);
+      setSyncStatus(sync);
+      setSelectedCharId((prev) => {
+        if (prev && chars.some((c) => c.character_id === prev)) return prev;
+        return chars[0]?.character_id ?? null;
+      });
+    } catch {
+      setNodeOnline(false);
+    }
+  }, [client]);
+
+  const refreshCharacterView = useCallback(
+    async (cid: string) => {
+      try {
+        const [mem, stream] = await Promise.all([
+          client.getMemory(cid),
+          client.getActiveStream(cid),
+        ]);
+        setMemory(mem);
+        setActiveExpId(stream.experience_id);
+        setChatItems(convertStreamToChatItems(stream));
+      } catch {
+        // ignore if character deleted
+      }
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    void refreshGlobal();
+  }, [refreshGlobal]);
+
+  useEffect(() => {
+    if (selectedCharId) {
+      void refreshCharacterView(selectedCharId);
+    } else {
+      setMemory(null);
+      setChatItems([]);
+      setActiveExpId(null);
+    }
+  }, [selectedCharId, refreshCharacterView]);
+
+  // Subscribe to global proactive server SSE events (background wakeups & metered prompts)
+  useEffect(() => {
+    const controller = new AbortController();
+    (async () => {
+      try {
+        for await (const ev of client.streamServerEvents(controller.signal)) {
+          if (ev.type === "metered_prompt_pending") {
+            void refreshGlobal();
+          } else if (ev.type === "character_stream" && ev.character_id === selectedCharId) {
+            if (ev.event.type === "turn_completed") {
+              void refreshCharacterView(ev.character_id);
+            }
+          }
+        }
+      } catch {
+        // disconnected or aborted
+      }
+    })();
+    return () => controller.abort();
+  }, [client, selectedCharId, refreshGlobal, refreshCharacterView]);
+
+  async function runWithErrorSurface(fn: () => Promise<void>) {
+    setErrorBanner(null);
+    try {
+      await fn();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleCreateCharacter(id: string, displayName: string) {
+    await runWithErrorSurface(async () => {
+      const model = nodeConfig?.llm.default_model || "gpt-5";
+      const created = await client.upsertCharacter({
+        character_id: id,
+        display_name: displayName,
+        base_instructions: "Be direct, logical, and concise.",
+        model,
+      });
+      await refreshGlobal();
+      setSelectedCharId(created.character_id);
+    });
+  }
+
+  const handleAddAttachedFiles = useCallback((paths: string[]) => {
+    const cleaned = paths.map((p) => p.trim()).filter(Boolean);
+    if (cleaned.length === 0) return;
+    setAttachedFiles((prev) => {
+      const next = [...prev];
+      for (const p of cleaned) {
+        if (!next.includes(p)) next.push(p);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleRemoveAttachedFile = useCallback((filePath: string) => {
+    setAttachedFiles((prev) => prev.filter((p) => p !== filePath));
+  }, []);
+
+  const handlePickFiles = useCallback(async () => {
+    await runWithErrorSurface(async () => {
+      if (!window.animusDesktop?.pickFiles) {
+        throw new Error("File picker is only available inside the Electron desktop app.");
+      }
+      const picked = await window.animusDesktop.pickFiles();
+      handleAddAttachedFiles(picked);
+    });
+  }, [handleAddAttachedFiles]);
+
+  async function handleSend(rawText: string) {
+    if (!selectedCharId) return;
+    const trimmed = rawText.trim();
+    const filesToSend = attachedFiles;
+    if (!trimmed && filesToSend.length === 0) return;
+
+    const attachmentBlock =
+      filesToSend.length > 0
+        ? `[Attached files]\n${filesToSend.map((p) => `- ${p}`).join("\n")}`
+        : "";
+    const text = trimmed && attachmentBlock ? `${trimmed}\n\n${attachmentBlock}` : trimmed || attachmentBlock;
+
+    setAttachedFiles([]);
+    setErrorBanner(null);
+    const tempUserId = `tmp-u-${Date.now()}`;
+    const tempAsstId = `tmp-a-${Date.now()}`;
+
+    setChatItems((prev) => [
+      ...prev,
+      { id: tempUserId, eventIds: [], role: "user", text },
+      { id: tempAsstId, eventIds: [], role: "assistant", text: "", reasoning: "", toolLog: [], streaming: true },
+    ]);
+    setIsStreaming(true);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let streamError: string | null = null;
+
+    try {
+      for await (const ev of client.streamMessage(selectedCharId, text, controller.signal)) {
+        if (ev.type === "delta") {
+          setChatItems((prev) =>
+            prev.map((item) => {
+              if (item.id !== tempAsstId) return item;
+              if (ev.field === "message") {
+                return { ...item, text: item.text + ev.delta };
+              }
+              if (ev.field === "reasoning_summary") {
+                return { ...item, reasoning: (item.reasoning || "") + ev.delta };
+              }
+              return item;
+            }),
+          );
+        } else if (ev.type === "tool_started") {
+          setChatItems((prev) =>
+            prev.map((item) =>
+              item.id === tempAsstId
+                ? { ...item, toolLog: [...(item.toolLog || []), `running ${ev.tool_name}…`] }
+                : item,
+            ),
+          );
+        } else if (ev.type === "error") {
+          streamError = ev.message;
+          setErrorBanner(ev.message);
+          setChatItems((prev) =>
+            prev.map((item) =>
+              item.id === tempAsstId
+                ? { ...item, text: `[Error] ${ev.message}`, streaming: false }
+                : item,
+            ),
+          );
+        }
+      }
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") {
+        const msg = err instanceof Error ? err.message : String(err);
+        streamError = msg;
+        setErrorBanner(msg);
+        setChatItems((prev) =>
+          prev.map((item) =>
+            item.id === tempAsstId
+              ? { ...item, text: `[Error] ${msg}`, streaming: false }
+              : item,
+          ),
+        );
+      }
+    } finally {
+      setIsStreaming(false);
+      abortRef.current = null;
+      if (!streamError) {
+        await refreshCharacterView(selectedCharId);
+      }
+      void refreshGlobal();
+    }
+  }
+
+  function handleStop() {
+    abortRef.current?.abort();
+  }
+
+  async function handleRevoke(eventIds: string[]) {
+    if (!selectedCharId || !activeExpId || eventIds.length === 0) return;
+    await runWithErrorSurface(async () => {
+      await client.revokeEvents(selectedCharId, activeExpId, eventIds, "user_revoked");
+      await refreshCharacterView(selectedCharId);
+    });
+  }
+
+  const ActiveShell = activePlugin?.ShellComponent;
+
+  const shellProps = {
+    t,
+    appearance,
+    onChangeAppearance: setAppearance,
+    sections,
+    onChangeSections: handleChangeSections,
+    nodeOnline,
+    nodeConfig,
+    identity,
+    peers,
+    syncStatus,
+    characters,
+    selectedChar,
+    memory,
+    chatItems,
+    isStreaming,
+    errorBanner,
+    onDismissError: () => setErrorBanner(null),
+    onSelectCharacter: setSelectedCharId,
+    onCreateCharacter: handleCreateCharacter,
+    onSend: (text: string) => void handleSend(text),
+    onStop: handleStop,
+    onRevoke: (ids: string[]) => void handleRevoke(ids),
+    attachedFiles,
+    onPickFiles: handlePickFiles,
+    onAddAttachedFiles: handleAddAttachedFiles,
+    onRemoveAttachedFile: handleRemoveAttachedFile,
+    onSaveCharacter: async (patch: CharacterPatch) => {
+      if (!selectedCharId) return;
+      await runWithErrorSurface(async () => {
+        await client.patchCharacter(selectedCharId, patch);
+        await refreshGlobal();
+      });
+    },
+    onSaveConfig: async (patch: NodeConfigPatch) => {
+      await runWithErrorSurface(async () => {
+        await client.patchConfig(patch);
+        await refreshGlobal();
+      });
+    },
+    onTriggerCompact: async () => {
+      if (!selectedCharId) return;
+      await runWithErrorSurface(async () => {
+        await client.triggerCompact(selectedCharId);
+        await refreshCharacterView(selectedCharId);
+      });
+    },
+    onTriggerDream: async () => {
+      if (!selectedCharId) return;
+      await runWithErrorSurface(async () => {
+        await client.triggerDream(selectedCharId);
+        await refreshCharacterView(selectedCharId);
+      });
+    },
+    onOpenActivitySpace: () => setActivityModalOpen(true),
+    onOpenBackup: () => setBackupModalOpen(true),
+    uiPlugins,
+    onImportUiPlugin: async () => {
+      await runWithErrorSurface(async () => {
+        if (!window.animusDesktop?.importUiPlugin) {
+          throw new Error("UI plugin import is only available inside the Electron desktop app.");
+        }
+        const res = await window.animusDesktop.importUiPlugin();
+        setUiPlugins(mergeUiPlugins(res.plugins));
+        if (!res.cancelled && res.importedId) {
+          setAppearance((prev) => ({ ...prev, activePluginId: res.importedId! }));
+        }
+      });
+    },
+    onRemoveUiPlugin: async (id: string) => {
+      await runWithErrorSurface(async () => {
+        if (!window.animusDesktop?.removeUserUiPlugin) return;
+        const remaining = await window.animusDesktop.removeUserUiPlugin(id);
+        setUiPlugins(mergeUiPlugins(remaining));
+        setAppearance((prev) =>
+          prev.activePluginId === id ? { ...prev, activePluginId: null } : prev,
+        );
+      });
+    },
+  };
+
+  return (
+    <div className="h-full w-full flex overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
+      {ActiveShell ? (
+        <ActiveShell {...shellProps} />
+      ) : (
+        <>
+          <LeftSidebar
+            t={t}
+            characters={characters}
+            selectedId={selectedCharId}
+            onSelect={setSelectedCharId}
+            onCreateCharacter={handleCreateCharacter}
+            identity={identity}
+            syncStatus={syncStatus}
+            nodeOnline={nodeOnline}
+            onOpenBackup={() => setBackupModalOpen(true)}
+            activePlugin={activePlugin}
+            pluginCtx={pluginCtx}
+          />
+
+          <ChatPane
+            t={t}
+            characterName={selectedChar?.display_name ?? ""}
+            model={selectedChar?.model ?? ""}
+            items={chatItems}
+            isStreaming={isStreaming}
+            errorBanner={errorBanner}
+            onDismissError={() => setErrorBanner(null)}
+            rightOpen={sections.rightOpen}
+            onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
+            onSend={(text) => void handleSend(text)}
+            onStop={handleStop}
+            onRevoke={(ids) => void handleRevoke(ids)}
+            attachedFiles={attachedFiles}
+            onPickFiles={handlePickFiles}
+            onAddAttachedFiles={handleAddAttachedFiles}
+            onRemoveAttachedFile={handleRemoveAttachedFile}
+            activePlugin={activePlugin}
+            pluginCtx={pluginCtx}
+          />
+
+          {sections.rightOpen && (
+            <RightInspector
+              t={t}
+              character={selectedChar}
+              nodeConfig={nodeConfig}
+              memory={memory}
+              peerCount={peers.length}
+              appearance={appearance}
+              onChangeAppearance={setAppearance}
+              sections={sections}
+              onChangeSections={handleChangeSections}
+              uiPlugins={uiPlugins}
+              activePlugin={activePlugin}
+              pluginCtx={pluginCtx}
+              onImportUiPlugin={shellProps.onImportUiPlugin}
+              onRemoveUiPlugin={shellProps.onRemoveUiPlugin}
+              onSaveCharacter={shellProps.onSaveCharacter}
+              onSaveConfig={shellProps.onSaveConfig}
+              onTriggerCompact={shellProps.onTriggerCompact}
+              onTriggerDream={shellProps.onTriggerDream}
+              onOpenActivitySpace={() => setActivityModalOpen(true)}
+            />
+          )}
+        </>
+      )}
+
+      {activityModalOpen && (
+        <ActivitySpaceModal
+          t={t}
+          characterName={selectedChar?.display_name || "Animus"}
+          identity={identity}
+          peers={peers}
+          onClose={() => setActivityModalOpen(false)}
+          onAddPeer={async (peerId: string, label: string, scopes: PeerScope[]) => {
+            await runWithErrorSurface(async () => {
+              await client.pairPeer(peerId, label, scopes);
+              await refreshGlobal();
+            });
+          }}
+          onRemovePeer={async (peerId: string) => {
+            await runWithErrorSurface(async () => {
+              await client.unpairPeer(peerId);
+              await refreshGlobal();
+            });
+          }}
+        />
+      )}
+
+      {backupModalOpen && (
+        <BackupModal
+          t={t}
+          status={syncStatus}
+          onClose={() => setBackupModalOpen(false)}
+          onUploadExperiences={async (ids) => {
+            await runWithErrorSurface(async () => {
+              await client.uploadExperiences(ids);
+              await refreshGlobal();
+            });
+          }}
+          onFullBackup={async (localOnly) => {
+            await runWithErrorSurface(async () => {
+              await client.triggerFullBackup({ localOnly });
+              await refreshGlobal();
+            });
+          }}
+          onRespondMetered={async (decision: MeteredDecision, remember: boolean) => {
+            await runWithErrorSurface(async () => {
+              await client.respondMeteredDecision(decision, remember);
+              await refreshGlobal();
+            });
+          }}
+        />
+      )}
+    </div>
+  );
+};

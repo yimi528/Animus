@@ -136,6 +136,7 @@ impl LocalContext {
                     continue;
                 }
                 if covered_ids.contains(&event.event_id)
+                    || state.revoked_event_ids.contains(&event.event_id)
                     || !applied_event_ids.insert(event.event_id)
                 {
                     continue;
@@ -259,7 +260,8 @@ fn append_payload_items(items: &mut Vec<ContextItem>, payload: &EventPayload) {
         | EventPayload::ConflictRecorded { .. }
         | EventPayload::ExperienceCreated { .. }
         | EventPayload::ExperienceUpdated { .. }
-        | EventPayload::CompactCheckpoint { .. } => {}
+        | EventPayload::CompactCheckpoint { .. }
+        | EventPayload::EventRevoked { .. } => {}
     }
 }
 

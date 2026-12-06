@@ -58,6 +58,7 @@ pub struct CoreState {
     pub open_conflicts: BTreeMap<Uuid, OpenConflict>,
     pub experiences: BTreeMap<Uuid, ExperienceSummary>,
     pub checkpoints: BTreeMap<Uuid, CheckpointRecord>,
+    pub revoked_event_ids: BTreeSet<Uuid>,
     pub seen_event_ids: BTreeSet<Uuid>,
 }
 
@@ -73,6 +74,7 @@ impl CoreState {
             open_conflicts: BTreeMap::new(),
             experiences: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
+            revoked_event_ids: BTreeSet::new(),
             seen_event_ids: BTreeSet::new(),
         }
     }
@@ -190,6 +192,13 @@ impl CoreState {
                     exp.last_active_at = event.occurred_at;
                     exp.last_active_device_id = event.source_device_id.clone();
                 }
+            }
+
+            EventPayload::EventRevoked {
+                target_event_ids, ..
+            } => {
+                self.revoked_event_ids
+                    .extend(target_event_ids.iter().copied());
             }
 
             EventPayload::CompactCheckpoint {

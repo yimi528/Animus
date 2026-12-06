@@ -42,6 +42,8 @@ pub fn router() -> Router<ApiState> {
             "/api/v1/characters/{id}/experiences/{exp_id}/stream",
             get(get_experience_stream),
         )
+        .route("/api/v1/characters/{id}/active-stream", get(get_active_stream))
+        .route("/api/v1/characters/{id}/revoke", post(revoke_events))
         .route("/api/v1/characters/{id}/dream", post(trigger_dream))
         .route("/api/v1/characters/{id}/compact", post(trigger_compact))
         .route("/api/v1/characters/{id}/messages", post(send_message))
@@ -252,6 +254,83 @@ async fn get_experience_stream(
         "character_id": id,
         "experience_id": exp_id,
         "events": events,
+    })))
+}
+
+async fn get_active_stream(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let device_id = state.config_snapshot().device_id;
+    let all = state
+        .store
+        .load_for_fold(&id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(&id, &all);
+    let exp_id = core.resolve_active_experience_for_device(&device_id);
+    let events = match exp_id {
+        Some(eid) => state
+            .store
+            .load_experience_stream(&id, eid)
+            .await
+            .map_err(|e| internal_err(e.to_string()))?,
+        None => Vec::new(),
+    };
+    let revoked_event_ids: Vec<Uuid> = core.revoked_event_ids.into_iter().collect();
+    Ok(Json(json!({
+        "character_id": id,
+        "experience_id": exp_id,
+        "events": events,
+        "revoked_event_ids": revoked_event_ids,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeEventsBody {
+    experience_id: Uuid,
+    target_event_ids: Vec<Uuid>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn revoke_events(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<RevokeEventsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.target_event_ids.is_empty() {
+        return Err(bad_request("target_event_ids must not be empty"));
+    }
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        &id,
+        now_ms,
+        device_id,
+        EventPayload::EventRevoked {
+            experience_id: body.experience_id,
+            target_event_ids: body.target_event_ids.clone(),
+            reason: body.reason,
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+    let event_id = envelope.event_id;
+    state
+        .store
+        .append_local(envelope)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    state.evict_runtime(&id);
+
+    Ok(Json(json!({
+        "character_id": id,
+        "revoke_event_id": event_id,
+        "revoked_count": body.target_event_ids.len(),
     })))
 }
 

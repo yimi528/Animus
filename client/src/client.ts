@@ -1,4 +1,5 @@
 import type {
+  ActiveStreamResponse,
   BackupSyncStatus,
   CharacterConfig,
   CharacterMemorySnapshot,
@@ -15,6 +16,7 @@ import type {
   PeerScope,
   PrioritySyncResponse,
   PublicNodeConfig,
+  RevokeEventsResponse,
   RuntimeStreamEvent,
   ServerPushEvent,
   StreamUploadOutcome,
@@ -161,6 +163,30 @@ export class AnimusClient {
     return this.jsonRequest(
       "GET",
       `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/${encodeURIComponent(experienceId)}/stream`,
+    );
+  }
+
+  async getActiveStream(characterId: string): Promise<ActiveStreamResponse> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/active-stream`,
+    );
+  }
+
+  async revokeEvents(
+    characterId: string,
+    experienceId: string,
+    targetEventIds: string[],
+    reason?: string,
+  ): Promise<RevokeEventsResponse> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/revoke`,
+      {
+        experience_id: experienceId,
+        target_event_ids: targetEventIds,
+        reason,
+      },
     );
   }
 

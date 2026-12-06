@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="macBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#25282e" />
+      <stop offset="100%" stop-color="#0f1114" />
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35" />
+    </linearGradient>
+    <filter id="macShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.32" />
+    </filter>
+  </defs>
+
+  <!-- Standard Apple macOS HIG 824x824 squircle centered in 1024x1024 canvas -->
+  <g filter="url(#macShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#macBg)" />
+    <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="url(#rim)" stroke-width="4" />
+  </g>
+
+  <!-- Bold Dragon-A emblem (ring=50, bar=40, barX=690, radius=396) -->
+  <g transform="translate(512 512) scale(0.73) translate(-500 -500)">
+    <circle cx="500" cy="500" r="396" fill="none" stroke="#f4f5f7" stroke-width="50" />
+    <path
+      fill="#f4f5f7"
+      d="
+        M 232 738
+        C 305 660, 338 565, 376 446
+        C 400 370, 428 318, 462 284
+        C 430 256, 400 226, 378 196
+        C 424 202, 464 226, 498 256
+        C 494 222, 490 190, 488 158
+        C 528 184, 558 224, 574 268
+        C 608 282, 636 300, 662 322
+        C 674 334, 672 348, 662 362
+        L 642 388
+        L 592 384
+        C 576 398, 554 404, 534 402
+        C 562 478, 598 566, 648 636
+        C 686 688, 722 716, 764 738
+        C 696 742, 638 712, 588 656
+        C 554 616, 526 558, 502 510
+        C 496 498, 486 498, 480 510
+        C 454 562, 424 622, 384 668
+        C 340 718, 290 740, 232 738
+        Z
+      "
+    />
+    <line x1="406" y1="600" x2="690" y2="600" stroke="#f4f5f7" stroke-width="40" stroke-linecap="round" />
+    <polygon points="530,294 590,313 540,337" fill="#181a1f" />
+  </g>
+</svg>

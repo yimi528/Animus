@@ -4,11 +4,20 @@
 利用P2P网络和Cloudflare Workers搭建的多设备游离personal agent。
 如果说“意识”来源于状态，我们剥离了系统的状态富集地。你的VPS，Mac，PC电脑，甚至你的安卓手机，都可以成为Animus的状态存储地，依靠cloudflare完成状态统一管理。
 
-## 在 Mac 上双击启动
+## 启动桌面端
 
-1. 克隆或下载并解压整个仓库，在访达中双击根目录的 `Animus.command`。
-2. 首次启动会检查编译工具。如果 macOS 提示安装 Apple 命令行工具，安装完成后再次双击。如果缺少 Rust，在终端输入 `y` 可安装稳定版。首次编译需要联网，之后会复用编译结果。
-3. 看到 `你 >` 后输入消息并按回车。第一次发送时按提示输入可以调用所选模型的 OpenAI API Key。密钥输入时隐藏，保存在本机的数据目录中。
-4. 输入 `/model` 按编号选择模型，也可以输入 `/model gpt-5-mini`。选择对下一条消息生效，下次启动会继续使用。输入 `/quit` 关闭节点。
+1. 构建本机节点与桌面端：
 
-试聊使用本机节点，单机体验无需配置 Cloudflare。聊天记录和配置位于 `~/Library/Application Support/Animus/data/`，文件工具的工作目录是同级的 `workspace/`。如果在终端启动，请在仓库根目录运行 `zsh ./Animus.command`。
+```bash
+cargo build --locked --manifest-path node/Cargo.toml --target-dir node/target
+pnpm --dir desktop install
+pnpm --dir desktop start
+```
+
+2. 在 macOS 上安装为原生应用入口（可直接从 Spotlight 搜索 `Animus` 或固定到 Dock 启动，无需打开终端）：
+
+```bash
+./scripts/install_mac_app.sh
+```
+
+桌面端启动时会自动检查并拉起本机 `animus-node`，单机体验无需配置 Cloudflare。打开右侧「配置与角色」填入接口地址、API Key 和模型即可开始对话；支持多角色切换、文件拖拽/点选附带本地路径、界面组件换肤（内置默认、`Cloudra`、`Caffeine Ink` 以及本地自定义组件包导入），以及设备节点图与手动/定时备份同步。
