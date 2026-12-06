@@ -50,6 +50,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onTriggerDream,
   onOpenActivitySpace,
   onOpenBackup,
+  onOpenPlugins,
   uiPlugins,
   onImportUiPlugin,
   onRemoveUiPlugin,
@@ -437,6 +438,16 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
               {copied ? "ok" : "cp"}
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={onOpenPlugins}
+            className="w-full px-2 py-1 flex items-center justify-between text-[12px] cursor-pointer"
+            style={btnStyle}
+          >
+            <span>Plugins</span>
+            <span className="text-[10px] opacity-70">global / nodes</span>
+          </button>
 
           <button
             type="button"

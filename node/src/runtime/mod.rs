@@ -10,6 +10,7 @@ pub mod engine;
 pub mod fix;
 pub mod llm;
 pub mod plugin;
+pub mod plugin_loader;
 pub mod sandbox;
 pub mod scheduler;
 pub mod tools;
@@ -30,7 +31,12 @@ pub use llm::{
     run_js_tool_definition,
 };
 pub use plugin::{
-    BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry, RemoteToolRouter,
+    BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry,
+    PluginVisibility, RegisteredPluginInfo, RemoteToolRouter,
+};
+pub use plugin_loader::{
+    ManifestCapability, PluginKind, PluginManager, PluginManifest, PluginPatch, PluginRecord,
+    PluginReloadSummary, PluginScope, PluginStatus,
 };
 pub use sandbox::{JsSandbox, SandboxConfig, SandboxOutput};
 pub use scheduler::{

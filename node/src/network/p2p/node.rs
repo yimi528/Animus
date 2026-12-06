@@ -311,10 +311,12 @@ async fn dispatch_request(
     match request {
         RpcRequest::GetCapabilities => {
             let tools = plugins.list_specs(None).into_iter().map(|s| s.name).collect();
+            let plugin_infos = plugins.list_registered_plugins();
             RpcResponse::Capabilities {
                 device_id: local_device_id.to_string(),
                 endpoint_id: local_endpoint_id.to_string(),
                 tools,
+                plugins: plugin_infos,
             }
         }
         RpcRequest::PullExperienceTail {

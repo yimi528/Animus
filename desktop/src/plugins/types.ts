@@ -69,6 +69,7 @@ export interface AnimusShellProps {
   onTriggerDream: () => Promise<void>;
   onOpenActivitySpace: () => void;
   onOpenBackup: () => void;
+  onOpenPlugins: () => void;
   uiPlugins: UiPluginDefinition[];
   onImportUiPlugin: () => Promise<void>;
   onRemoveUiPlugin: (id: string) => Promise<void>;

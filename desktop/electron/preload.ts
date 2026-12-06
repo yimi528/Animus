@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld("animusDesktop", {
   importUiPlugin: () => ipcRenderer.invoke("animus:import-ui-plugin"),
   removeUserUiPlugin: (id: string) => ipcRenderer.invoke("animus:remove-ui-plugin", id),
   pickFiles: () => ipcRenderer.invoke("animus:pick-files"),
+  pickFolder: () => ipcRenderer.invoke("animus:pick-folder"),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   apiRequest: (req: {
     path: string;

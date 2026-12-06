@@ -4,6 +4,7 @@ pub mod p2p;
 pub mod routes_characters;
 pub mod routes_config;
 pub mod routes_p2p;
+pub mod routes_plugins;
 pub mod routes_sync;
 pub mod state;
 
@@ -18,6 +19,7 @@ use serde_json::json;
 pub use p2p::{
     ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, IncomingNotification, IrohRemoteRouter,
     P2pNode, PeerRecord, PeerScope, PeerStore, RpcRequest, RpcResponse, attach_p2p_routing,
+    register_plugin_discover_tool,
 };
 pub use state::{ApiState, ServerPushEvent};
 
@@ -37,6 +39,7 @@ pub fn build_api_router(state: ApiState) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(routes_config::router())
+        .merge(routes_plugins::router())
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())

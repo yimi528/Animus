@@ -89,6 +89,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onTriggerDream,
   onOpenActivitySpace,
   onOpenBackup,
+  onOpenPlugins,
   uiPlugins,
   onImportUiPlugin,
   onRemoveUiPlugin,
@@ -419,6 +420,20 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               <CopyIcon />
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={onOpenPlugins}
+            className="w-full px-2.5 py-1.5 rounded-[8px] flex items-center justify-between text-xs cursor-pointer transition-colors"
+            style={{
+              backgroundColor: "transparent",
+              border: `1px solid ${ACID.border}`,
+              color: ACID.fgSecondary,
+            }}
+          >
+            <span>Plugins</span>
+            <span className="text-[10px] font-mono opacity-70">global / nodes</span>
+          </button>
 
           <button
             type="button"

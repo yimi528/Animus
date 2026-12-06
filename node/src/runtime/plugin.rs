@@ -3,11 +3,23 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginVisibility {
+    /// Global/cloud directory capability injected into the O(1) prompt prefix.
+    #[default]
+    Global,
+    /// Node-scoped capability omitted from the prompt prefix and discovered on
+    /// demand via `plugins.discover` (zero local privilege).
+    Node,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySpec {
     pub name: String,
     pub signature: String,
@@ -29,7 +41,16 @@ pub trait HostCapability: Send + Sync {
 
 struct RegisteredCapability {
     plugin_id: String,
+    visibility: PluginVisibility,
     capability: Arc<dyn HostCapability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredPluginInfo {
+    pub plugin_id: String,
+    pub visibility: PluginVisibility,
+    pub character_scope: Option<String>,
+    pub capabilities: Vec<CapabilitySpec>,
 }
 
 /// Optional router injected by the P2P network layer so any tool call carrying
@@ -87,6 +108,21 @@ impl PluginRegistry {
         cid_from_runtime: Option<String>,
         capabilities: Vec<Arc<dyn HostCapability>>,
     ) -> Result<Vec<String>, String> {
+        self.register_plugin_with_visibility(
+            plugin_id,
+            cid_from_runtime,
+            PluginVisibility::Global,
+            capabilities,
+        )
+    }
+
+    pub fn register_plugin_with_visibility(
+        &self,
+        plugin_id: impl Into<String>,
+        cid_from_runtime: Option<String>,
+        visibility: PluginVisibility,
+        capabilities: Vec<Arc<dyn HostCapability>>,
+    ) -> Result<Vec<String>, String> {
         let plugin_id = plugin_id.into();
         if plugin_id.trim().is_empty() {
             return Err("plugin_id must not be empty".to_string());
@@ -122,11 +158,46 @@ impl PluginRegistry {
                 (name, cid_from_runtime.clone()),
                 RegisteredCapability {
                     plugin_id: plugin_id.clone(),
+                    visibility,
                     capability: cap,
                 },
             );
         }
         Ok(registered)
+    }
+
+    /// Removes all capabilities registered under `plugin_id` across every character scope.
+    pub fn unregister_plugin_all_scopes(&self, plugin_id: &str) -> Result<Vec<String>, String> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| "plugin registry lock poisoned".to_string())?;
+        let removed: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| entry.plugin_id == plugin_id)
+            .map(|((name, _), _)| name.clone())
+            .collect();
+        guard.retain(|_, entry| entry.plugin_id != plugin_id);
+        Ok(removed)
+    }
+
+    /// Lists all currently registered plugins grouped by `(plugin_id, character_scope)`.
+    pub fn list_registered_plugins(&self) -> Vec<RegisteredPluginInfo> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut grouped: BTreeMap<(String, Option<String>), RegisteredPluginInfo> = BTreeMap::new();
+        for ((_, cid), entry) in guard.iter() {
+            let key = (entry.plugin_id.clone(), cid.clone());
+            let info = grouped.entry(key).or_insert_with(|| RegisteredPluginInfo {
+                plugin_id: entry.plugin_id.clone(),
+                visibility: entry.visibility,
+                character_scope: cid.clone(),
+                capabilities: Vec::new(),
+            });
+            info.capabilities.push(entry.capability.spec());
+        }
+        grouped.into_values().collect()
     }
 
     /// Unregisters a plugin and disposes all capabilities it registered in the given scope.
@@ -174,18 +245,42 @@ impl PluginRegistry {
         merged.into_values().collect()
     }
 
+    /// Lists only `PluginVisibility::Global` capabilities for the O(1) prompt prefix.
+    /// Node-scoped plugins are intentionally omitted here and discovered via `plugins.discover`.
+    pub fn list_global_specs(&self, cid_from_runtime: Option<&str>) -> Vec<CapabilitySpec> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut merged: BTreeMap<String, CapabilitySpec> = BTreeMap::new();
+        for ((name, cid), entry) in guard.iter() {
+            if cid.is_none() && entry.visibility == PluginVisibility::Global {
+                merged.insert(name.clone(), entry.capability.spec());
+            }
+        }
+        if let Some(target_cid) = cid_from_runtime {
+            for ((name, cid), entry) in guard.iter() {
+                if cid.as_deref() == Some(target_cid)
+                    && entry.visibility == PluginVisibility::Global
+                {
+                    merged.insert(name.clone(), entry.capability.spec());
+                }
+            }
+        }
+        merged.into_values().collect()
+    }
+
     /// Compact summary-only directory injected at the top of `LocalContext`.
-    /// Parameter schemas are intentionally omitted here and discovered on demand
-    /// via `await callTool("get-tool-docs", { names?: string[] })`.
+    /// Only global/cloud capabilities appear here (O(1) regardless of cluster size);
+    /// node-scoped plugins are discovered on demand via `plugins.discover`.
     pub fn describe_for_context(&self, cid_from_runtime: Option<&str>) -> String {
-        let specs = self.list_specs(cid_from_runtime);
+        let specs = self.list_global_specs(cid_from_runtime);
         if specs.is_empty() {
             return "[available_js_tools] None registered.".to_string();
         }
         let mut lines = vec![
             "[available_js_tools] Inside `run_js`, call tools via `await callTool(name, args)`."
                 .to_string(),
-            "Most file/shell tools accept an optional `device` parameter (paired device label or peer_id); omit `device` to target the current machine. Call `await callTool(\"get-tool-docs\", { names: [\"...\"] })` for exact parameter docs."
+            "Most file/shell tools accept an optional `device` parameter (paired device label or peer_id); omit `device` to target the current machine. Call `await callTool(\"get-tool-docs\", { names: [\"...\"] })` for exact parameter docs, or `await callTool(\"plugins.discover\", { device?, query? })` to discover node-specific plugins across the cluster."
                 .to_string(),
         ];
         for spec in specs {

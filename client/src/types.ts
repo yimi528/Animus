@@ -303,3 +303,65 @@ export type ServerPushEvent =
       type: "metered_prompt_pending";
       prompt: PendingMeteredPrompt;
     };
+
+export type PluginKind = "builtin" | "js" | "command" | "mcp";
+export type PluginScope = "global" | "node";
+export type PluginStatus = "loaded" | "disabled" | "error";
+
+export interface PluginCapabilitySpec {
+  name: string;
+  signature: string;
+  description: string;
+}
+
+export interface PluginRecord {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string;
+  scope: PluginScope;
+  kind: PluginKind;
+  builtin: boolean;
+  enabled: boolean;
+  status: PluginStatus;
+  error?: string;
+  character_scope?: string | null;
+  settings?: Record<string, unknown>;
+  capabilities: PluginCapabilitySpec[];
+}
+
+export interface PluginNodeGroup {
+  device_id: string;
+  label: string;
+  peer_id?: string;
+  is_self: boolean;
+  online: boolean;
+  plugins: PluginRecord[];
+}
+
+export interface PluginsOverviewResponse {
+  plugins_dir: string;
+  global: PluginRecord[];
+  nodes: PluginNodeGroup[];
+}
+
+export interface PluginPatch {
+  enabled?: boolean;
+  character_scope?: string | null;
+  settings?: Record<string, unknown>;
+}
+
+export interface PluginReloadResponse {
+  summary: {
+    loaded: string[];
+    disabled: string[];
+    errors: Record<string, string>;
+  };
+  cloud_sync_triggered: boolean;
+}
+
+export interface PluginMutationResponse {
+  plugin: PluginRecord;
+  cloud_sync_triggered: boolean;
+}

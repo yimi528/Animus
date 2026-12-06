@@ -35,6 +35,7 @@ declare global {
       }>;
       removeUserUiPlugin: (id: string) => Promise<DiskUiPluginPack[]>;
       pickFiles: () => Promise<string[]>;
+      pickFolder?: () => Promise<string | null>;
       getPathForFile: (file: File) => string;
       apiRequest?: (req: {
         path: string;

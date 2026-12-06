@@ -14,6 +14,10 @@ import type {
   NodeConfigPatch,
   PeerRecord,
   PeerScope,
+  PluginMutationResponse,
+  PluginPatch,
+  PluginReloadResponse,
+  PluginsOverviewResponse,
   PrioritySyncResponse,
   PublicNodeConfig,
   RevokeEventsResponse,
@@ -384,6 +388,32 @@ export class AnimusClient {
     } finally {
       reader.releaseLock();
     }
+  }
+
+  // --- Distributed Capability Plugins (Global + Per-Node) ---
+
+  async listPlugins(): Promise<PluginsOverviewResponse> {
+    return this.jsonRequest("GET", "/api/v1/plugins");
+  }
+
+  async reloadPlugins(): Promise<PluginReloadResponse> {
+    return this.jsonRequest("POST", "/api/v1/plugins/reload");
+  }
+
+  async patchPlugin(pluginId: string, patch: PluginPatch): Promise<PluginMutationResponse> {
+    return this.jsonRequest("PATCH", `/api/v1/plugins/${encodeURIComponent(pluginId)}`, patch);
+  }
+
+  async importPlugin(sourceDir: string): Promise<PluginMutationResponse> {
+    return this.jsonRequest("POST", "/api/v1/plugins/import", {
+      source_dir: sourceDir,
+    });
+  }
+
+  async deletePlugin(
+    pluginId: string,
+  ): Promise<{ plugin_id: string; removed_tools: string[]; cloud_sync_triggered: boolean }> {
+    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
   }
 
   private async jsonRequest<T>(method: string, path: string, body?: unknown): Promise<T> {

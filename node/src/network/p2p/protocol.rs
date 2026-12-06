@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::core::EventEnvelope;
+use crate::runtime::RegisteredPluginInfo;
 
 use super::peers::PeerScope;
 
@@ -49,6 +50,8 @@ pub enum RpcResponse {
         device_id: String,
         endpoint_id: String,
         tools: Vec<String>,
+        #[serde(default)]
+        plugins: Vec<RegisteredPluginInfo>,
     },
     /// Stream events fetched directly from a peer before cloud sync completes.
     /// Explicitly marked `provisional: true` (AGENTS.md §5.2).

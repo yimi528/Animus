@@ -141,6 +141,17 @@ function registerUiPluginIpc(): void {
     }
     return picked.filePaths;
   });
+
+  ipcMain.handle("animus:pick-folder", async () => {
+    const picked = await dialog.showOpenDialog({
+      properties: ["openDirectory"],
+      title: "Select Animus Capability Plugin Folder (containing manifest.json)",
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return null;
+    }
+    return picked.filePaths[0];
+  });
 }
 
 async function checkHealth(url: string): Promise<boolean> {

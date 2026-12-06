@@ -1,0 +1,754 @@
+pub mod cmd_driver;
+pub mod js_driver;
+pub mod mcp_driver;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::runtime::plugin::{CapabilitySpec, PluginRegistry, PluginVisibility};
+use crate::runtime::tools::guardrails::SecurityGuardrails;
+
+use self::cmd_driver::build_command_capabilities;
+use self::js_driver::build_js_capabilities;
+use self::mcp_driver::{McpConfig, build_mcp_capabilities};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    Builtin,
+    Js,
+    Command,
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginScope {
+    /// Cloud/global directory plugin injected into the O(1) prompt prefix.
+    Global,
+    /// Node-scoped plugin omitted from prompt prefix; discovered via `plugins.discover`.
+    #[default]
+    Node,
+}
+
+impl PluginScope {
+    pub fn to_visibility(self) -> PluginVisibility {
+        match self {
+            Self::Global => PluginVisibility::Global,
+            Self::Node => PluginVisibility::Node,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginStatus {
+    Loaded,
+    Disabled,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestCapability {
+    pub name: String,
+    #[serde(default = "default_signature")]
+    pub signature: String,
+    #[serde(default)]
+    pub description: String,
+    /// Optional exported JS function name (defaults to last dot segment of `name`).
+    #[serde(default)]
+    pub export: Option<String>,
+}
+
+fn default_signature() -> String {
+    "{ ...args } -> any".to_string()
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub scope: PluginScope,
+    pub kind: PluginKind,
+    #[serde(default)]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub mcp: Option<McpConfig>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub capabilities: Vec<ManifestCapability>,
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedPluginConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub character_scope: Option<String>,
+    #[serde(default)]
+    pub settings: Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PersistedPluginConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            character_scope: None,
+            settings: Value::Object(serde_json::Map::new()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PluginsStateFile {
+    #[serde(default)]
+    plugins: BTreeMap<String, PersistedPluginConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRecord {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub scope: PluginScope,
+    pub kind: PluginKind,
+    pub builtin: bool,
+    pub enabled: bool,
+    pub status: PluginStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character_scope: Option<String>,
+    #[serde(default)]
+    pub settings: Value,
+    pub capabilities: Vec<CapabilitySpec>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PluginPatch {
+    pub enabled: Option<bool>,
+    pub character_scope: Option<Option<String>>,
+    pub settings: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginReloadSummary {
+    pub loaded: Vec<String>,
+    pub disabled: Vec<String>,
+    pub errors: BTreeMap<String, String>,
+}
+
+pub fn validate_plugin_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() || id == "." || id == ".." || id.contains("..") {
+        return Err(format!("invalid plugin id `{raw}`"));
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "invalid plugin id `{raw}`: use lowercase letters, digits, `.`, `_`, or `-`"
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn ensure_no_symlinks(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to inspect `{}`: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlinks are not allowed inside plugin folder: `{}`",
+            dir.display()
+        ));
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(dir)
+            .map_err(|e| format!("failed to read `{}`: {e}", dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("read_dir entry error: {e}"))?;
+            ensure_no_symlinks(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("failed to create `{}`: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("failed to read `{}`: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read_dir entry error: {e}"))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)
+            .map_err(|e| format!("failed to stat `{}`: {e}", src_path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err("symlinks are not allowed in imported plugin directories".to_string());
+        }
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "failed to copy `{}` to `{}`: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Manages disk-backed external capability plugins (`<data_dir>/plugins/<id>/manifest.json`),
+/// persisted settings (`<data_dir>/plugins.json`), and hot registration/unregistration
+/// against `PluginRegistry`.
+#[derive(Clone)]
+pub struct PluginManager {
+    plugins_dir: PathBuf,
+    state_file: PathBuf,
+    registry: PluginRegistry,
+    guardrails: SecurityGuardrails,
+    records: Arc<RwLock<BTreeMap<String, PluginRecord>>>,
+    persisted: Arc<RwLock<PluginsStateFile>>,
+}
+
+impl PluginManager {
+    pub fn new(
+        data_root: &Path,
+        registry: PluginRegistry,
+        guardrails: SecurityGuardrails,
+    ) -> Self {
+        let plugins_dir = data_root.join("plugins");
+        let state_file = data_root.join("plugins.json");
+        let _ = fs::create_dir_all(&plugins_dir);
+        let initial_state = load_state_file(&state_file);
+        Self {
+            plugins_dir,
+            state_file,
+            registry,
+            guardrails,
+            records: Arc::new(RwLock::new(BTreeMap::new())),
+            persisted: Arc::new(RwLock::new(initial_state)),
+        }
+    }
+
+    pub fn plugins_dir(&self) -> &Path {
+        &self.plugins_dir
+    }
+
+    /// Scans `<data_dir>/plugins/`, synchronizes every external plugin with
+    /// `PluginRegistry`, and returns a summary of loaded/disabled/errored plugins.
+    pub async fn reload_all(&self) -> PluginReloadSummary {
+        let _ = fs::create_dir_all(&self.plugins_dir);
+
+        // Unregister previously managed external plugins that are no longer on disk.
+        let prev_ids: BTreeSet<String> = self
+            .records
+            .read()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let mut next_records: BTreeMap<String, PluginRecord> = BTreeMap::new();
+        let mut summary = PluginReloadSummary {
+            loaded: Vec::new(),
+            disabled: Vec::new(),
+            errors: BTreeMap::new(),
+        };
+
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&self.plugins_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+
+        for dir in dirs {
+            let folder_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let manifest_path = dir.join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+
+            if let Err(err) = ensure_no_symlinks(&dir) {
+                summary.errors.insert(folder_name.clone(), err.clone());
+                next_records.insert(
+                    folder_name.clone(),
+                    error_record(&folder_name, err),
+                );
+                continue;
+            }
+
+            let raw = match fs::read_to_string(&manifest_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let err = format!("failed to read manifest.json: {e}");
+                    summary.errors.insert(folder_name.clone(), err.clone());
+                    next_records.insert(folder_name.clone(), error_record(&folder_name, err));
+                    continue;
+                }
+            };
+
+            let manifest: PluginManifest = match serde_json::from_str(&raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    let err = format!("invalid manifest.json: {e}");
+                    summary.errors.insert(folder_name.clone(), err.clone());
+                    next_records.insert(folder_name.clone(), error_record(&folder_name, err));
+                    continue;
+                }
+            };
+
+            let id = match validate_plugin_id(&manifest.id) {
+                Ok(v) => v,
+                Err(err) => {
+                    summary.errors.insert(folder_name.clone(), err.clone());
+                    next_records.insert(folder_name.clone(), error_record(&folder_name, err));
+                    continue;
+                }
+            };
+
+            let cfg = self
+                .persisted
+                .read()
+                .ok()
+                .and_then(|g| g.plugins.get(&id).cloned())
+                .unwrap_or_default();
+
+            // Always clean up prior registration before re-registering or disabling.
+            let _ = self.registry.unregister_plugin_all_scopes(&id);
+
+            if !cfg.enabled {
+                let specs = manifest
+                    .capabilities
+                    .iter()
+                    .map(|c| CapabilitySpec {
+                        name: c.name.clone(),
+                        signature: c.signature.clone(),
+                        description: c.description.clone(),
+                    })
+                    .collect();
+                summary.disabled.push(id.clone());
+                next_records.insert(
+                    id.clone(),
+                    PluginRecord {
+                        id,
+                        name: manifest.name,
+                        version: manifest.version,
+                        description: manifest.description,
+                        author: manifest.author,
+                        scope: manifest.scope,
+                        kind: manifest.kind,
+                        builtin: false,
+                        enabled: false,
+                        status: PluginStatus::Disabled,
+                        error: None,
+                        character_scope: cfg.character_scope,
+                        settings: cfg.settings,
+                        capabilities: specs,
+                    },
+                );
+                continue;
+            }
+
+            match self.instantiate_and_register(&dir, &manifest, &cfg).await {
+                Ok(specs) => {
+                    summary.loaded.push(id.clone());
+                    next_records.insert(
+                        id.clone(),
+                        PluginRecord {
+                            id,
+                            name: manifest.name,
+                            version: manifest.version,
+                            description: manifest.description,
+                            author: manifest.author,
+                            scope: manifest.scope,
+                            kind: manifest.kind,
+                            builtin: false,
+                            enabled: true,
+                            status: PluginStatus::Loaded,
+                            error: None,
+                            character_scope: cfg.character_scope,
+                            settings: cfg.settings,
+                            capabilities: specs,
+                        },
+                    );
+                }
+                Err(err) => {
+                    summary.errors.insert(id.clone(), err.clone());
+                    next_records.insert(
+                        id.clone(),
+                        PluginRecord {
+                            id,
+                            name: manifest.name,
+                            version: manifest.version,
+                            description: manifest.description,
+                            author: manifest.author,
+                            scope: manifest.scope,
+                            kind: manifest.kind,
+                            builtin: false,
+                            enabled: true,
+                            status: PluginStatus::Error,
+                            error: Some(err),
+                            character_scope: cfg.character_scope,
+                            settings: cfg.settings,
+                            capabilities: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+
+        // Remove any previously loaded external plugin whose directory disappeared.
+        for old_id in prev_ids {
+            if !next_records.contains_key(&old_id) {
+                let _ = self.registry.unregister_plugin_all_scopes(&old_id);
+            }
+        }
+
+        if let Ok(mut guard) = self.records.write() {
+            *guard = next_records;
+        }
+        summary
+    }
+
+    async fn instantiate_and_register(
+        &self,
+        dir: &Path,
+        manifest: &PluginManifest,
+        cfg: &PersistedPluginConfig,
+    ) -> Result<Vec<CapabilitySpec>, String> {
+        let caps = match manifest.kind {
+            PluginKind::Js => {
+                let entry = manifest
+                    .entry
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("index.js");
+                if manifest.capabilities.is_empty() {
+                    return Err("JS plugin manifest must declare at least one capability".into());
+                }
+                let pairs: Vec<(CapabilitySpec, String)> = manifest
+                    .capabilities
+                    .iter()
+                    .map(|c| {
+                        let export_key = c.export.clone().unwrap_or_else(|| {
+                            c.name.rsplit('.').next().unwrap_or(&c.name).to_string()
+                        });
+                        (
+                            CapabilitySpec {
+                                name: c.name.clone(),
+                                signature: c.signature.clone(),
+                                description: c.description.clone(),
+                            },
+                            export_key,
+                        )
+                    })
+                    .collect();
+                build_js_capabilities(
+                    dir,
+                    entry,
+                    &pairs,
+                    &cfg.settings,
+                    &self.registry,
+                    manifest.timeout_ms,
+                )?
+            }
+            PluginKind::Command => {
+                if manifest.capabilities.is_empty() {
+                    return Err(
+                        "command plugin manifest must declare at least one capability".into(),
+                    );
+                }
+                let specs: Vec<CapabilitySpec> = manifest
+                    .capabilities
+                    .iter()
+                    .map(|c| CapabilitySpec {
+                        name: c.name.clone(),
+                        signature: c.signature.clone(),
+                        description: c.description.clone(),
+                    })
+                    .collect();
+                build_command_capabilities(
+                    &dir.to_path_buf(),
+                    &manifest.command,
+                    &specs,
+                    &cfg.settings,
+                    &self.guardrails,
+                    manifest.timeout_ms,
+                )?
+            }
+            PluginKind::Mcp => {
+                let mcp_cfg = manifest
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
+                build_mcp_capabilities(
+                    &manifest.id,
+                    dir.to_path_buf(),
+                    mcp_cfg,
+                    &self.guardrails,
+                    manifest.timeout_ms,
+                )
+                .await?
+            }
+            PluginKind::Builtin => {
+                return Err("external manifest cannot declare kind `builtin`".into());
+            }
+        };
+
+        let specs: Vec<CapabilitySpec> = caps.iter().map(|c| c.spec()).collect();
+        self.registry.register_plugin_with_visibility(
+            &manifest.id,
+            cfg.character_scope.clone(),
+            manifest.scope.to_visibility(),
+            caps,
+        )?;
+        Ok(specs)
+    }
+
+    /// Lists all plugins on this node: built-in core plugins (from `PluginRegistry`)
+    /// plus external managed plugins.
+    pub fn list_plugins(&self) -> Vec<PluginRecord> {
+        let external = self
+            .records
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut out: Vec<PluginRecord> = Vec::new();
+        let mut seen_builtin = BTreeSet::new();
+        for reg in self.registry.list_registered_plugins() {
+            if external.contains_key(&reg.plugin_id) || !seen_builtin.insert(reg.plugin_id.clone()) {
+                continue;
+            }
+            let (name, desc) = builtin_metadata(&reg.plugin_id);
+            out.push(PluginRecord {
+                id: reg.plugin_id,
+                name: name.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                description: desc.to_string(),
+                author: Some("Animus Core".to_string()),
+                scope: match reg.visibility {
+                    PluginVisibility::Global => PluginScope::Global,
+                    PluginVisibility::Node => PluginScope::Node,
+                },
+                kind: PluginKind::Builtin,
+                builtin: true,
+                enabled: true,
+                status: PluginStatus::Loaded,
+                error: None,
+                character_scope: reg.character_scope,
+                settings: Value::Object(serde_json::Map::new()),
+                capabilities: reg.capabilities,
+            });
+        }
+
+        out.extend(external.into_values());
+        out
+    }
+
+    pub async fn patch_plugin(&self, id: &str, patch: PluginPatch) -> Result<PluginRecord, String> {
+        let id = validate_plugin_id(id)?;
+        let is_external = self
+            .records
+            .read()
+            .map(|g| g.contains_key(&id))
+            .unwrap_or(false);
+        if !is_external {
+            return Err(format!(
+                "plugin `{id}` not found or is a built-in core plugin"
+            ));
+        }
+
+        {
+            let mut guard = self
+                .persisted
+                .write()
+                .map_err(|_| "plugin state lock poisoned".to_string())?;
+            let entry = guard.plugins.entry(id.clone()).or_default();
+            if let Some(enabled) = patch.enabled {
+                entry.enabled = enabled;
+            }
+            if let Some(scope) = patch.character_scope {
+                entry.character_scope = scope;
+            }
+            if let Some(settings) = patch.settings {
+                entry.settings = settings;
+            }
+            save_state_file(&self.state_file, &guard)?;
+        }
+
+        let _ = self.reload_all().await;
+        self.records
+            .read()
+            .ok()
+            .and_then(|g| g.get(&id).cloned())
+            .ok_or_else(|| format!("plugin `{id}` disappeared after reload"))
+    }
+
+    pub async fn import_plugin_dir(&self, source_dir: &Path) -> Result<PluginRecord, String> {
+        if !source_dir.is_dir() {
+            return Err(format!(
+                "plugin source `{}` is not a directory",
+                source_dir.display()
+            ));
+        }
+        ensure_no_symlinks(source_dir)?;
+        let manifest_path = source_dir.join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
+        let manifest: PluginManifest = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid manifest.json: {e}"))?;
+        let id = validate_plugin_id(&manifest.id)?;
+
+        let dest = self.plugins_dir.join(&id);
+        let src_canon = fs::canonicalize(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+        if dest.exists() {
+            let dst_canon = fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+            if src_canon == dst_canon {
+                return Err("cannot import a plugin directory onto itself".to_string());
+            }
+            fs::remove_dir_all(&dest)
+                .map_err(|e| format!("failed to replace existing plugin `{id}`: {e}"))?;
+        }
+        copy_dir_recursive(source_dir, &dest)?;
+
+        let _ = self.reload_all().await;
+        self.records
+            .read()
+            .ok()
+            .and_then(|g| g.get(&id).cloned())
+            .ok_or_else(|| format!("imported plugin `{id}` did not load"))
+    }
+
+    pub async fn delete_plugin(&self, id: &str) -> Result<Vec<String>, String> {
+        let id = validate_plugin_id(id)?;
+        let is_external = self
+            .records
+            .read()
+            .map(|g| g.contains_key(&id))
+            .unwrap_or(false);
+        if !is_external {
+            return Err(format!(
+                "cannot delete `{id}`: built-in core plugin or not found"
+            ));
+        }
+
+        let removed = self.registry.unregister_plugin_all_scopes(&id)?;
+        let dir = self.plugins_dir.join(&id);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| format!("failed to remove plugin directory `{}`: {e}", dir.display()))?;
+        }
+        if let Ok(mut guard) = self.persisted.write() {
+            guard.plugins.remove(&id);
+            let _ = save_state_file(&self.state_file, &guard);
+        }
+        if let Ok(mut guard) = self.records.write() {
+            guard.remove(&id);
+        }
+        Ok(removed)
+    }
+}
+
+fn builtin_metadata(plugin_id: &str) -> (&'static str, &'static str) {
+    match plugin_id {
+        "core.coding" => (
+            "Core File & Shell",
+            "Built-in read, write, edit, bash, and background task tools.",
+        ),
+        "core.p2p" => (
+            "Core Iroh P2P",
+            "Built-in peer discovery and cross-device tool routing.",
+        ),
+        "core.memory" => (
+            "Core Memory & Experience",
+            "Built-in memory layers, experience timeline, and compact expansion tools.",
+        ),
+        "core.meta" => (
+            "Core Meta Discovery",
+            "Built-in on-demand tool documentation (`get-tool-docs`) and cluster plugin discovery.",
+        ),
+        _ => ("Built-in Plugin", "Built-in node capability plugin."),
+    }
+}
+
+fn error_record(id: &str, err: String) -> PluginRecord {
+    PluginRecord {
+        id: id.to_string(),
+        name: id.to_string(),
+        version: "0.0.0".to_string(),
+        description: String::new(),
+        author: None,
+        scope: PluginScope::Node,
+        kind: PluginKind::Js,
+        builtin: false,
+        enabled: true,
+        status: PluginStatus::Error,
+        error: Some(err),
+        character_scope: None,
+        settings: Value::Object(serde_json::Map::new()),
+        capabilities: Vec::new(),
+    }
+}
+
+fn load_state_file(path: &Path) -> PluginsStateFile {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PluginsStateFile>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_state_file(path: &Path, state: &PluginsStateFile) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("failed to serialize plugins.json: {e}"))?;
+    fs::write(path, body).map_err(|e| format!("failed to write plugins.json: {e}"))
+}

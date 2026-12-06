@@ -15,6 +15,7 @@ interface LeftSidebarProps {
   syncStatus: BackupSyncStatus | null;
   nodeOnline: boolean;
   onOpenBackup: () => void;
+  onOpenPlugins: () => void;
   activePlugin: UiPluginDefinition | null;
   pluginCtx: UiPluginContext;
 }
@@ -29,6 +30,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   syncStatus,
   nodeOnline,
   onOpenBackup,
+  onOpenPlugins,
   activePlugin,
   pluginCtx,
 }) => {
@@ -171,6 +173,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             )}
           </button>
         </div>
+
+        {/* Plugin Manager trigger */}
+        <button
+          onClick={onOpenPlugins}
+          className="w-full px-2 py-1.5 rounded border border-[var(--border)] hover:border-[var(--accent-border)] bg-[var(--surface)] text-left flex items-center justify-between gap-2 cursor-pointer transition-colors"
+        >
+          <span className="text-[11px] truncate text-[var(--fg)]">Plugins</span>
+          <span className="text-[10px] font-mono text-[var(--fg-muted)]">global / nodes</span>
+        </button>
 
         {/* Network & Backup trigger */}
         <button

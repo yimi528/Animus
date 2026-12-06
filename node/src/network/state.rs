@@ -11,9 +11,9 @@ use crate::core::{CoreState, SyncChannel};
 use crate::network::p2p::{P2pNode, PeerStore};
 use crate::runtime::{
     BackgroundCoordinator, CharacterConfig, CharacterRuntime, ConflictFixEngine, DreamOutcome,
-    DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt, PluginRegistry,
-    ResponsesClient, RuntimeStreamEvent, StreamUploadOutcome, TaskCompletionNotice,
-    register_memory_tools,
+    DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt, PluginManager,
+    PluginRegistry, ResponsesClient, RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome,
+    TaskCompletionNotice, register_memory_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -44,6 +44,7 @@ pub struct ApiState {
     pub paths: DataPaths,
     pub store: StoreHandle,
     pub plugins: PluginRegistry,
+    pub plugin_manager: PluginManager,
     pub config: Arc<RwLock<NodeConfig>>,
     pub peers: PeerStore,
     pub p2p: Option<P2pNode>,
@@ -69,6 +70,13 @@ impl ApiState {
     ) -> Self {
         let peers = PeerStore::load_or_empty(paths.root().join("peers.json"))
             .expect("load or initialize peers.json");
+        let guardrails = SecurityGuardrails::default_for_data_dir(
+            Some(paths.root()),
+            &config.bash.extra_denied_paths,
+            None,
+            config.bash.sandbox_enabled,
+        );
+        let plugin_manager = PluginManager::new(paths.root(), plugins.clone(), guardrails);
         let config = Arc::new(RwLock::new(config));
         let coordinator = BackgroundCoordinator::new(paths.clone(), store.clone(), Arc::clone(&config));
         let (events_tx, _) = broadcast::channel(256);
@@ -76,6 +84,7 @@ impl ApiState {
             paths,
             store,
             plugins,
+            plugin_manager,
             config,
             peers,
             p2p: None,

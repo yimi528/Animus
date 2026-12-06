@@ -1,0 +1,267 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use iroh::{EndpointAddr, EndpointId};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::runtime::{PluginPatch, PluginRecord, PluginScope, PluginVisibility};
+
+use super::p2p::{RpcRequest, RpcResponse};
+use super::state::ApiState;
+
+pub fn router() -> Router<ApiState> {
+    Router::new()
+        .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/plugins/reload", post(reload_plugins))
+        .route("/api/v1/plugins/import", post(import_plugin))
+        .route(
+            "/api/v1/plugins/{plugin_id}",
+            patch(patch_plugin).delete(delete_or_unregister_plugin),
+        )
+}
+
+async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
+    let local_device_id = state.config_snapshot().device_id;
+    let local_plugins = state.plugin_manager.list_plugins();
+
+    let global: Vec<&PluginRecord> = local_plugins
+        .iter()
+        .filter(|p| p.scope == PluginScope::Global)
+        .collect();
+
+    let mut nodes: Vec<Value> = vec![json!({
+        "device_id": local_device_id,
+        "label": local_device_id,
+        "is_self": true,
+        "online": true,
+        "plugins": local_plugins,
+    })];
+
+    if let Some(p2p) = &state.p2p {
+        for peer in p2p.peers().list_peers() {
+            let target = peer.endpoint_addr.clone().or_else(|| {
+                peer.peer_id
+                    .parse::<EndpointId>()
+                    .ok()
+                    .map(EndpointAddr::from)
+            });
+            let Some(addr) = target else {
+                nodes.push(json!({
+                    "device_id": peer.label,
+                    "label": peer.label,
+                    "peer_id": peer.peer_id,
+                    "is_self": false,
+                    "online": false,
+                    "plugins": [],
+                }));
+                continue;
+            };
+
+            let resp = tokio::time::timeout(
+                Duration::from_secs(3),
+                p2p.call_peer(addr, RpcRequest::GetCapabilities),
+            )
+            .await;
+
+            match resp {
+                Ok(Ok(RpcResponse::Capabilities {
+                    device_id,
+                    plugins,
+                    ..
+                })) => {
+                    let mapped: Vec<Value> = plugins
+                        .into_iter()
+                        .map(|p| {
+                            let scope = match p.visibility {
+                                PluginVisibility::Global => "global",
+                                PluginVisibility::Node => "node",
+                            };
+                            json!({
+                                "id": p.plugin_id,
+                                "name": p.plugin_id,
+                                "version": "",
+                                "description": "",
+                                "scope": scope,
+                                "kind": if p.plugin_id.starts_with("core.") { "builtin" } else { "js" },
+                                "builtin": p.plugin_id.starts_with("core."),
+                                "enabled": true,
+                                "status": "loaded",
+                                "character_scope": p.character_scope,
+                                "capabilities": p.capabilities,
+                            })
+                        })
+                        .collect();
+                    nodes.push(json!({
+                        "device_id": device_id,
+                        "label": peer.label,
+                        "peer_id": peer.peer_id,
+                        "is_self": false,
+                        "online": true,
+                        "plugins": mapped,
+                    }));
+                }
+                _ => {
+                    nodes.push(json!({
+                        "device_id": peer.label,
+                        "label": peer.label,
+                        "peer_id": peer.peer_id,
+                        "is_self": false,
+                        "online": false,
+                        "plugins": [],
+                    }));
+                }
+            }
+        }
+    }
+
+    Json(json!({
+        "plugins_dir": state.plugin_manager.plugins_dir().display().to_string(),
+        "global": global,
+        "nodes": nodes,
+    }))
+}
+
+async fn reload_plugins(State(state): State<ApiState>) -> Json<Value> {
+    let summary = state.plugin_manager.reload_all().await;
+    state.evict_all_runtimes();
+    let has_global = state
+        .plugin_manager
+        .list_plugins()
+        .iter()
+        .any(|p| !p.builtin && p.scope == PluginScope::Global);
+    let cloud_sync_triggered = trigger_global_sync_if_needed(&state, has_global).await;
+    Json(json!({
+        "summary": summary,
+        "cloud_sync_triggered": cloud_sync_triggered,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportPluginBody {
+    source_dir: PathBuf,
+}
+
+async fn import_plugin(
+    State(state): State<ApiState>,
+    Json(body): Json<ImportPluginBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let record = state
+        .plugin_manager
+        .import_plugin_dir(&body.source_dir)
+        .await
+        .map_err(bad_request)?;
+    state.evict_all_runtimes();
+    let cloud_sync_triggered =
+        trigger_global_sync_if_needed(&state, record.scope == PluginScope::Global).await;
+    Ok(Json(json!({
+        "plugin": record,
+        "cloud_sync_triggered": cloud_sync_triggered,
+    })))
+}
+
+async fn patch_plugin(
+    State(state): State<ApiState>,
+    Path(plugin_id): Path<String>,
+    Json(patch): Json<PluginPatch>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let record = state
+        .plugin_manager
+        .patch_plugin(&plugin_id, patch)
+        .await
+        .map_err(bad_request)?;
+    state.evict_all_runtimes();
+    let cloud_sync_triggered =
+        trigger_global_sync_if_needed(&state, record.scope == PluginScope::Global).await;
+    Ok(Json(json!({
+        "plugin": record,
+        "cloud_sync_triggered": cloud_sync_triggered,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteScopeQuery {
+    character_id: Option<String>,
+}
+
+async fn delete_or_unregister_plugin(
+    State(state): State<ApiState>,
+    Path(plugin_id): Path<String>,
+    Query(query): Query<DeleteScopeQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Check if this is a managed disk plugin first.
+    let existing = state
+        .plugin_manager
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.id == plugin_id);
+
+    if let Some(rec) = existing {
+        if rec.builtin {
+            return Err(bad_request(format!(
+                "cannot delete built-in core plugin `{plugin_id}`"
+            )));
+        }
+        let is_global = rec.scope == PluginScope::Global;
+        let removed = state
+            .plugin_manager
+            .delete_plugin(&plugin_id)
+            .await
+            .map_err(bad_request)?;
+        state.evict_all_runtimes();
+        let cloud_sync_triggered = trigger_global_sync_if_needed(&state, is_global).await;
+        return Ok(Json(json!({
+            "plugin_id": plugin_id,
+            "removed_tools": removed,
+            "cloud_sync_triggered": cloud_sync_triggered,
+        })));
+    }
+
+    // Fallback for in-memory hot-registered plugins (backwards compatible).
+    let removed = state
+        .plugins
+        .unregister_plugin(&plugin_id, query.character_id)
+        .map_err(internal_err)?;
+    Ok(Json(json!({
+        "plugin_id": plugin_id,
+        "removed_tools": removed,
+        "cloud_sync_triggered": false,
+    })))
+}
+
+/// Global (`scope == "global"`) plugin mutations immediately notify the priority
+/// sync channel and attempt an immediate Cloudflare sync when configured so
+/// cluster-wide global plugin consistency is never stale.
+async fn trigger_global_sync_if_needed(state: &ApiState, is_global: bool) -> bool {
+    if !is_global {
+        return false;
+    }
+    state.coordinator.notify_priority_change();
+    let has_cloud = state
+        .config_snapshot()
+        .cloud
+        .sync_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    if has_cloud {
+        let _ = state.sync_priority_and_fix_once().await;
+        true
+    } else {
+        false
+    }
+}
+
+fn bad_request(msg: String) -> (StatusCode, Json<Value>) {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+}
+
+fn internal_err(msg: String) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": msg })),
+    )
+}

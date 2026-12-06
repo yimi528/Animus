@@ -2,7 +2,10 @@ use std::net::SocketAddr;
 
 use std::sync::Arc;
 
-use animus_node::network::{ApiState, P2pNode, PeerStore, attach_p2p_routing, build_api_router};
+use animus_node::network::{
+    ApiState, P2pNode, PeerStore, attach_p2p_routing, build_api_router,
+    register_plugin_discover_tool,
+};
 use animus_node::runtime::{
     BashCommandGuard, GuardDecision, LlmBashGuard, LlmProvider, NodeConfig, PluginRegistry,
     ResponsesClient, RiskMatch, SecurityGuardrails, register_coding_tools_with_guardrails,
@@ -38,6 +41,8 @@ async fn main() {
     plugins
         .register_tool_docs_capability()
         .expect("register get-tool-docs");
+    register_plugin_discover_tool(&plugins, &config.device_id)
+        .expect("register plugins.discover");
     let (completion_tx, completion_rx) = tokio::sync::mpsc::channel(64);
     let guardrails = SecurityGuardrails::default_for_data_dir(
         Some(paths.root()),
@@ -141,6 +146,15 @@ async fn main() {
         Err(err) => {
             eprintln!("warning: iroh p2p failed to start (continuing offline): {err}");
         }
+    }
+
+    // Load external disk-backed plugins (`js`, `command`, `mcp`) on startup.
+    let plugin_summary = state.plugin_manager.reload_all().await;
+    if !plugin_summary.loaded.is_empty() || !plugin_summary.errors.is_empty() {
+        println!(
+            "plugins loaded: {:?}, errors: {:?}",
+            plugin_summary.loaded, plugin_summary.errors
+        );
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

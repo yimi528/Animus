@@ -1,6 +1,6 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get};
+use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,7 +13,6 @@ pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/api/v1/config", get(get_config).patch(patch_config))
         .route("/api/v1/tools", get(list_tools))
-        .route("/api/v1/plugins/{plugin_id}", delete(unregister_plugin))
 }
 
 async fn get_config(State(state): State<ApiState>) -> Json<PublicNodeConfig> {
@@ -60,21 +59,6 @@ async fn list_tools(
         })
         .collect();
     Json(json!({ "tools": specs }))
-}
-
-async fn unregister_plugin(
-    State(state): State<ApiState>,
-    Path(plugin_id): Path<String>,
-    Query(query): Query<ScopeQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let removed = state
-        .plugins
-        .unregister_plugin(&plugin_id, query.character_id)
-        .map_err(internal_err)?;
-    Ok(Json(json!({
-        "plugin_id": plugin_id,
-        "removed_tools": removed,
-    })))
 }
 
 fn internal_err(msg: String) -> (StatusCode, Json<Value>) {

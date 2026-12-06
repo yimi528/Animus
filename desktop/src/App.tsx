@@ -11,11 +11,14 @@ import {
   type NodeConfigPatch,
   type PeerRecord,
   type PeerScope,
+  type PluginPatch,
+  type PluginsOverviewResponse,
   type PublicNodeConfig,
 } from "@animus/client";
 import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
+import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { RightInspector } from "./components/RightInspector";
@@ -122,6 +125,28 @@ export const App: React.FC = () => {
   }, []);
   const [activityModalOpen, setActivityModalOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [pluginModalOpen, setPluginModalOpen] = useState(false);
+  const [pluginsOverview, setPluginsOverview] = useState<PluginsOverviewResponse | null>(null);
+  const [pluginsLoading, setPluginsLoading] = useState(false);
+  const [pluginsError, setPluginsError] = useState<string | null>(null);
+
+  const refreshPlugins = useCallback(async () => {
+    setPluginsLoading(true);
+    setPluginsError(null);
+    try {
+      const data = await client.listPlugins();
+      setPluginsOverview(data);
+    } catch (err) {
+      setPluginsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPluginsLoading(false);
+    }
+  }, [client]);
+
+  const handleOpenPlugins = useCallback(() => {
+    setPluginModalOpen(true);
+    void refreshPlugins();
+  }, [refreshPlugins]);
 
   const selectedChar = useMemo(
     () => characters.find((c) => c.character_id === selectedCharId) ?? null,
@@ -460,6 +485,7 @@ export const App: React.FC = () => {
     },
     onOpenActivitySpace: () => setActivityModalOpen(true),
     onOpenBackup: () => setBackupModalOpen(true),
+    onOpenPlugins: handleOpenPlugins,
     uiPlugins,
     onImportUiPlugin: async () => {
       await runWithErrorSurface(async () => {
@@ -501,6 +527,7 @@ export const App: React.FC = () => {
             syncStatus={syncStatus}
             nodeOnline={nodeOnline}
             onOpenBackup={() => setBackupModalOpen(true)}
+            onOpenPlugins={handleOpenPlugins}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />
@@ -597,6 +624,65 @@ export const App: React.FC = () => {
               await refreshGlobal();
             });
           }}
+        />
+      )}
+
+      {pluginModalOpen && (
+        <PluginManagerModal
+          overview={pluginsOverview}
+          loading={pluginsLoading}
+          error={pluginsError}
+          appearance={appearance}
+          uiPlugins={uiPlugins}
+          onClose={() => setPluginModalOpen(false)}
+          onRefresh={refreshPlugins}
+          onReload={async () => {
+            setPluginsLoading(true);
+            setPluginsError(null);
+            try {
+              await client.reloadPlugins();
+              await refreshPlugins();
+            } catch (err) {
+              setPluginsError(err instanceof Error ? err.message : String(err));
+              setPluginsLoading(false);
+            }
+          }}
+          onImportCapabilityPlugin={async () => {
+            setPluginsError(null);
+            try {
+              const folder = window.animusDesktop?.pickFolder
+                ? await window.animusDesktop.pickFolder()
+                : window.prompt("Plugin folder path (containing manifest.json):");
+              if (!folder) return;
+              setPluginsLoading(true);
+              await client.importPlugin(folder);
+              await refreshPlugins();
+            } catch (err) {
+              setPluginsError(err instanceof Error ? err.message : String(err));
+              setPluginsLoading(false);
+            }
+          }}
+          onPatchPlugin={async (id: string, patch: PluginPatch) => {
+            setPluginsError(null);
+            try {
+              await client.patchPlugin(id, patch);
+              await refreshPlugins();
+            } catch (err) {
+              setPluginsError(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onDeletePlugin={async (id: string) => {
+            setPluginsError(null);
+            try {
+              await client.deletePlugin(id);
+              await refreshPlugins();
+            } catch (err) {
+              setPluginsError(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onChangeAppearance={setAppearance}
+          onImportUiPlugin={shellProps.onImportUiPlugin}
+          onRemoveUiPlugin={shellProps.onRemoveUiPlugin}
         />
       )}
     </div>
