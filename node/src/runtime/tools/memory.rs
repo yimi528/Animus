@@ -10,7 +10,7 @@ use crate::core::{
 };
 use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
-use crate::storage::StoreHandle;
+use crate::storage::{CloudSyncClient, StoreHandle};
 
 pub const CORE_MEMORY_PLUGIN_ID: &str = "core.memory";
 
@@ -23,6 +23,7 @@ pub fn register_memory_tools(
     device_id: impl Into<String>,
     store: StoreHandle,
     peer: Option<P2pNode>,
+    cloud: Option<CloudSyncClient>,
 ) -> Result<(), String> {
     let character_id = character_id.into();
     let ctx = MemoryToolContext {
@@ -32,7 +33,7 @@ pub fn register_memory_tools(
     };
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
         Arc::new(ExperienceListTool(ctx.clone())),
-        Arc::new(ExperienceOpenTool(ctx.clone(), peer)),
+        Arc::new(ExperienceOpenTool(ctx.clone(), peer, cloud)),
         Arc::new(ExperienceExpandCompactTool(ctx.clone())),
         Arc::new(ExperienceCreateTool(ctx.clone())),
         Arc::new(ExperienceUpdateTool(ctx.clone())),
@@ -155,20 +156,21 @@ impl HostCapability for ExperienceListTool {
     }
 }
 
-struct ExperienceOpenTool(MemoryToolContext, Option<P2pNode>);
+struct ExperienceOpenTool(MemoryToolContext, Option<P2pNode>, Option<CloudSyncClient>);
 
 impl HostCapability for ExperienceOpenTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.open".into(),
             signature: "{ experience_id: string, source_peer?: string, offset?: number, limit?: number } -> { experience_id, total, events }".into(),
-            description: "Read events for an experience.".into(),
+            description: "Read events for an experience (local cache -> cloud D1 -> Iroh peer tail).".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         let peer = self.1.clone();
+        let cloud = self.2.clone();
         Box::pin(async move {
             let exp_id_str = args
                 .get("experience_id")
@@ -191,12 +193,36 @@ impl HostCapability for ExperienceOpenTool {
                 .await
                 .map_err(|e| format!("failed to load stream: {e}"))?;
 
+            // Tier 2: on-demand pull from Cloudflare D1 when local cache is empty.
+            let mut pulled_from_cloud = false;
+            if stream.is_empty()
+                && let Some(client) = &cloud
+                && let Ok(pulled) = client
+                    .pull_experience_stream(&ctx.store, &ctx.character_id, exp_id, 500)
+                    .await
+                && pulled > 0
+            {
+                pulled_from_cloud = true;
+                stream = ctx
+                    .store
+                    .load_experience_stream(&ctx.character_id, exp_id)
+                    .await
+                    .map_err(|e| format!("failed to reload cached stream: {e}"))?;
+            }
+
+            // Tier 3: optional Iroh direct pull for unsynced provisional tail from source peer.
             let mut provisional_ids = Vec::new();
             if let Some(source) = args.get("source_peer") {
                 let source = source.as_str().ok_or("source_peer must be a string")?;
                 let node = peer.as_ref().ok_or("P2P unavailable on this device")?;
-                let tail = node.pull_paired_tail(source, &ctx.character_id, exp_id,
-                    stream.last().map(|event| event.event_id)).await?;
+                let tail = node
+                    .pull_paired_tail(
+                        source,
+                        &ctx.character_id,
+                        exp_id,
+                        stream.last().map(|event| event.event_id),
+                    )
+                    .await?;
                 let mut seen: BTreeSet<_> = stream.iter().map(|event| event.event_id).collect();
                 for event in tail {
                     if seen.insert(event.event_id) {
@@ -215,6 +241,9 @@ impl HostCapability for ExperienceOpenTool {
                 "total": total,
                 "events": page,
             });
+            if pulled_from_cloud {
+                result["fetched_from_cloud"] = json!(true);
+            }
             if args.get("source_peer").is_some() {
                 result["provisional_event_ids"] = json!(provisional_ids);
             }

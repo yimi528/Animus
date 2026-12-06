@@ -57,6 +57,11 @@ struct SyncResponseWire {
     next_cursor: u64,
 }
 
+#[derive(Debug, Deserialize)]
+struct CloudExperienceStreamWire {
+    events: Vec<CloudEventRecordWire>,
+}
+
 #[derive(Debug, Serialize)]
 struct LeaseRequestWire<'a> {
     lease_key: &'a str,
@@ -299,6 +304,64 @@ impl CloudSyncClient {
             pulled_count,
             next_cursor,
         })
+    }
+
+    /// Pulls a single experience's authoritative `stream` events on demand from
+    /// Cloudflare D1 and caches them locally without advancing the global `stream` cursor.
+    pub async fn pull_experience_stream(
+        &self,
+        store: &StoreHandle,
+        character_id: &str,
+        experience_id: Uuid,
+        limit: usize,
+    ) -> Result<usize, String> {
+        let limit = limit.clamp(1, 1000);
+        let url = format!(
+            "{}/api/v1/characters/{}/experiences/{}/stream?limit={}",
+            self.base_url, character_id, experience_id, limit
+        );
+        let mut req = self.http.get(&url);
+        if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("cloud experience pull failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("cloud experience pull HTTP {status}: {body}"));
+        }
+
+        let wire: CloudExperienceStreamWire = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid cloud experience stream JSON: {e}"))?;
+        let pulled_count = wire.events.len();
+        if pulled_count == 0 {
+            return Ok(0);
+        }
+
+        let batch = SyncBatch {
+            channel: SyncChannel::Stream,
+            acked: Vec::new(),
+            rejected_event_ids: Vec::new(),
+            remote_events: wire
+                .events
+                .into_iter()
+                .map(|r| (r.cloud_seq, r.event))
+                .collect(),
+            // Never advance global stream cursor on a targeted single-experience pull.
+            new_cursor: None,
+        };
+        store
+            .apply_sync_batch(batch)
+            .await
+            .map_err(|e| format!("failed to cache pulled experience stream: {e}"))?;
+
+        Ok(pulled_count)
     }
 
     /// Attempts to acquire or renew a global exclusive task lease (e.g. Dreaming, Heartbeat).

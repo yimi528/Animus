@@ -8,9 +8,9 @@ use animus_node::core::{
 };
 use animus_node::runtime::{BoxFuture, ConflictFixEngine, LlmProvider, ModelRequest};
 use animus_node::storage::{CloudSyncClient, SqliteStore, StoreHandle};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -385,11 +385,63 @@ async fn cloud_lease_handler(
     }))
 }
 
+async fn cloud_pull_experience_handler(
+    State(state): State<TestCloudState>,
+    Path((character_id, experience_id)): Path<(String, String)>,
+) -> Json<serde_json::Value> {
+    let conn = state.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT cloud_seq, event_id, character_id, occurred_at, source_device_id, payload_json
+             FROM cloud_events
+             WHERE character_id = ?1 AND experience_id = ?2 AND channel = 'stream'
+             ORDER BY cloud_seq ASC
+             LIMIT 500",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map(params![character_id, experience_id], |r| {
+            let seq: i64 = r.get(0)?;
+            let ev_id: String = r.get(1)?;
+            let cid: String = r.get(2)?;
+            let occurred_at: i64 = r.get(3)?;
+            let source_device_id: String = r.get(4)?;
+            let payload_json: String = r.get(5)?;
+            Ok((seq as u64, ev_id, cid, occurred_at, source_device_id, payload_json))
+        })
+        .unwrap();
+
+    let mut events = Vec::new();
+    for row in rows {
+        let (seq, ev_id, cid, occurred_at, source_device_id, payload_json) = row.unwrap();
+        let payload: EventPayload = serde_json::from_str(&payload_json).unwrap();
+        events.push(CloudEvRec {
+            cloud_seq: seq,
+            event: EventEnvelope {
+                event_id: Uuid::parse_str(&ev_id).unwrap(),
+                character_id: cid,
+                occurred_at,
+                source_device_id,
+                payload,
+            },
+        });
+    }
+
+    Json(serde_json::json!({
+        "experience_id": experience_id,
+        "events": events,
+    }))
+}
+
 async fn spawn_test_cloud() -> (String, TestCloudState) {
     let state = TestCloudState::new();
     let app = Router::new()
         .route("/api/v1/sync", post(cloud_sync_handler))
         .route("/api/v1/leases/acquire", post(cloud_lease_handler))
+        .route(
+            "/api/v1/characters/{cid}/experiences/{exp_id}/stream",
+            get(cloud_pull_experience_handler),
+        )
         .with_state(state.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -781,4 +833,205 @@ async fn lease_watchdog_renews_while_healthy_and_cancels_when_lost() {
         .await
         .expect("watchdog must fire cancellation promptly when lease is lost");
     assert!(guard.is_cancelled());
+}
+
+#[tokio::test]
+async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_stream_cursor() {
+    use animus_node::runtime::{PluginRegistry, register_memory_tools};
+
+    let (base_url, _cloud) = spawn_test_cloud().await;
+    let client = loopback_sync_client(&base_url);
+
+    let mac_store = open_temp_store();
+    let pc_store = open_temp_store();
+
+    let exp_id = Uuid::now_v7();
+    mac_store
+        .append_local_batch(vec![
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                "cloudra",
+                1_700_000_000_000,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_id,
+                    title: Some("Archived Mac session".into()),
+                },
+            )
+            .unwrap(),
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                "cloudra",
+                1_700_000_001_000,
+                "mac",
+                EventPayload::InputRecorded {
+                    experience_id: exp_id,
+                    origin: InputOrigin::UserClient,
+                    content: "CLOUD_ARCHIVED_SECRET_LINE".into(),
+                },
+            )
+            .unwrap(),
+        ])
+        .await
+        .unwrap();
+
+    // Mac backs up both Priority & Stream to cloud D1.
+    client.sync_all(&mac_store, "mac", 100).await.unwrap();
+
+    // PC syncs Priority ONLY (gets directory, zero local stream events, stream cursor == 0).
+    client
+        .sync_channel(&pc_store, "pc", SyncChannel::Priority, 100)
+        .await
+        .unwrap();
+    assert_eq!(pc_store.get_cursor(SyncChannel::Stream).await.unwrap(), 0);
+    assert!(
+        pc_store
+            .load_experience_stream("cloudra", exp_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // PC opens the experience via `experience.open` -> Tier 2 pulls on demand from cloud D1!
+    let plugins_pc = PluginRegistry::new();
+    register_memory_tools(
+        &plugins_pc,
+        "cloudra",
+        "pc",
+        (*pc_store).clone(),
+        None,
+        Some(client),
+    )
+    .unwrap();
+
+    let opened = plugins_pc
+        .invoke(
+            "experience.open",
+            serde_json::json!({ "experience_id": exp_id }),
+            Some("cloudra".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["fetched_from_cloud"], serde_json::json!(true));
+    assert_eq!(opened["total"], serde_json::json!(1));
+    assert!(
+        opened["events"][0]["payload"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("CLOUD_ARCHIVED_SECRET_LINE")
+    );
+
+    // Cached locally now, AND global stream cursor must still be 0!
+    assert_eq!(
+        pc_store
+            .load_experience_stream("cloudra", exp_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(pc_store.get_cursor(SyncChannel::Stream).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
+    use animus_node::network::ApiState;
+    use animus_node::runtime::{CharacterConfig, NodeConfig, PluginRegistry};
+    use animus_node::storage::DataPaths;
+
+    let (base_url, _cloud) = spawn_test_cloud().await;
+    let loopback_http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let make_state = |device: &str, llm: Arc<dyn LlmProvider>| {
+        let dir = std::env::temp_dir().join(format!("animus-bg-{device}-{}", Uuid::now_v7()));
+        let paths = DataPaths::from_root(&dir);
+        paths.ensure_dirs().unwrap();
+        let mut cfg = NodeConfig::default_for_root(dir.clone());
+        cfg.device_id = device.into();
+        cfg.cloud.sync_url = Some(base_url.clone());
+        cfg.save_atomic(&paths.root().join("config.json")).unwrap();
+        let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+        let state = ApiState::new(paths, store, PluginRegistry::new(), cfg)
+            .with_cloud_http_client(loopback_http.clone())
+            .with_llm_override(llm);
+        state
+            .save_character(&CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "mock"))
+            .unwrap();
+        (dir, state)
+    };
+
+    let merger_llm: Arc<dyn LlmProvider> = Arc::new(MockMergerLlm {
+        merged_text: r#"{"user_recent":"Dreamed summary from VPS"}"#.into(),
+    });
+    let (dir_vps, vps_state) = make_state("vps", merger_llm.clone());
+    let (dir_mac, mac_state) = make_state("mac", merger_llm);
+
+    // 1. Seed a Stream event on both nodes so both would want to run Dreaming.
+    let exp_id = Uuid::now_v7();
+    let ev = EventEnvelope::new(
+        Uuid::now_v7(),
+        "cloudra",
+        1_700_000_050_000,
+        "vps",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "Need to remember this fact".into(),
+        },
+    )
+    .unwrap();
+    vps_state.store.append_local(ev.clone()).await.unwrap();
+    mac_state.store.append_local(ev).await.unwrap();
+
+    // VPS holds the dream lease while Mac tries to run scheduled dreaming -> Mac skips cleanly.
+    let vps_updated = vps_state.run_scheduled_dreaming_once().await.unwrap();
+    assert_eq!(vps_updated, 1);
+
+    // Hold lease explicitly for VPS to prove Mac skips when another device holds it.
+    let cloud_client = loopback_sync_client(&base_url);
+    let lease = cloud_client
+        .acquire_lease("dream:cloudra", "vps", 30_000)
+        .await
+        .unwrap();
+    assert!(lease.acquired);
+    let mac_updated = mac_state.run_scheduled_dreaming_once().await.unwrap();
+    assert_eq!(mac_updated, 0);
+
+    // 2. Create an offline UserRecent conflict: VPS pushes rev 0->1, Mac edits rev 0->1 offline,
+    //    then Mac calls `sync_priority_and_fix_once` -> automatically merges and pushes rev 2!
+    vps_state.sync_priority_and_fix_once().await.unwrap();
+    mac_state
+        .store
+        .append_local(
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                "cloudra",
+                1_700_000_060_000,
+                "mac",
+                EventPayload::MemoryUpdated {
+                    layer: MemoryLayer::UserRecent,
+                    content: "Mac offline conflicting edit".into(),
+                    base_revision: 0,
+                    source: MemoryUpdateSource::AgentTool,
+                    digested_event_ids: vec![],
+                    resolves_conflict_id: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let resolved = mac_state.sync_priority_and_fix_once().await.unwrap();
+    assert_eq!(resolved, 1);
+
+    let mac_folded = CoreState::fold(
+        "cloudra",
+        &mac_state.store.load_for_fold("cloudra").await.unwrap(),
+    );
+    assert!(mac_folded.open_conflicts.is_empty());
+    assert_eq!(mac_folded.memory(MemoryLayer::UserRecent).revision, 2);
+
+    let _ = std::fs::remove_dir_all(dir_vps);
+    let _ = std::fs::remove_dir_all(dir_mac);
 }

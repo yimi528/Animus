@@ -188,7 +188,7 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
 
     // Register memory tools and expand C2 directly & cumulatively inside QuickJS.
     let plugins = PluginRegistry::new();
-    register_memory_tools(&plugins, "cloudra", "mac", store.clone(), None).unwrap();
+    register_memory_tools(&plugins, "cloudra", "mac", store.clone(), None, None).unwrap();
     let sandbox = JsSandbox::new(SandboxConfig::default());
 
     let script = format!(

@@ -2,15 +2,18 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 
+use crate::core::{CoreState, SyncChannel};
 use crate::network::p2p::{P2pNode, PeerStore};
 use crate::runtime::{
-    BackgroundCoordinator, CharacterConfig, CharacterRuntime, JsSandbox, LlmProvider, NodeConfig,
-    PendingMeteredPrompt, PluginRegistry, ResponsesClient, RuntimeStreamEvent,
-    TaskCompletionNotice, register_memory_tools,
+    BackgroundCoordinator, CharacterConfig, CharacterRuntime, ConflictFixEngine, DreamOutcome,
+    DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt, PluginRegistry,
+    ResponsesClient, RuntimeStreamEvent, StreamUploadOutcome, TaskCompletionNotice,
+    register_memory_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -185,6 +188,199 @@ impl ApiState {
         })
     }
 
+    /// Runs one Priority sync round and automatically resolves any open memory
+    /// conflicts via isolated `ConflictFixEngine`, evicting affected cached runtimes
+    /// and pushing the atomic resolution back to the cloud ledger.
+    pub async fn sync_priority_and_fix_once(&self) -> Result<usize, String> {
+        let Some((_acked, rejected, pulled)) = self.coordinator.sync_priority_once().await? else {
+            return Ok(0);
+        };
+        if rejected == 0 && pulled == 0 {
+            return Ok(0);
+        }
+
+        let characters = self.list_characters()?;
+        let device_id = self.config_snapshot().device_id;
+        let llm = self.current_llm();
+        let mut total_resolved = 0usize;
+
+        for ch in characters {
+            let outcome = ConflictFixEngine::resolve_open_conflicts(
+                &ch.character_id,
+                &device_id,
+                &ch.model,
+                &self.store,
+                &llm,
+            )
+            .await?;
+            if !outcome.resolved_conflict_ids.is_empty() {
+                total_resolved += outcome.resolved_conflict_ids.len();
+                self.evict_runtime(&ch.character_id);
+            }
+        }
+
+        if total_resolved > 0 {
+            let _ = self.coordinator.sync_priority_once().await?;
+        }
+        Ok(total_resolved)
+    }
+
+    /// Runs incremental Dreaming for all characters that have undigested Stream
+    /// events. When cloud sync is configured, acquires a global exclusive
+    /// `LeaseGuard` (`dream:<character_id>`) so only one online device runs Dreaming.
+    pub async fn run_scheduled_dreaming_once(&self) -> Result<usize, String> {
+        let characters = self.list_characters()?;
+        let device_id = self.config_snapshot().device_id;
+        let llm = self.current_llm();
+        let cloud_client = self.coordinator.cloud_client();
+        let mut updated_characters = 0usize;
+
+        for ch in characters {
+            // Fast local idle check: skip without touching cloud leases if nothing new.
+            let events = self
+                .store
+                .load_for_fold(&ch.character_id)
+                .await
+                .map_err(|e| format!("dream pre-check load failed: {e}"))?;
+            let folded = CoreState::fold(&ch.character_id, &events);
+            let digested = folded.all_digested_event_ids();
+            let has_undigested = events.iter().any(|ev| {
+                ev.payload.sync_channel() == SyncChannel::Stream
+                    && !digested.contains(&ev.event_id)
+            });
+            if !has_undigested {
+                continue;
+            }
+
+            let outcome = if let Some(client) = &cloud_client {
+                let lease_key = format!("dream:{}", ch.character_id);
+                let Some(mut guard) = client
+                    .acquire_lease_with_watchdog(
+                        lease_key,
+                        &device_id,
+                        Duration::from_secs(60),
+                        Duration::from_secs(15),
+                    )
+                    .await?
+                else {
+                    // Another device (e.g. always-on VPS) holds the lease right now.
+                    continue;
+                };
+
+                tokio::select! {
+                    _ = guard.cancelled() => {
+                        // Watchdog detected lease loss; abort Dreaming cleanly.
+                        continue;
+                    }
+                    res = DreamingEngine::run_once(
+                        &ch.character_id,
+                        &device_id,
+                        &ch.model,
+                        &self.store,
+                        &llm,
+                    ) => res?,
+                }
+            } else {
+                DreamingEngine::run_once(
+                    &ch.character_id,
+                    &device_id,
+                    &ch.model,
+                    &self.store,
+                    &llm,
+                )
+                .await?
+            };
+
+            if matches!(outcome, DreamOutcome::Updated { .. }) {
+                updated_characters += 1;
+                self.evict_runtime(&ch.character_id);
+                self.coordinator.notify_priority_change();
+            }
+        }
+
+        Ok(updated_characters)
+    }
+
+    /// Spawns all long-running node background services:
+    /// 1. Priority sync + automatic isolated conflict Fix loop.
+    /// 2. 24h rolling local backup + metered cloud Stream upload watchdog.
+    /// 3. Periodic lease-guarded Dreaming loop (every 60 minutes).
+    pub fn spawn_background_services(&self, shutdown: watch::Receiver<bool>) {
+        // Loop 1: Priority real-time sync + automatic conflict Fix.
+        let prio_state = self.clone();
+        let mut prio_shutdown = shutdown.clone();
+        let prio_notify = self.coordinator.priority_notifier();
+        tokio::spawn(async move {
+            let mut backoff_secs = 5u64;
+            loop {
+                tokio::select! {
+                    _ = prio_shutdown.changed() => {
+                        if *prio_shutdown.borrow() { break; }
+                    }
+                    _ = prio_notify.notified() => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
+                if *prio_shutdown.borrow() {
+                    break;
+                }
+                match prio_state.sync_priority_and_fix_once().await {
+                    Ok(_) => backoff_secs = 5,
+                    Err(_) => {
+                        tokio::select! {
+                            _ = prio_shutdown.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = (backoff_secs * 2).min(300);
+                    }
+                }
+            }
+        });
+
+        // Loop 2: 24h auto-backup watchdog (pushes metered prompt over SSE if confirmation needed).
+        let bk_state = self.clone();
+        let mut bk_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = bk_shutdown.changed() => {
+                        if *bk_shutdown.borrow() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {}
+                }
+                if *bk_shutdown.borrow() {
+                    break;
+                }
+                if bk_state.coordinator.is_full_backup_due()
+                    && let Ok(out) = bk_state.coordinator.run_full_backup(false, false).await
+                    && let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } =
+                        out.stream_upload
+                {
+                    bk_state.publish_event(ServerPushEvent::MeteredPromptPending { prompt });
+                }
+            }
+        });
+
+        // Loop 3: Periodic lease-guarded Dreaming (every 60 minutes).
+        let dream_state = self.clone();
+        let mut dream_shutdown = shutdown;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = dream_shutdown.changed() => {
+                        if *dream_shutdown.borrow() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(60 * 60)) => {}
+                }
+                if *dream_shutdown.borrow() {
+                    break;
+                }
+                let _ = dream_state.run_scheduled_dreaming_once().await;
+            }
+        });
+    }
+
     pub fn config_file_path(&self) -> PathBuf {
         self.paths.root().join("config.json")
     }
@@ -262,6 +458,7 @@ impl ApiState {
             &node_cfg.device_id,
             self.store.clone(),
             self.p2p.clone(),
+            self.coordinator.cloud_client(),
         )?;
 
         CharacterRuntime::load(

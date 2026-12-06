@@ -1,4 +1,4 @@
-import { handleAcquireLease, handleSync } from "./ledger.js";
+import { handleAcquireLease, handlePullExperienceStream, handleSync } from "./ledger.js";
 import type { LeaseRequest, SyncRequest } from "./types.js";
 
 export interface Env {
@@ -47,6 +47,30 @@ export default {
       const body = (await request.json()) as LeaseRequest;
       const res = await handleAcquireLease(env.DB, body);
       return Response.json(res);
+    }
+
+    // GET /api/v1/characters/<character_id>/experiences/<experience_id>/stream
+    if (request.method === "GET") {
+      const segs = url.pathname.split("/").filter(Boolean);
+      if (
+        segs.length === 7 &&
+        segs[0] === "api" &&
+        segs[1] === "v1" &&
+        segs[2] === "characters" &&
+        segs[4] === "experiences" &&
+        segs[6] === "stream"
+      ) {
+        const rawCid = segs[3];
+        const rawExpId = segs[5];
+        if (rawCid && rawExpId) {
+          const characterId = decodeURIComponent(rawCid);
+          const experienceId = decodeURIComponent(rawExpId);
+          const limitParam = Number(url.searchParams.get("limit") ?? "500");
+          const limit = Number.isFinite(limitParam) ? limitParam : 500;
+          const res = await handlePullExperienceStream(env.DB, characterId, experienceId, limit);
+          return Response.json(res);
+        }
+      }
     }
 
     return Response.json({ error: "not_found" }, { status: 404 });

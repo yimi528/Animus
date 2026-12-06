@@ -298,3 +298,46 @@ export async function handleAcquireLease(
     expires_at: exp,
   };
 }
+
+/**
+ * On-demand pull of a single experience's authoritative `stream` events from D1.
+ * Used by `experience.open` when the local cache does not yet hold that experience.
+ */
+export async function handlePullExperienceStream(
+  db: D1Database,
+  characterId: string,
+  experienceId: string,
+  limitRaw?: number,
+): Promise<{ experience_id: string; events: CloudEventRecord[] }> {
+  const limit = Math.min(Math.max(limitRaw ?? 500, 1), 1000);
+  const pulled = await db
+    .prepare(
+      `SELECT cloud_seq, event_id, character_id, occurred_at, source_device_id, payload_json
+       FROM cloud_events
+       WHERE character_id = ?1 AND experience_id = ?2 AND channel = 'stream'
+       ORDER BY cloud_seq ASC
+       LIMIT ?3`,
+    )
+    .bind(characterId, experienceId, limit)
+    .all<{
+      cloud_seq: number;
+      event_id: string;
+      character_id: string;
+      occurred_at: number;
+      source_device_id: string;
+      payload_json: string;
+    }>();
+
+  const events: CloudEventRecord[] = (pulled.results ?? []).map((row) => ({
+    cloud_seq: row.cloud_seq,
+    event: {
+      event_id: row.event_id,
+      character_id: row.character_id,
+      occurred_at: row.occurred_at,
+      source_device_id: row.source_device_id,
+      payload: JSON.parse(row.payload_json) as EventEnvelope["payload"],
+    },
+  }));
+
+  return { experience_id: experienceId, events };
+}

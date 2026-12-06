@@ -295,8 +295,8 @@ async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
     plugins.register_tool_docs_capability().unwrap();
 
     // Register `core.memory` for TWO distinct characters into the SAME shared PluginRegistry.
-    animus_node::runtime::register_memory_tools(&plugins, "cloudra", "mac", store.clone(), None).unwrap();
-    animus_node::runtime::register_memory_tools(&plugins, "alice", "mac", store.clone(), None).unwrap();
+    animus_node::runtime::register_memory_tools(&plugins, "cloudra", "mac", store.clone(), None, None).unwrap();
+    animus_node::runtime::register_memory_tools(&plugins, "alice", "mac", store.clone(), None, None).unwrap();
 
     let sandbox = JsSandbox::new(SandboxConfig::default());
 

@@ -113,6 +113,23 @@ impl BackgroundCoordinator {
         self.priority_notify.notify_one();
     }
 
+    pub fn cloud_client(&self) -> Option<CloudSyncClient> {
+        let cfg = self.config.read().unwrap().clone();
+        self.build_cloud_client(&cfg)
+    }
+
+    pub fn priority_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.priority_notify)
+    }
+
+    pub fn is_full_backup_due(&self) -> bool {
+        let meta = load_backup_meta(&self.backup_meta_path());
+        match meta.last_full_backup_at_ms {
+            None => true,
+            Some(last) => now_ms().saturating_sub(last) >= BACKUP_INTERVAL_MS,
+        }
+    }
+
     pub async fn status(&self) -> Result<BackupSyncStatus, String> {
         let cfg = self.config.read().unwrap().clone();
         let meta = load_backup_meta(&self.backup_meta_path());

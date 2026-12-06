@@ -37,7 +37,7 @@ pub fn register_default_toolset(
 ) -> Result<BackgroundTaskManager, String> {
     registry.register_tool_docs_capability()?;
     let manager = register_coding_tools(registry, workspace_root, blobs_dir, completion_tx)?;
-    register_memory_tools(registry, character_id, device_id, store, None)?;
+    register_memory_tools(registry, character_id, device_id, store, None, None)?;
     Ok(manager)
 }
 

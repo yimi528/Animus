@@ -64,7 +64,7 @@ async fn main() {
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    state.coordinator.spawn_background_loops(shutdown_rx);
+    state.spawn_background_services(shutdown_rx);
     let _task_worker = state.spawn_task_completion_worker(completion_rx);
 
     let listener = TcpListener::bind(addr)
