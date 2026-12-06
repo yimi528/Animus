@@ -1,6 +1,7 @@
 //! Pi-inspired minimalist toolset (`read`, `write`, `edit`, `bash`) plus
 //! event-injected background task controls (`task.status`, `task.kill`).
 
+pub mod bash_guard;
 pub mod fs;
 pub mod guardrails;
 pub mod memory;
@@ -15,6 +16,10 @@ use tokio::sync::mpsc;
 use crate::runtime::plugin::{HostCapability, PluginRegistry};
 use crate::storage::StoreHandle;
 
+pub use bash_guard::{
+    APPROVE_TOOL_NAME, BashCommandGuard, DENY_TOOL_NAME, GuardDecision, GuardLlmResolver,
+    LlmBashGuard, RiskMatch, guard_tool_definitions, match_high_risk_command,
+};
 pub use fs::{EditTool, ReadTool, WriteTool};
 pub use guardrails::SecurityGuardrails;
 pub use memory::{CORE_MEMORY_PLUGIN_ID, register_memory_tools};

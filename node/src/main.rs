@@ -1,8 +1,11 @@
 use std::net::SocketAddr;
 
+use std::sync::Arc;
+
 use animus_node::network::{ApiState, P2pNode, PeerStore, attach_p2p_routing, build_api_router};
 use animus_node::runtime::{
-    NodeConfig, PluginRegistry, SecurityGuardrails, register_coding_tools_with_guardrails,
+    BashCommandGuard, GuardDecision, LlmBashGuard, LlmProvider, NodeConfig, PluginRegistry,
+    ResponsesClient, RiskMatch, SecurityGuardrails, register_coding_tools_with_guardrails,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use tokio::net::TcpListener;
@@ -42,7 +45,7 @@ async fn main() {
         Some(bound_addr.port()),
         config.bash.sandbox_enabled,
     );
-    register_coding_tools_with_guardrails(
+    let bash_manager = register_coding_tools_with_guardrails(
         &plugins,
         config.workspace_root.clone(),
         paths.blobs_dir.clone(),
@@ -56,6 +59,53 @@ async fn main() {
 
     // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
     let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
+    // Attach dynamic clean-context LLM guard for high-risk bash commands.
+    {
+        let state_for_guard = state.clone();
+        let store_for_guard = store.clone();
+        struct ConfigAwareBashGuard {
+            state: ApiState,
+            inner: LlmBashGuard,
+        }
+        impl BashCommandGuard for ConfigAwareBashGuard {
+            fn review<'a>(
+                &'a self,
+                command: &'a str,
+                cwd: &'a std::path::Path,
+                risks: &'a [RiskMatch],
+                character_id: Option<&'a str>,
+            ) -> animus_node::runtime::BoxFuture<'a, GuardDecision> {
+                if !self.state.config_snapshot().bash.guard_enabled {
+                    return Box::pin(async {
+                        GuardDecision::Approved {
+                            reason: "bash guard disabled by config".to_string(),
+                        }
+                    });
+                }
+                self.inner.review(command, cwd, risks, character_id)
+            }
+        }
+        let state_for_resolver = state_for_guard.clone();
+        let resolver = Arc::new(move || -> Option<(Arc<dyn LlmProvider>, String)> {
+            let cfg = state_for_resolver.config_snapshot();
+            if cfg.llm.api_key.trim().is_empty() {
+                return None;
+            }
+            let model = cfg
+                .bash
+                .guard_model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| cfg.llm.default_model.clone());
+            let client: Arc<dyn LlmProvider> =
+                Arc::new(ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key));
+            Some((client, model))
+        });
+        bash_manager.set_guard(Some(Arc::new(ConfigAwareBashGuard {
+            state: state_for_guard,
+            inner: LlmBashGuard::new(resolver, Some(store_for_guard)),
+        })));
+    }
     if std::env::var("ANIMUS_DISABLE_API_AUTH").as_deref() != Ok("1") {
         let token = std::env::var("ANIMUS_API_TOKEN")
             .ok()

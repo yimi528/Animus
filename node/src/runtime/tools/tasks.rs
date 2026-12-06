@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 
+use super::bash_guard::{BashCommandGuard, GuardDecision, match_high_risk_command};
 use super::guardrails::{
     SecurityGuardrails, build_guarded_shell_command, resolve_guarded_path,
 };
@@ -84,6 +85,7 @@ pub struct BackgroundTaskManager {
     blobs_dir: PathBuf,
     default_cwd: PathBuf,
     guardrails: SecurityGuardrails,
+    guard: Arc<RwLock<Option<Arc<dyn BashCommandGuard>>>>,
     tasks: Arc<Mutex<HashMap<String, TaskRecord>>>,
     completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
 }
@@ -114,8 +116,15 @@ impl BackgroundTaskManager {
             blobs_dir,
             default_cwd,
             guardrails,
+            guard: Arc::new(RwLock::new(None)),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             completion_tx,
+        }
+    }
+
+    pub fn set_guard(&self, guard: Option<Arc<dyn BashCommandGuard>>) {
+        if let Ok(mut slot) = self.guard.write() {
+            *slot = guard;
         }
     }
 
@@ -127,6 +136,37 @@ impl BackgroundTaskManager {
         background: bool,
         character_id: Option<String>,
     ) -> Result<Value, String> {
+        let workdir = match cwd {
+            Some(c) if !c.trim().is_empty() => {
+                resolve_guarded_path(&self.default_cwd, &c, &self.guardrails)?
+            }
+            _ => self.default_cwd.clone(),
+        };
+
+        // High-risk command review via isolated clean-context LLM (fail-closed).
+        let risks = match_high_risk_command(&command);
+        if !risks.is_empty() {
+            let active_guard = self.guard.read().ok().and_then(|g| g.clone());
+            if let Some(guard) = active_guard {
+                match guard
+                    .review(&command, &workdir, &risks, character_id.as_deref())
+                    .await
+                {
+                    GuardDecision::Approved { .. } => {}
+                    GuardDecision::Denied { reason } => {
+                        let tags = risks
+                            .iter()
+                            .map(|r| r.category)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(format!(
+                            "bash command blocked by safety guard [{tags}]: {reason}"
+                        ));
+                    }
+                }
+            }
+        }
+
         fs::create_dir_all(&self.blobs_dir)
             .map_err(|e| format!("failed to ensure blobs dir: {e}"))?;
 
@@ -137,13 +177,6 @@ impl BackgroundTaskManager {
         let stderr_file = stdout_file
             .try_clone()
             .map_err(|e| format!("failed to clone log handle: {e}"))?;
-
-        let workdir = match cwd {
-            Some(c) if !c.trim().is_empty() => {
-                resolve_guarded_path(&self.default_cwd, &c, &self.guardrails)?
-            }
-            _ => self.default_cwd.clone(),
-        };
 
         let mut cmd = build_guarded_shell_command(&command, &self.guardrails);
         cmd.current_dir(&workdir)

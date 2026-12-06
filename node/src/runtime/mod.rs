@@ -39,7 +39,8 @@ pub use scheduler::{
     detect_metered_network,
 };
 pub use tools::{
-    BackgroundTaskManager, CORE_CODING_PLUGIN_ID, CORE_MEMORY_PLUGIN_ID, SecurityGuardrails,
-    TaskCompletionNotice, register_coding_tools, register_coding_tools_with_guardrails,
-    register_default_toolset, register_memory_tools,
+    APPROVE_TOOL_NAME, BackgroundTaskManager, BashCommandGuard, CORE_CODING_PLUGIN_ID,
+    CORE_MEMORY_PLUGIN_ID, DENY_TOOL_NAME, GuardDecision, LlmBashGuard, RiskMatch,
+    SecurityGuardrails, TaskCompletionNotice, match_high_risk_command, register_coding_tools,
+    register_coding_tools_with_guardrails, register_default_toolset, register_memory_tools,
 };

@@ -43,6 +43,16 @@ pub trait LlmProvider: Send + Sync {
         request: ModelRequest<'a>,
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>>;
 
+    /// Variant allowing callers (such as isolated safety guards) to supply an
+    /// explicit tool schema list instead of the default `run_js` tool.
+    fn complete_with_tools<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        _tools: &'a [Value],
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        self.complete(request)
+    }
+
     /// Streaming variant that pushes field-tagged `StreamDelta` chunks as they
     /// arrive and returns the finalized `Vec<ModelOutputItem>`.
     fn complete_stream<'a>(
@@ -143,13 +153,22 @@ impl ResponsesClient {
     }
 
     pub fn build_request_body(request: &ModelRequest<'_>, stream: bool) -> Value {
+        let default_tools = [run_js_tool_definition()];
+        Self::build_request_body_with_tools(request, stream, &default_tools)
+    }
+
+    pub fn build_request_body_with_tools(
+        request: &ModelRequest<'_>,
+        stream: bool,
+        tools: &[Value],
+    ) -> Value {
         let mut body = json!({
             "model": request.model,
             "store": false,
             "stream": stream,
             "input": request.input,
             "include": ["reasoning.encrypted_content"],
-            "tools": [run_js_tool_definition()],
+            "tools": tools,
         });
 
         if let Some(key) = request.prompt_cache_key
@@ -159,15 +178,9 @@ impl ResponsesClient {
         }
         body
     }
-}
 
-impl LlmProvider for ResponsesClient {
-    fn complete<'a>(
-        &'a self,
-        request: ModelRequest<'a>,
-    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+    fn send_non_streaming(&self, body: Value) -> BoxFuture<'_, Result<Vec<ModelOutputItem>, String>> {
         let url = format!("{}/responses", self.base_url);
-        let body = Self::build_request_body(&request, false);
         let api_key = self.api_key.clone();
         let http = self.http.clone();
 
@@ -195,6 +208,26 @@ impl LlmProvider for ResponsesClient {
 
             Ok(parse_wire_output(parsed.output))
         })
+    }
+}
+
+impl LlmProvider for ResponsesClient {
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let default_tools = vec![run_js_tool_definition()];
+        let body = Self::build_request_body_with_tools(&request, false, &default_tools);
+        self.send_non_streaming(body)
+    }
+
+    fn complete_with_tools<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        tools: &'a [Value],
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let body = Self::build_request_body_with_tools(&request, false, tools);
+        self.send_non_streaming(body)
     }
 
     fn complete_stream<'a>(

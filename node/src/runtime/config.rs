@@ -66,6 +66,12 @@ pub struct BashSettings {
     /// Additional sensitive paths to deny for both `bash` and file tools.
     #[serde(default)]
     pub extra_denied_paths: Vec<String>,
+    /// Enable isolated clean-context LLM approval guard for matched high-risk commands.
+    #[serde(default = "default_true")]
+    pub guard_enabled: bool,
+    /// Optional model override for the isolated bash safety guard (defaults to `llm.default_model`).
+    #[serde(default)]
+    pub guard_model: Option<String>,
 }
 
 impl Default for BashSettings {
@@ -74,6 +80,8 @@ impl Default for BashSettings {
             default_wait_ms: DEFAULT_BASH_WAIT_MS,
             sandbox_enabled: true,
             extra_denied_paths: Vec::new(),
+            guard_enabled: true,
+            guard_model: None,
         }
     }
 }
@@ -257,6 +265,12 @@ impl NodeConfig {
             if let Some(v) = bash.extra_denied_paths {
                 self.bash.extra_denied_paths = v;
             }
+            if let Some(v) = bash.guard_enabled {
+                self.bash.guard_enabled = v;
+            }
+            if let Some(v) = bash.guard_model {
+                self.bash.guard_model = v;
+            }
         }
         if let Some(p2p) = patch.p2p {
             if let Some(v) = p2p.relay_mode {
@@ -389,4 +403,6 @@ pub struct BashSettingsPatch {
     pub default_wait_ms: Option<u64>,
     pub sandbox_enabled: Option<bool>,
     pub extra_denied_paths: Option<Vec<String>>,
+    pub guard_enabled: Option<bool>,
+    pub guard_model: Option<Option<String>>,
 }
