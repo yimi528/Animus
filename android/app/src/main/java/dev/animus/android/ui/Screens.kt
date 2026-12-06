@@ -664,6 +664,7 @@ private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
     val clipboard = LocalClipboardManager.current
     var label by remember { mutableStateOf("") }
     var endpointInput by remember { mutableStateOf("") }
+    var directAddrInput by remember { mutableStateOf("") }
     var relayInput by remember { mutableStateOf("") }
 
     ModalBottomSheet(
@@ -742,7 +743,14 @@ private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
             OutlinedTextField(
                 value = endpointInput,
                 onValueChange = { endpointInput = it },
-                label = { Text("Host Endpoint ID") },
+                label = { Text("Host Endpoint ID (or full JSON)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = directAddrInput,
+                onValueChange = { directAddrInput = it },
+                label = { Text("Direct IP:Port (optional, e.g. 192.168.x.x:port)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -754,7 +762,7 @@ private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
-                onClick = { vm.addOrSelectHost(label, endpointInput, relayInput) },
+                onClick = { vm.addOrSelectHost(label, endpointInput, directAddrInput, relayInput) },
                 colors = ButtonDefaults.buttonColors(containerColor = AnimusPalette.Accent, contentColor = AnimusPalette.Bg),
                 modifier = Modifier.fillMaxWidth(),
             ) {

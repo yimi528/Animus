@@ -86,31 +86,55 @@ fn err_json(msg: impl Into<String>) -> String {
     json!({ "ok": false, "error": msg.into() }).to_string()
 }
 
-fn parse_endpoint_addr(raw: &str) -> Result<EndpointAddr, String> {
+fn parse_endpoint_addr(raw: &str, direct_addr: &str) -> Result<EndpointAddr, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("peer endpoint ID is empty".to_string());
     }
-    // Accept either a raw EndpointId or a JSON object containing `endpoint_id` / `peer_id`.
-    if trimmed.starts_with('{')
-        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
-    {
-        if let Some(id_str) = val
-            .get("endpoint_id")
-            .or_else(|| val.get("peer_id"))
-            .and_then(Value::as_str)
-        {
-            let id: EndpointId = id_str
-                .trim()
-                .parse()
-                .map_err(|e| format!("invalid endpoint_id in JSON: {e}"))?;
-            return Ok(EndpointAddr::from(id));
+    let mut addr = if trimmed.starts_with('{') {
+        if let Ok(full) = serde_json::from_str::<EndpointAddr>(trimmed) {
+            full
+        } else if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(ep_addr) = val.get("endpoint_addr")
+                && let Ok(full) = serde_json::from_value::<EndpointAddr>(ep_addr.clone())
+            {
+                full
+            } else if let Some(id_str) = val
+                .get("endpoint_id")
+                .or_else(|| val.get("peer_id"))
+                .and_then(Value::as_str)
+            {
+                let id: EndpointId = id_str
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid endpoint_id in JSON: {e}"))?;
+                EndpointAddr::from(id)
+            } else {
+                return Err("JSON missing endpoint_id / endpoint_addr".to_string());
+            }
+        } else {
+            return Err("invalid JSON in peer endpoint field".to_string());
+        }
+    } else {
+        let id: EndpointId = trimmed
+            .parse()
+            .map_err(|e| format!("invalid peer endpoint ID: {e}"))?;
+        EndpointAddr::from(id)
+    };
+
+    for part in direct_addr.split([',', ';', ' ']) {
+        let s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Ok(sock) = s.parse::<std::net::SocketAddr>() {
+            addr = addr.with_ip_addr(sock);
+        } else if let Ok(relay) = s.parse::<RelayUrl>() {
+            addr = addr.with_relay_url(relay);
         }
     }
-    let id: EndpointId = trimmed
-        .parse()
-        .map_err(|e| format!("invalid peer endpoint ID: {e}"))?;
-    Ok(EndpointAddr::from(id))
+
+    Ok(addr)
 }
 
 #[unsafe(no_mangle)]
@@ -151,7 +175,8 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeStart(
                 .alpns(vec![ANIMUS_RPC_ALPN.to_vec()])
                 .bind()
                 .await
-                .map_err(|e| format!("failed to bind Iroh endpoint: {e}"))?;
+                .map_err(|e| format!("failed to bind Iroh endpoint: {e:#}"))?;
+            let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
             let id = ep.id().to_string();
             let mut guard = state_async.endpoint.write().await;
             *guard = Some(ep);
@@ -171,6 +196,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
     mut env: JNIEnv,
     _class: JClass,
     peer_id: JString,
+    direct_addr: JString,
     action: JString,
     payload_json: JString,
 ) -> jstring {
@@ -178,6 +204,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
+    let direct_addr = jstr_to_rust(&mut env, direct_addr).unwrap_or_default();
     let action = match jstr_to_rust(&mut env, action) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
@@ -185,7 +212,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
     let payload_json = jstr_to_rust(&mut env, payload_json).unwrap_or_else(|_| "{}".to_string());
 
     let res = (|| -> Result<Value, String> {
-        let addr = parse_endpoint_addr(&peer_id)?;
+        let addr = parse_endpoint_addr(&peer_id, &direct_addr)?;
         let state = bridge()?;
         let state_async = Arc::clone(&state);
         state.rt.block_on(async move {
@@ -207,7 +234,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
                 let conn = ep
                     .connect(addr, ANIMUS_RPC_ALPN)
                     .await
-                    .map_err(|e| format!("connect peer failed: {e}"))?;
+                    .map_err(|e| format!("connect peer failed: {e:#}"))?;
                 let (mut send, mut recv) = conn
                     .open_bi()
                     .await
@@ -265,6 +292,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
     mut env: JNIEnv,
     _class: JClass,
     peer_id: JString,
+    direct_addr: JString,
     character_id: JString,
     content: JString,
     callback: JObject,
@@ -273,6 +301,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
+    let direct_addr = jstr_to_rust(&mut env, direct_addr).unwrap_or_default();
     let character_id = match jstr_to_rust(&mut env, character_id) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
@@ -283,7 +312,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
     };
 
     let res = (|| -> Result<(), String> {
-        let addr = parse_endpoint_addr(&peer_id)?;
+        let addr = parse_endpoint_addr(&peer_id, &direct_addr)?;
         let state = bridge()?;
         let ep = state
             .rt
@@ -305,7 +334,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
             )
             .await
             .map_err(|_| "connect peer timed out".to_string())?
-            .map_err(|e| format!("connect peer failed: {e}"))?;
+            .map_err(|e| format!("connect peer failed: {e:#}"))?;
 
             let (mut send, recv) = conn
                 .open_bi()

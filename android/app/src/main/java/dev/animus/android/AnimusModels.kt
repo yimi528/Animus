@@ -7,6 +7,7 @@ import org.json.JSONObject
 data class PairedHost(
     val endpointId: String,
     val label: String,
+    val directAddr: String = "",
     val relayUrl: String = "",
 )
 
@@ -53,6 +54,7 @@ class NodePrefs(context: Context) {
                     PairedHost(
                         endpointId = ep,
                         label = obj.optString("label").ifBlank { ep.take(10) },
+                        directAddr = obj.optString("direct_addr", ""),
                         relayUrl = obj.optString("relay_url", ""),
                     )
                 )
@@ -68,6 +70,7 @@ class NodePrefs(context: Context) {
                 JSONObject()
                     .put("endpoint_id", h.endpointId)
                     .put("label", h.label)
+                    .put("direct_addr", h.directAddr)
                     .put("relay_url", h.relayUrl)
             )
         }

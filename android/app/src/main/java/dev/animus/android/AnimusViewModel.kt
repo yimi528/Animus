@@ -80,7 +80,12 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     fun setPairingSheet(open: Boolean) = _ui.update { it.copy(showPairingSheet = open) }
     fun setCreateCharDialog(open: Boolean) = _ui.update { it.copy(showCreateCharDialog = open) }
 
-    fun addOrSelectHost(label: String, rawEndpointId: String, relayUrl: String = "") {
+    fun addOrSelectHost(
+        label: String,
+        rawEndpointId: String,
+        directAddr: String = "",
+        relayUrl: String = "",
+    ) {
         val cleaned = rawEndpointId.trim()
         if (cleaned.isEmpty()) {
             _ui.update { it.copy(errorBanner = "Please enter the host node's Endpoint ID") }
@@ -89,7 +94,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         val effectiveLabel = label.trim().ifEmpty { cleaned.take(10) }
         val updated = _ui.value.hosts
             .filterNot { it.endpointId == cleaned } +
-            PairedHost(cleaned, effectiveLabel, relayUrl.trim())
+            PairedHost(cleaned, effectiveLabel, directAddr.trim(), relayUrl.trim())
         prefs.saveHosts(updated)
         prefs.saveActiveHostId(cleaned)
         _ui.update {
@@ -144,7 +149,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         if (!_ui.value.irohReady) return
         viewModelScope.launch {
             _ui.update { it.copy(loading = true, errorBanner = null) }
-            val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info")
+            val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info", directAddr = host.directAddr)
             infoRes.onSuccess { info ->
                 _ui.update {
                     it.copy(
@@ -163,7 +168,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            IrohBridge.clientCall(host.endpointId, "list_characters")
+            IrohBridge.clientCall(host.endpointId, "list_characters", directAddr = host.directAddr)
                 .onSuccess { data ->
                     val arr = data.optJSONArray("characters")
                     val list = mutableListOf<CharacterItem>()
@@ -223,6 +228,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 host.endpointId,
                 "get_active_stream",
                 JSONObject().put("character_id", characterId),
+                directAddr = host.directAddr,
             ).onSuccess { data ->
                 val arr = data.optJSONArray("messages")
                 val list = mutableListOf<ChatMessage>()
@@ -276,7 +282,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         viewModelScope.launch {
-            val result = IrohBridge.chatStream(host.endpointId, characterId, text) { ev ->
+            val result = IrohBridge.chatStream(host.endpointId, characterId, text, directAddr = host.directAddr) { ev ->
                 when (ev.optString("type")) {
                     "delta" -> {
                         val field = ev.optString("field")
@@ -349,6 +355,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 host.endpointId,
                 "get_memory",
                 JSONObject().put("character_id", characterId),
+                directAddr = host.directAddr,
             ).onSuccess { data ->
                 fun parseLayer(key: String): MemoryLayerState {
                     val obj = data.optJSONObject(key) ?: return MemoryLayerState()
@@ -382,6 +389,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     .put("character_id", id.trim())
                     .put("display_name", displayName.trim().ifEmpty { id.trim() })
                     .put("base_instructions", baseInstructions.trim().ifEmpty { "Be direct, logical, and concise." }),
+                directAddr = host.directAddr,
             ).onSuccess {
                 _ui.update { it.copy(showCreateCharDialog = false, statusBanner = "Character created") }
                 refreshHostAndCharacters()
@@ -409,6 +417,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     .put("display_name", displayName)
                     .put("model", model)
                     .put("base_instructions", baseInstructions),
+                directAddr = host.directAddr,
             )
             if (patchRes.isFailure) {
                 _ui.update { it.copy(loading = false, errorBanner = patchRes.exceptionOrNull()?.message) }
@@ -422,6 +431,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                         .put("character_id", characterId)
                         .put("layer", "soul")
                         .put("content", soulContent),
+                    directAddr = host.directAddr,
                 )
                 if (memRes.isFailure) {
                     _ui.update { it.copy(loading = false, errorBanner = memRes.exceptionOrNull()?.message) }
@@ -442,6 +452,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 host.endpointId,
                 "trigger_compact",
                 JSONObject().put("character_id", characterId),
+                directAddr = host.directAddr,
             ).onSuccess {
                 _ui.update { it.copy(loading = false, statusBanner = "Compacted") }
             }.onFailure { err ->
@@ -458,6 +469,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 host.endpointId,
                 "trigger_dream",
                 JSONObject().put("character_id", characterId),
+                directAddr = host.directAddr,
             ).onSuccess {
                 _ui.update { it.copy(loading = false, statusBanner = "Dreaming complete") }
                 loadMemory(characterId)
@@ -475,6 +487,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 host.endpointId,
                 "delete_character",
                 JSONObject().put("character_id", characterId),
+                directAddr = host.directAddr,
             ).onSuccess {
                 _ui.update {
                     it.copy(

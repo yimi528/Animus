@@ -19,6 +19,7 @@ object IrohBridge {
     @JvmStatic
     private external fun nativeClientCall(
         peerEndpointId: String,
+        directAddr: String,
         action: String,
         payloadJson: String,
     ): String
@@ -26,6 +27,7 @@ object IrohBridge {
     @JvmStatic
     private external fun nativeChatStream(
         peerEndpointId: String,
+        directAddr: String,
         characterId: String,
         content: String,
         callback: StreamCallback,
@@ -49,9 +51,10 @@ object IrohBridge {
         peerEndpointId: String,
         action: String,
         payload: JSONObject = JSONObject(),
+        directAddr: String = "",
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         runCatching {
-            val raw = nativeClientCall(peerEndpointId, action, payload.toString())
+            val raw = nativeClientCall(peerEndpointId, directAddr, action, payload.toString())
             val resp = JSONObject(raw)
             if (!resp.optBoolean("ok", false)) {
                 error(resp.optString("error", "P2P request failed"))
@@ -64,10 +67,11 @@ object IrohBridge {
         peerEndpointId: String,
         characterId: String,
         content: String,
+        directAddr: String = "",
         onEvent: (JSONObject) -> Unit,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val raw = nativeChatStream(peerEndpointId, characterId, content) { line ->
+            val raw = nativeChatStream(peerEndpointId, directAddr, characterId, content) { line ->
                 runCatching { JSONObject(line) }.getOrNull()?.let(onEvent)
             }
             val resp = JSONObject(raw)
