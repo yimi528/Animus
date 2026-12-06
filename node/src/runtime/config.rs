@@ -192,6 +192,11 @@ impl NodeConfig {
                 .map_err(|e| format!("write tmp config: {e}"))?;
             f.sync_all().map_err(|e| format!("fsync tmp config: {e}"))?;
             drop(f);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
             fs::rename(&tmp, path).map_err(|e| format!("rename tmp config: {e}"))?;
             Ok(())
         })();

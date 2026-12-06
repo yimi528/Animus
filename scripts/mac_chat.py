@@ -4,8 +4,10 @@ import getpass
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -28,13 +30,17 @@ def choose_model(current):
         print("请输入列表中的编号。")
 
 
-def chat(base):
+def chat(base, api_token):
     local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def api(path, body=None, method=None):
         payload = None if body is None else json.dumps(body).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_token}",
+        }
         req = urllib.request.Request(base + "/api/v1/" + path, data=payload,
-                                     headers={"Content-Type": "application/json"}, method=method)
+                                     headers=headers, method=method)
         try:
             with local_http.open(req, timeout=180) as response:
                 return json.load(response)
@@ -74,7 +80,11 @@ def chat(base):
                 key = getpass.getpass("API Key（输入隐藏，直接回车取消发送）：").strip()
                 if not key:
                     continue
-                api("config", {"llm": {"api_key": key}}, "PATCH")
+                try:
+                    api("config", {"llm": {"api_key": key}}, "PATCH")
+                except (OSError, RuntimeError) as exc:
+                    print("保存 API Key 失败：", exc)
+                    continue
                 key_set = True
             try:
                 reply = api("characters/mac-demo/messages", {"text": message})
@@ -97,9 +107,30 @@ def main():
         run_node(work)
 
 
+def drain_stream(stream):
+    try:
+        for _ in stream:
+            pass
+    except Exception:
+        pass
+
+
 def run_node(work):
-    binary = ROOT / "node/target/debug/animus-node"
-    env = dict(os.environ, ANIMUS_DATA_DIR=str(DEMO / "data"), ANIMUS_ADDR="127.0.0.1:0")
+    candidates = [
+        ROOT / "node/target/release/animus-node",
+        ROOT / "node/target/debug/animus-node",
+    ]
+    binary = next((p for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+    if binary is None:
+        raise RuntimeError("未找到编译好的 animus-node，请先在 node/ 下运行 cargo build。")
+
+    api_token = secrets.token_hex(32)
+    env = dict(
+        os.environ,
+        ANIMUS_DATA_DIR=str(DEMO / "data"),
+        ANIMUS_ADDR="127.0.0.1:0",
+        ANIMUS_API_TOKEN=api_token,
+    )
     node = subprocess.Popen([str(binary)], cwd=work, env=env,
                             stdout=subprocess.PIPE, text=True)
     try:
@@ -107,7 +138,8 @@ def run_node(work):
             print(line, end="")
             match = re.search(r"animus-node listening on (http://127\.0\.0\.1:\d+)", line)
             if match:
-                chat(match.group(1))
+                threading.Thread(target=drain_stream, args=(node.stdout,), daemon=True).start()
+                chat(match.group(1), api_token)
                 return
         raise RuntimeError("节点在开始监听前退出。")
     finally:
@@ -127,4 +159,7 @@ if __name__ == "__main__":
         pass
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print("运行失败：", exc)
-        input("按回车关闭。")
+        try:
+            input("按回车关闭。")
+        except EOFError:
+            pass

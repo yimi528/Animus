@@ -82,6 +82,7 @@ pub struct CharacterRuntime {
     sandbox: JsSandbox,
     state: CoreState,
     context: LocalContext,
+    priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl CharacterRuntime {
@@ -137,7 +138,94 @@ impl CharacterRuntime {
             sandbox,
             state,
             context,
+            priority_notifier: None,
         })
+    }
+
+    pub fn with_priority_notifier(
+        mut self,
+        notifier: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.priority_notifier = Some(notifier);
+        self
+    }
+
+    /// Re-folds the character's persisted ledger after remote sync or background
+    /// writes. If any Memory layer revision changed, rebuilds `LocalContext` so
+    /// long-lived runtimes (e.g. VPS) never converse with stale memory. Otherwise
+    /// appends lightweight directory hints for remote Experience updates while
+    /// keeping the Prefix Cache intact (AGENTS.md §6.3).
+    pub async fn refresh_from_ledger(&mut self) -> Result<bool, String> {
+        let events = self
+            .store
+            .load_for_fold(&self.config.character_id)
+            .await
+            .map_err(|e| format!("failed to reload ledger: {e}"))?;
+        let new_state = CoreState::fold(&self.config.character_id, &events);
+
+        let memory_changed = [
+            crate::core::MemoryLayer::SelfIdentity,
+            crate::core::MemoryLayer::UserLongTerm,
+            crate::core::MemoryLayer::UserRecent,
+        ]
+        .iter()
+        .any(|layer| {
+            let old = self.state.memory(*layer);
+            let cur = new_state.memory(*layer);
+            old.revision != cur.revision || old.content != cur.content
+        });
+
+        if memory_changed {
+            let resume_exp = new_state.resolve_active_experience_for_device(&self.device_id);
+            let stream = match resume_exp {
+                Some(exp_id) => self
+                    .store
+                    .load_experience_stream(&self.config.character_id, exp_id)
+                    .await
+                    .map_err(|e| format!("failed to reload experience stream: {e}"))?,
+                None => Vec::new(),
+            };
+            let instructions = format!(
+                "{}\n\n{}",
+                self.config.base_instructions.trim(),
+                self.plugins.describe_for_context(Some(&self.config.character_id))
+            );
+            self.context = LocalContext::build_initial(
+                &new_state,
+                &instructions,
+                self.config.max_recent_experiences,
+                resume_exp,
+                &stream,
+            );
+            self.state = new_state;
+            return Ok(true);
+        }
+
+        // Preserve warm Prefix Cache: append lightweight directory hints for
+        // remote Experience creations/updates observed after sync.
+        let mut hints = Vec::new();
+        for (exp_id, new_exp) in &new_state.experiences {
+            if new_exp.last_active_device_id == self.device_id {
+                continue;
+            }
+            let changed = match self.state.experiences.get(exp_id) {
+                None => true,
+                Some(old_exp) => {
+                    new_exp.last_active_at > old_exp.last_active_at
+                        || new_exp.title != old_exp.title
+                        || new_exp.status != old_exp.status
+                }
+            };
+            if changed {
+                hints.push(new_exp.clone());
+            }
+        }
+        hints.sort_by_key(|e| (e.last_active_at, e.experience_id));
+        for summary in &hints {
+            self.context.append_directory_hint(summary);
+        }
+        self.state = new_state;
+        Ok(!hints.is_empty())
     }
 
     /// Runs lossless compaction on this device's active experience and rebuilds
@@ -428,6 +516,10 @@ impl CharacterRuntime {
                 }
             }
 
+            if !tool_results.is_empty() {
+                self.sync_tool_mutations().await;
+            }
+
             let step_payload = EventPayload::agent_step_completed(
                 exp_id,
                 self.config.model.clone(),
@@ -530,6 +622,7 @@ impl CharacterRuntime {
 
     async fn ensure_active_experience_id(&mut self) -> Result<Uuid, String> {
         if let Some(exp_id) = self.state.resolve_active_experience_for_device(&self.device_id) {
+            self.context.set_active_experience_id(exp_id);
             return Ok(exp_id);
         }
         let new_id = Uuid::now_v7();
@@ -537,13 +630,32 @@ impl CharacterRuntime {
             experience_id: new_id,
             title: None,
         })?;
+        self.context.set_active_experience_id(new_id);
         self.commit_events(vec![created]).await?;
         Ok(new_id)
+    }
+
+    async fn sync_tool_mutations(&mut self) {
+        let Ok(events) = self.store.load_for_fold(&self.config.character_id).await else {
+            return;
+        };
+        let new_state = CoreState::fold(&self.config.character_id, &events);
+        let priority_mutated = new_state.experiences != self.state.experiences
+            || new_state.memories != self.state.memories;
+        if priority_mutated {
+            self.state = new_state;
+            if let Some(notifier) = &self.priority_notifier {
+                notifier();
+            }
+        }
     }
 
     /// Single atomic gateway: persists to SQLite first, then advances in-memory
     /// `CoreState` and `LocalContext` only after commit succeeds.
     async fn commit_events(&mut self, events: Vec<EventEnvelope>) -> Result<(), String> {
+        let has_priority = events
+            .iter()
+            .any(|e| e.payload.sync_channel() == crate::core::SyncChannel::Priority);
         self.store
             .append_local_batch(events.clone())
             .await
@@ -552,6 +664,9 @@ impl CharacterRuntime {
         for event in &events {
             self.state.apply_in_place(event);
             self.context.append_event(event);
+        }
+        if has_priority && let Some(notifier) = &self.priority_notifier {
+            notifier();
         }
         Ok(())
     }

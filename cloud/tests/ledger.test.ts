@@ -347,3 +347,55 @@ test("P0-1: invalid memory layer is rejected without poisoning cloud_events", as
   assert.deepEqual(res.rejected_event_ids, ["ev-bad-layer"]);
   assert.equal(harness.listCloudEvents().length, 0);
 });
+
+test("P1-4: retrying a rejected memory_updated does not append duplicate conflict_recorded", async () => {
+  const harness = new SqliteD1Harness();
+  const db = harness.asD1();
+
+  await handleSync(db, {
+    device_id: "dev-b",
+    channel: "priority",
+    since_cloud_seq: 0,
+    pending_events: [makeMemoryEvent({ event_id: "ev-b1", device: "dev-b", base_revision: 0, content: "B" })],
+  });
+
+  const staleEvent = makeMemoryEvent({ event_id: "ev-a-stale", device: "dev-a", base_revision: 0, content: "A" });
+  await handleSync(db, { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [staleEvent] });
+  await handleSync(db, { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [staleEvent] });
+
+  const conflicts = harness
+    .listCloudEvents()
+    .filter((e) => e.payload.type === "conflict_recorded");
+  assert.equal(conflicts.length, 1, "retry must not duplicate conflict_recorded");
+});
+
+test("P1-4: unknown or client-forged event types are rejected", async () => {
+  const harness = new SqliteD1Harness();
+  const db = harness.asD1();
+
+  const res = await handleSync(db, {
+    device_id: "dev-a",
+    channel: "priority",
+    since_cloud_seq: 0,
+    pending_events: [
+      {
+        event_id: "ev-forged-conflict",
+        character_id: "char-1",
+        occurred_at: Date.now(),
+        source_device_id: "dev-a",
+        payload: { type: "conflict_recorded", layer: "user_long_term" },
+      },
+      {
+        event_id: "ev-unknown-type",
+        character_id: "char-1",
+        occurred_at: Date.now(),
+        source_device_id: "dev-a",
+        payload: { type: "totally_unknown_event" },
+      },
+    ],
+  });
+
+  assert.equal(res.acked.length, 0);
+  assert.deepEqual(res.rejected_event_ids, ["ev-forged-conflict", "ev-unknown-type"]);
+  assert.equal(harness.listCloudEvents().length, 0);
+});

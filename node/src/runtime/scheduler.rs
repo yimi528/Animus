@@ -220,7 +220,7 @@ impl BackgroundCoordinator {
             total_pushed += report.pushed_count;
             total_acked += report.acked_count;
             total_pulled += report.pulled_count;
-            if report.pushed_count < 200 {
+            if report.pushed_count < 200 || (report.acked_count == 0 && report.rejected_count == 0) {
                 break;
             }
         }
@@ -255,18 +255,22 @@ impl BackgroundCoordinator {
 
         let pruned = prune_old_backups(&self.paths.backups_dir, cfg.cloud.backup_retention_count);
 
+        let stream_upload = if local_only {
+            StreamUploadOutcome::Uploaded {
+                pushed_count: 0,
+                acked_count: 0,
+                pulled_count: 0,
+            }
+        } else {
+            self.upload_all_pending_streams(&cfg, force_on_metered)
+                .await?
+        };
+
         let meta = PersistedBackupMeta {
             last_full_backup_at_ms: Some(now),
             last_backup_path: Some(dest_path.display().to_string()),
         };
         save_backup_meta(&self.backup_meta_path(), &meta)?;
-
-        let stream_upload = if local_only {
-            StreamUploadOutcome::SkippedMeteredBlocked
-        } else {
-            self.upload_all_pending_streams(&cfg, force_on_metered)
-                .await?
-        };
 
         Ok(FullBackupOutcome {
             backup_path: dest_path.display().to_string(),
@@ -414,7 +418,7 @@ impl BackgroundCoordinator {
             total_pushed += report.pushed_count;
             total_acked += report.acked_count;
             total_pulled += report.pulled_count;
-            if report.pushed_count < 200 {
+            if report.pushed_count < 200 || (report.acked_count == 0 && report.rejected_count == 0) {
                 break;
             }
         }

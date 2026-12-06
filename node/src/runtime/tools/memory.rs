@@ -193,41 +193,67 @@ impl HostCapability for ExperienceOpenTool {
                 .await
                 .map_err(|e| format!("failed to load stream: {e}"))?;
 
-            // Tier 2: on-demand pull from Cloudflare D1 when local cache is empty.
+            // Tier 2: on-demand pull from Cloudflare D1 (always check for newer cloud events when configured).
             let mut pulled_from_cloud = false;
-            if stream.is_empty()
-                && let Some(client) = &cloud
-                && let Ok(pulled) = client
+            let mut cloud_warning: Option<String> = None;
+            if let Some(client) = &cloud {
+                match client
                     .pull_experience_stream(&ctx.store, &ctx.character_id, exp_id, 500)
                     .await
-                && pulled > 0
-            {
-                pulled_from_cloud = true;
-                stream = ctx
-                    .store
-                    .load_experience_stream(&ctx.character_id, exp_id)
-                    .await
-                    .map_err(|e| format!("failed to reload cached stream: {e}"))?;
+                {
+                    Ok(pulled) if pulled > 0 => {
+                        pulled_from_cloud = true;
+                        stream = ctx
+                            .store
+                            .load_experience_stream(&ctx.character_id, exp_id)
+                            .await
+                            .map_err(|e| format!("failed to reload cached stream: {e}"))?;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        cloud_warning = Some(err);
+                    }
+                }
             }
 
             // Tier 3: optional Iroh direct pull for unsynced provisional tail from source peer.
             let mut provisional_ids = Vec::new();
+            let mut peer_warning: Option<String> = None;
             if let Some(source) = args.get("source_peer") {
                 let source = source.as_str().ok_or("source_peer must be a string")?;
-                let node = peer.as_ref().ok_or("P2P unavailable on this device")?;
-                let tail = node
-                    .pull_paired_tail(
-                        source,
-                        &ctx.character_id,
-                        exp_id,
-                        stream.last().map(|event| event.event_id),
-                    )
-                    .await?;
-                let mut seen: BTreeSet<_> = stream.iter().map(|event| event.event_id).collect();
-                for event in tail {
-                    if seen.insert(event.event_id) {
-                        provisional_ids.push(event.event_id);
-                        stream.push(event);
+                match peer.as_ref() {
+                    None => {
+                        peer_warning = Some("P2P unavailable on this device".to_string());
+                    }
+                    Some(node) => {
+                        match node
+                            .pull_paired_tail(
+                                source,
+                                &ctx.character_id,
+                                exp_id,
+                                stream.last().map(|event| event.event_id),
+                            )
+                            .await
+                        {
+                            Ok(tail) => {
+                                let mut seen: BTreeSet<_> =
+                                    stream.iter().map(|event| event.event_id).collect();
+                                for event in tail {
+                                    if seen.insert(event.event_id) {
+                                        provisional_ids.push(event.event_id);
+                                        stream.push(event);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if stream.is_empty() {
+                                    return Err(err);
+                                }
+                                peer_warning = Some(format!(
+                                    "source peer `{source}` unreachable (returning cached events only): {err}"
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -244,8 +270,14 @@ impl HostCapability for ExperienceOpenTool {
             if pulled_from_cloud {
                 result["fetched_from_cloud"] = json!(true);
             }
+            if let Some(warn) = cloud_warning {
+                result["cloud_warning"] = json!(warn);
+            }
             if args.get("source_peer").is_some() {
                 result["provisional_event_ids"] = json!(provisional_ids);
+            }
+            if let Some(warn) = peer_warning {
+                result["peer_warning"] = json!(warn);
             }
             Ok(result)
         })

@@ -347,9 +347,37 @@ async fn trigger_dream(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(err) = CharacterConfig::validate_id(&id) {
+        return Err(bad_request(&err));
+    }
     let char_cfg = state.load_character(&id).map_err(not_found)?;
     let node_cfg = state.config_snapshot();
     let llm = state.current_llm();
+
+    // Acquire global exclusive Dreaming lease when cloud sync is configured (AGENTS.md §7).
+    let _lease = if let Some(cloud) = state.coordinator.cloud_client() {
+        match cloud
+            .acquire_lease_with_watchdog(
+                format!("dream:{id}"),
+                &node_cfg.device_id,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "another device currently holds the Dreaming lease" })),
+                ));
+            }
+            Err(err) => return Err(internal_err(format!("failed to acquire Dreaming lease: {err}"))),
+        }
+    } else {
+        None
+    };
+
     let outcome = DreamingEngine::run_once(
         &id,
         &node_cfg.device_id,

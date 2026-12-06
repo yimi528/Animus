@@ -2,7 +2,6 @@ import { app, BrowserWindow, dialog, ipcMain, nativeImage } from "electron";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
@@ -144,18 +143,15 @@ function registerUiPluginIpc(): void {
   });
 }
 
-function checkHealth(url: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const req = http.get(`${url}/health`, { timeout: 1200 }, (res) => {
-      res.resume();
-      resolve(res.statusCode === 200);
+async function checkHealth(url: string): Promise<boolean> {
+  try {
+    const resp = await fetch(`${url.replace(/\/+$/, "")}/health`, {
+      signal: AbortSignal.timeout(1500),
     });
-    req.on("error", () => resolve(false));
-    req.on("timeout", () => {
-      req.destroy();
-      resolve(false);
-    });
-  });
+    return resp.status === 200;
+  } catch {
+    return false;
+  }
 }
 
 function findLocalNodeBinary(): string | null {

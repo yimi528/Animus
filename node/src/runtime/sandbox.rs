@@ -79,7 +79,7 @@ impl JsSandbox {
             .await
             .map_err(|e| format!("failed to create QuickJS context: {e}"))?;
 
-        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs: Arc<Mutex<(Vec<String>, usize)>> = Arc::new(Mutex::new((Vec::new(), 0)));
         let logs_for_js = Arc::clone(&logs);
         let code_owned = code.to_string();
 
@@ -87,8 +87,24 @@ impl JsSandbox {
             let globals = ctx.globals();
 
             let log_fn = Function::new(ctx.clone(), move |msg: String| {
-                if let Ok(mut guard) = logs_for_js.lock() {
-                    guard.push(msg);
+                const MAX_LOG_LINES: usize = 256;
+                const MAX_LOG_BYTES: usize = 64 * 1024;
+                if let Ok(mut guard) = logs_for_js.lock()
+                    && guard.0.len() < MAX_LOG_LINES
+                    && guard.1 < MAX_LOG_BYTES
+                {
+                    let remaining = MAX_LOG_BYTES - guard.1;
+                    let capped = if msg.len() > remaining {
+                        let mut end = remaining;
+                        while end > 0 && !msg.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        msg[..end].to_string()
+                    } else {
+                        msg
+                    };
+                    guard.1 += capped.len();
+                    guard.0.push(capped);
                 }
             })
             .map_err(|e| format!("failed to bind __host_log: {e}"))?;
@@ -168,7 +184,7 @@ impl JsSandbox {
             .map_err(|_| format!("JS execution timed out after {effective_timeout:?}"))?
             .map_err(|e| format!("QuickJS job error: {e}"))??;
 
-        let captured_logs = logs.lock().map(|g| g.clone()).unwrap_or_default();
+        let captured_logs = logs.lock().map(|g| g.0.clone()).unwrap_or_default();
         Ok(SandboxOutput {
             value_json,
             logs: captured_logs,

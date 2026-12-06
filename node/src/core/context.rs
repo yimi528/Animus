@@ -66,6 +66,7 @@ pub enum ContextItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalContext {
     character_id: String,
+    active_experience_id: Option<Uuid>,
     items: Vec<ContextItem>,
     prefix_len: usize,
     applied_event_ids: BTreeSet<Uuid>,
@@ -148,10 +149,15 @@ impl LocalContext {
         let prefix_len = items.len();
         Self {
             character_id: state.character_id.clone(),
+            active_experience_id: resume_experience_id,
             items,
             prefix_len,
             applied_event_ids,
         }
+    }
+
+    pub fn set_active_experience_id(&mut self, experience_id: Uuid) {
+        self.active_experience_id = Some(experience_id);
     }
 
     pub fn character_id(&self) -> &str {
@@ -171,6 +177,13 @@ impl LocalContext {
         if event.character_id != self.character_id {
             return;
         }
+        if let Some(ev_exp_id) = event.payload.experience_id() {
+            match self.active_experience_id {
+                Some(active_id) if active_id != ev_exp_id => return,
+                None => self.active_experience_id = Some(ev_exp_id),
+                Some(_) => {}
+            }
+        }
         if !self.applied_event_ids.insert(event.event_id) {
             return;
         }
@@ -186,7 +199,7 @@ impl LocalContext {
             role: ContextRole::User,
             content: format!(
                 "[sync_directory_hint] Experience {} ({title}, {status}) was updated on device {}. Call experience.open if you need its latest stream.",
-                summary.experience_id, summary.source_device_id
+                summary.experience_id, summary.last_active_device_id
             ),
         });
     }

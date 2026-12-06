@@ -3,6 +3,10 @@ set -eu
 
 REPO_ROOT="${0:A:h:h}"
 APP_DIR="${1:-$HOME/Applications/Animus.app}"
+if [[ "$APP_DIR" != *.app || "$APP_DIR" == "/" || "$APP_DIR" == "$HOME" ]]; then
+  print -u2 "Refusing unsafe APP_DIR: $APP_DIR (must end with .app)"
+  exit 1
+fi
 DESKTOP_DIR="$REPO_ROOT/desktop"
 ASSETS_DIR="$DESKTOP_DIR/assets"
 ICON_SVG="$ASSETS_DIR/icon.svg"
@@ -17,10 +21,8 @@ fi
 
 mkdir -p "$(dirname "$APP_DIR")"
 
-# 1. Ensure desktop renderer & Electron main are built
-if [[ ! -f "$DESKTOP_DIR/dist/index.html" || ! -f "$DESKTOP_DIR/dist-electron/main.js" ]]; then
-  pnpm --dir "$DESKTOP_DIR" build
-fi
+# 1. Always build fresh desktop renderer & Electron main
+pnpm --dir "$DESKTOP_DIR" build
 
 # 2. Render icon.svg -> true-alpha 1024px icon.png -> Animus.icns using built-in macOS WebKit + iconutil
 if [[ -f "$ICON_SVG" ]]; then
@@ -65,6 +67,14 @@ class Renderer: NSObject, WKNavigationDelegate {
       exit(0)
     }
   }
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    fputs("SVG navigation failed: \(error)\n", stderr)
+    exit(1)
+  }
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    fputs("SVG provisional navigation failed: \(error)\n", stderr)
+    exit(1)
+  }
 }
 
 let app = NSApplication.shared
@@ -98,11 +108,14 @@ mkdir -p "$APP_DIR/Contents/Resources/app"
 /bin/cp -R "$DESKTOP_DIR/dist-electron" "$APP_DIR/Contents/Resources/app/"
 /bin/cp -R "$ASSETS_DIR" "$APP_DIR/Contents/Resources/app/"
 
-# Bundle compiled animus-node binary if available so Animus.app works standalone
+# Bundle compiled animus-node binary so Animus.app works standalone
 if [[ -x "$REPO_ROOT/node/target/release/animus-node" ]]; then
   /bin/cp "$REPO_ROOT/node/target/release/animus-node" "$APP_DIR/Contents/Resources/animus-node"
 elif [[ -x "$REPO_ROOT/node/target/debug/animus-node" ]]; then
   /bin/cp "$REPO_ROOT/node/target/debug/animus-node" "$APP_DIR/Contents/Resources/animus-node"
+else
+  print -u2 "animus-node binary not found in node/target/{release,debug}. Run 'cargo build --release' in node/ first."
+  exit 1
 fi
 
 # Install custom Animus icon and update Info.plist metadata

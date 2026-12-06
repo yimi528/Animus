@@ -8,7 +8,12 @@ export interface Env {
 }
 
 function checkAuth(request: Request, env: Env): Response | null {
-  if (!env.SYNC_TOKEN) return null;
+  if (!env.SYNC_TOKEN) {
+    return Response.json(
+      { error: "SYNC_TOKEN is not configured" },
+      { status: 503 },
+    );
+  }
   const auth = request.headers.get("Authorization") ?? "";
   if (auth !== `Bearer ${env.SYNC_TOKEN}`) {
     return Response.json({ error: "unauthorized" }, { status: 401 });
@@ -67,7 +72,15 @@ export default {
           const experienceId = decodeURIComponent(rawExpId);
           const limitParam = Number(url.searchParams.get("limit") ?? "500");
           const limit = Number.isFinite(limitParam) ? limitParam : 500;
-          const res = await handlePullExperienceStream(env.DB, characterId, experienceId, limit);
+          const afterSeqParam = Number(url.searchParams.get("after_seq") ?? "0");
+          const afterSeq = Number.isFinite(afterSeqParam) && afterSeqParam > 0 ? afterSeqParam : 0;
+          const res = await handlePullExperienceStream(
+            env.DB,
+            characterId,
+            experienceId,
+            limit,
+            afterSeq,
+          );
           return Response.json(res);
         }
       }

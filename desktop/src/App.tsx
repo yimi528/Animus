@@ -99,6 +99,9 @@ export const App: React.FC = () => {
 
   const [characters, setCharacters] = useState<CharacterConfig[]>([]);
   const [selectedCharId, setSelectedCharId] = useState<string | null>(null);
+  const selectedCharRef = useRef<string | null>(null);
+  selectedCharRef.current = selectedCharId;
+  const viewReqSeqRef = useRef(0);
   const [memory, setMemory] = useState<CharacterMemorySnapshot | null>(null);
 
   const [activeExpId, setActiveExpId] = useState<string | null>(null);
@@ -190,11 +193,15 @@ export const App: React.FC = () => {
 
   const refreshCharacterView = useCallback(
     async (cid: string) => {
+      const seq = ++viewReqSeqRef.current;
       try {
         const [mem, stream] = await Promise.all([
           client.getMemory(cid),
           client.getActiveStream(cid),
         ]);
+        if (viewReqSeqRef.current !== seq || selectedCharRef.current !== cid) {
+          return;
+        }
         setMemory(mem);
         setActiveExpId(stream.experience_id);
         setChatItems(convertStreamToChatItems(stream));
@@ -219,26 +226,33 @@ export const App: React.FC = () => {
     }
   }, [selectedCharId, refreshCharacterView]);
 
-  // Subscribe to global proactive server SSE events (background wakeups & metered prompts)
+  // Subscribe to global proactive server SSE events with automatic reconnect
   useEffect(() => {
     const controller = new AbortController();
-    (async () => {
-      try {
-        for await (const ev of client.streamServerEvents(controller.signal)) {
-          if (ev.type === "metered_prompt_pending") {
-            void refreshGlobal();
-          } else if (ev.type === "character_stream" && ev.character_id === selectedCharId) {
-            if (ev.event.type === "turn_completed") {
-              void refreshCharacterView(ev.character_id);
+    void (async () => {
+      while (!controller.signal.aborted) {
+        try {
+          for await (const ev of client.streamServerEvents(controller.signal)) {
+            if (ev.type === "metered_prompt_pending") {
+              void refreshGlobal();
+            } else if (
+              ev.type === "character_stream" &&
+              ev.character_id === selectedCharRef.current
+            ) {
+              if (ev.event.type === "turn_completed") {
+                void refreshCharacterView(ev.character_id);
+              }
             }
           }
+        } catch {
+          // disconnected or aborted
         }
-      } catch {
-        // disconnected or aborted
+        if (controller.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 2000));
       }
     })();
     return () => controller.abort();
-  }, [client, selectedCharId, refreshGlobal, refreshCharacterView]);
+  }, [client, refreshGlobal, refreshCharacterView]);
 
   async function runWithErrorSurface(fn: () => Promise<void>) {
     setErrorBanner(null);
@@ -246,6 +260,7 @@ export const App: React.FC = () => {
       await fn();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
+      throw err;
     }
   }
 
@@ -368,7 +383,7 @@ export const App: React.FC = () => {
     } finally {
       setIsStreaming(false);
       abortRef.current = null;
-      if (!streamError) {
+      if (!streamError && selectedCharRef.current === selectedCharId) {
         await refreshCharacterView(selectedCharId);
       }
       void refreshGlobal();

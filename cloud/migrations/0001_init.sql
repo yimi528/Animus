@@ -18,6 +18,9 @@ CREATE INDEX IF NOT EXISTS idx_cloud_events_channel_seq
 CREATE INDEX IF NOT EXISTS idx_cloud_events_character_seq
     ON cloud_events (character_id, cloud_seq);
 
+CREATE INDEX IF NOT EXISTS idx_cloud_events_exp_stream
+    ON cloud_events (character_id, experience_id, channel, cloud_seq);
+
 CREATE TABLE IF NOT EXISTS memory_revisions (
     character_id     TEXT    NOT NULL,
     layer            TEXT    NOT NULL CHECK (layer IN ('self_identity', 'user_long_term', 'user_recent')),

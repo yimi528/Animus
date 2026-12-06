@@ -1,5 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
+use std::time::Duration;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl};
@@ -119,16 +120,25 @@ impl P2pNode {
                 let notify_c = notify_tx.clone();
 
                 tokio::spawn(async move {
-                    let Ok(conn) = incoming.await else {
+                    let Ok(Ok(conn)) =
+                        tokio::time::timeout(Duration::from_secs(15), incoming).await
+                    else {
                         return;
                     };
                     let remote_peer_id = conn.remote_id().to_string();
-                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                    let Ok(Ok((mut send, mut recv))) =
+                        tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await
+                    else {
                         return;
                     };
 
-                    let response = match recv.read_to_end(MAX_RPC_BYTES).await {
-                        Ok(raw) => match serde_json::from_slice::<RpcRequest>(&raw) {
+                    let response = match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        recv.read_to_end(MAX_RPC_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(raw)) => match serde_json::from_slice::<RpcRequest>(&raw) {
                             Ok(req) => {
                                 dispatch_request(
                                     &remote_peer_id,
@@ -147,9 +157,13 @@ impl P2pNode {
                                 message: format!("invalid RPC JSON: {e}"),
                             },
                         },
-                        Err(e) => RpcResponse::Error {
+                        Ok(Err(e)) => RpcResponse::Error {
                             code: "bad_request".to_string(),
                             message: format!("failed to read RPC request: {e}"),
+                        },
+                        Err(_) => RpcResponse::Error {
+                            code: "timeout".to_string(),
+                            message: "RPC request read timed out".to_string(),
                         },
                     };
 
@@ -157,7 +171,7 @@ impl P2pNode {
                         let _ = send.write_all(&bytes).await;
                     }
                     let _ = send.finish();
-                    let _ = conn.closed().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
                 });
             }
         });
@@ -191,35 +205,39 @@ impl P2pNode {
         target: EndpointAddr,
         request: RpcRequest,
     ) -> Result<RpcResponse, String> {
-        let conn = self
-            .endpoint
-            .connect(target, ANIMUS_RPC_ALPN)
-            .await
-            .map_err(|e| format!("failed to connect to peer: {e}"))?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let conn = self
+                .endpoint
+                .connect(target, ANIMUS_RPC_ALPN)
+                .await
+                .map_err(|e| format!("failed to connect to peer: {e}"))?;
 
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| format!("failed to open bidirectional QUIC stream: {e}"))?;
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| format!("failed to open bidirectional QUIC stream: {e}"))?;
 
-        let req_bytes =
-            serde_json::to_vec(&request).map_err(|e| format!("serialize RPC request: {e}"))?;
-        send.write_all(&req_bytes)
-            .await
-            .map_err(|e| format!("write RPC request: {e}"))?;
-        send.finish()
-            .map_err(|e| format!("finish RPC request stream: {e}"))?;
+            let req_bytes =
+                serde_json::to_vec(&request).map_err(|e| format!("serialize RPC request: {e}"))?;
+            send.write_all(&req_bytes)
+                .await
+                .map_err(|e| format!("write RPC request: {e}"))?;
+            send.finish()
+                .map_err(|e| format!("finish RPC request stream: {e}"))?;
 
-        let resp_bytes = recv
-            .read_to_end(MAX_RPC_BYTES)
-            .await
-            .map_err(|e| format!("read RPC response: {e}"))?;
+            let resp_bytes = recv
+                .read_to_end(MAX_RPC_BYTES)
+                .await
+                .map_err(|e| format!("read RPC response: {e}"))?;
 
-        let resp: RpcResponse = serde_json::from_slice(&resp_bytes)
-            .map_err(|e| format!("parse RPC response: {e}"))?;
+            let resp: RpcResponse = serde_json::from_slice(&resp_bytes)
+                .map_err(|e| format!("parse RPC response: {e}"))?;
 
-        conn.close(0u32.into(), b"done");
-        Ok(resp)
+            conn.close(0u32.into(), b"done");
+            Ok(resp)
+        })
+        .await
+        .map_err(|_| "P2P RPC timed out after 30s".to_string())?
     }
 
     /// Read an unconfirmed tail from a paired device without committing it locally.

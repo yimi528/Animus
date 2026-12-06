@@ -16,6 +16,16 @@ const PRIORITY_TYPES = new Set([
   "experience_updated",
 ]);
 
+const ALLOWED_CLIENT_EVENT_TYPES = new Set([
+  "memory_updated",
+  "experience_created",
+  "experience_updated",
+  "input_recorded",
+  "agent_step_completed",
+  "compact_checkpoint",
+  "event_revoked",
+]);
+
 const VALID_MEMORY_LAYERS = new Set([
   "self_identity",
   "user_long_term",
@@ -50,7 +60,13 @@ export async function handleSync(db: D1Database, req: SyncRequest): Promise<Sync
   const limit = Math.min(Math.max(req.limit ?? 200, 1), 500);
 
   for (const ev of req.pending_events) {
-    if (!ev.event_id || !ev.character_id || !ev.source_device_id || !ev.payload?.type) {
+    if (
+      !ev.event_id ||
+      !ev.character_id ||
+      !ev.source_device_id ||
+      !ev.payload?.type ||
+      !ALLOWED_CLIENT_EVENT_TYPES.has(ev.payload.type)
+    ) {
       rejected_event_ids.push(ev.event_id ?? "");
       continue;
     }
@@ -314,6 +330,23 @@ async function recordConflict(
   baseRevision: number,
   localContent: string,
 ): Promise<void> {
+  // Idempotency guard: if a previous retry already recorded a conflict for this
+  // rejected_event_id, do not append a duplicate conflict_recorded event.
+  const existingConflict = await db
+    .prepare(
+      `SELECT event_id FROM cloud_events
+       WHERE character_id = ?1
+         AND channel = 'priority'
+         AND json_extract(payload_json, '$.type') = 'conflict_recorded'
+         AND json_extract(payload_json, '$.rejected_event_id') = ?2
+       LIMIT 1`,
+    )
+    .bind(ev.character_id, ev.event_id)
+    .first<{ event_id: string }>();
+  if (existingConflict) {
+    return;
+  }
+
   const current = await db
     .prepare(
       `SELECT current_revision FROM memory_revisions
@@ -396,17 +429,23 @@ export async function handlePullExperienceStream(
   characterId: string,
   experienceId: string,
   limitRaw?: number,
-): Promise<{ experience_id: string; events: CloudEventRecord[] }> {
+  afterSeq = 0,
+): Promise<{
+  experience_id: string;
+  events: CloudEventRecord[];
+  next_cursor: number;
+  has_more: boolean;
+}> {
   const limit = Math.min(Math.max(limitRaw ?? 500, 1), 1000);
   const pulled = await db
     .prepare(
       `SELECT cloud_seq, event_id, character_id, occurred_at, source_device_id, payload_json
        FROM cloud_events
-       WHERE character_id = ?1 AND experience_id = ?2 AND channel = 'stream'
+       WHERE character_id = ?1 AND experience_id = ?2 AND channel = 'stream' AND cloud_seq > ?3
        ORDER BY cloud_seq ASC
-       LIMIT ?3`,
+       LIMIT ?4`,
     )
-    .bind(characterId, experienceId, limit)
+    .bind(characterId, experienceId, afterSeq, limit + 1)
     .all<{
       cloud_seq: number;
       event_id: string;
@@ -416,7 +455,11 @@ export async function handlePullExperienceStream(
       payload_json: string;
     }>();
 
-  const events: CloudEventRecord[] = (pulled.results ?? []).map((row) => ({
+  const allRows = pulled.results ?? [];
+  const has_more = allRows.length > limit;
+  const rows = has_more ? allRows.slice(0, limit) : allRows;
+
+  const events: CloudEventRecord[] = rows.map((row) => ({
     cloud_seq: row.cloud_seq,
     event: {
       event_id: row.event_id,
@@ -427,5 +470,8 @@ export async function handlePullExperienceStream(
     },
   }));
 
-  return { experience_id: experienceId, events };
+  const next_cursor =
+    events.length > 0 ? events[events.length - 1]!.cloud_seq : afterSeq;
+
+  return { experience_id: experienceId, events, next_cursor, has_more };
 }

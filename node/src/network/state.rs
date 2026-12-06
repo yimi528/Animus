@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -51,6 +51,8 @@ pub struct ApiState {
     /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
     /// stays warm across turns and same-character messages/wakeups serialize cleanly.
     runtimes: Arc<Mutex<HashMap<String, Arc<AsyncMutex<CharacterRuntime>>>>>,
+    /// Characters marked for reload on next serialized acquisition (never drops the mutex).
+    stale_runtimes: Arc<Mutex<HashSet<String>>>,
     events_tx: broadcast::Sender<ServerPushEvent>,
     /// Optional custom provider (used by tests or custom backends).
     pub llm_override: Option<Arc<dyn LlmProvider>>,
@@ -79,6 +81,7 @@ impl ApiState {
             p2p: None,
             coordinator,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
+            stale_runtimes: Arc::new(Mutex::new(HashSet::new())),
             events_tx,
             llm_override: None,
             api_token: None,
@@ -124,31 +127,54 @@ impl ApiState {
     /// Returns the cached live `CharacterRuntime` for `character_id`, loading it
     /// once on first access. Different characters run concurrently; same-character
     /// turns and background wakeups serialize via the per-character `AsyncMutex`.
+    /// If the character was marked stale via `evict_runtime`, reloads in place
+    /// while holding the unique mutex so two instances can never run concurrently.
     pub async fn get_or_load_runtime(
         &self,
         character_id: &str,
     ) -> Result<Arc<AsyncMutex<CharacterRuntime>>, String> {
-        if let Some(existing) = self.runtimes.lock().unwrap().get(character_id).cloned() {
-            return Ok(existing);
+        let existing = self.runtimes.lock().unwrap().get(character_id).cloned();
+        if let Some(rt_arc) = existing {
+            let needs_reload = self
+                .stale_runtimes
+                .lock()
+                .unwrap()
+                .contains(character_id);
+            if needs_reload {
+                let mut guard = rt_arc.lock().await;
+                if self.stale_runtimes.lock().unwrap().remove(character_id) {
+                    *guard = self.open_character_runtime(character_id).await?;
+                }
+            }
+            return Ok(rt_arc);
         }
 
         let loaded = self.open_character_runtime(character_id).await?;
         let mut guard = self.runtimes.lock().unwrap();
+        self.stale_runtimes.lock().unwrap().remove(character_id);
         let entry = guard
             .entry(character_id.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(loaded)));
         Ok(Arc::clone(entry))
     }
 
-    /// Evicts a single character's cached runtime so the next turn rebuilds its
-    /// `LocalContext` from the latest config/memory/ledger.
+    /// Marks a single character's cached runtime stale so the next turn reloads
+    /// it in-place under the existing per-character mutex without breaking
+    /// serialization for any in-flight turn.
     pub fn evict_runtime(&self, character_id: &str) {
-        self.runtimes.lock().unwrap().remove(character_id);
+        if self.runtimes.lock().unwrap().contains_key(character_id) {
+            self.stale_runtimes
+                .lock()
+                .unwrap()
+                .insert(character_id.to_string());
+        }
     }
 
-    /// Evicts all cached runtimes (e.g. after hot-reloading global LLM/sandbox config).
+    /// Marks all cached runtimes stale (e.g. after hot-reloading global config).
     pub fn evict_all_runtimes(&self) {
-        self.runtimes.lock().unwrap().clear();
+        let keys: Vec<String> = self.runtimes.lock().unwrap().keys().cloned().collect();
+        let mut stale = self.stale_runtimes.lock().unwrap();
+        stale.extend(keys);
     }
 
     /// Spawns a background loop that receives completed `bash` task notices,
@@ -171,34 +197,37 @@ impl ApiState {
                 let Some(cid) = notice.character_id.clone() else {
                     continue;
                 };
-                let Ok(rt_arc) = state.get_or_load_runtime(&cid).await else {
-                    continue;
-                };
+                let task_state = state.clone();
+                tokio::spawn(async move {
+                    let Ok(rt_arc) = task_state.get_or_load_runtime(&cid).await else {
+                        return;
+                    };
 
-                let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
-                let forward_state = state.clone();
-                let forward_cid = cid.clone();
-                let forward_task = tokio::spawn(async move {
-                    while let Some(ev) = stream_rx.recv().await {
-                        forward_state.publish_event(ServerPushEvent::CharacterStream {
-                            character_id: forward_cid.clone(),
-                            event: ev,
-                        });
+                    let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+                    let forward_state = task_state.clone();
+                    let forward_cid = cid.clone();
+                    let forward_task = tokio::spawn(async move {
+                        while let Some(ev) = stream_rx.recv().await {
+                            forward_state.publish_event(ServerPushEvent::CharacterStream {
+                                character_id: forward_cid.clone(),
+                                event: ev,
+                            });
+                        }
+                    });
+
+                    let mut rt = rt_arc.lock().await;
+                    if let Err(err) = rt
+                        .handle_task_completion_stream(&notice, true, stream_tx.clone())
+                        .await
+                    {
+                        let _ = stream_tx
+                            .send(RuntimeStreamEvent::Error { message: err })
+                            .await;
                     }
+                    drop(rt);
+                    drop(stream_tx);
+                    let _ = forward_task.await;
                 });
-
-                let mut rt = rt_arc.lock().await;
-                if let Err(err) = rt
-                    .handle_task_completion_stream(&notice, true, stream_tx.clone())
-                    .await
-                {
-                    let _ = stream_tx
-                        .send(RuntimeStreamEvent::Error { message: err })
-                        .await;
-                }
-                drop(rt);
-                drop(stream_tx);
-                let _ = forward_task.await;
             }
         })
     }
@@ -213,29 +242,63 @@ impl ApiState {
         if rejected == 0 && pulled == 0 {
             return Ok(0);
         }
+        self.run_post_sync_fix_and_refresh(pulled).await
+    }
 
+    pub async fn run_post_sync_fix_and_refresh(&self, pulled: usize) -> Result<usize, String> {
         let characters = self.list_characters()?;
         let device_id = self.config_snapshot().device_id;
         let llm = self.current_llm();
         let mut total_resolved = 0usize;
 
         for ch in characters {
-            let outcome = ConflictFixEngine::resolve_open_conflicts(
+            match ConflictFixEngine::resolve_open_conflicts(
                 &ch.character_id,
                 &device_id,
                 &ch.model,
                 &self.store,
                 &llm,
             )
-            .await?;
-            if !outcome.resolved_conflict_ids.is_empty() {
-                total_resolved += outcome.resolved_conflict_ids.len();
-                self.evict_runtime(&ch.character_id);
+            .await
+            {
+                Ok(outcome) => {
+                    if !outcome.resolved_conflict_ids.is_empty() {
+                        total_resolved += outcome.resolved_conflict_ids.len();
+                        self.evict_runtime(&ch.character_id);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warning: conflict fix failed for character `{}`: {err}",
+                        ch.character_id
+                    );
+                }
             }
         }
 
         if total_resolved > 0 {
             let _ = self.coordinator.sync_priority_once().await?;
+        }
+
+        // Refresh warm cached runtimes so remote Memory updates rebuild context
+        // and remote Experience updates append directory hints (AGENTS.md §6.3).
+        if pulled > 0 {
+            let cached: Vec<(String, Arc<AsyncMutex<CharacterRuntime>>)> = self
+                .runtimes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect();
+            for (cid, rt_arc) in cached {
+                if self.stale_runtimes.lock().unwrap().contains(&cid) {
+                    continue;
+                }
+                let mut rt = rt_arc.lock().await;
+                if let Err(err) = rt.refresh_from_ledger().await {
+                    eprintln!("warning: failed to refresh runtime `{cid}` after sync: {err}");
+                }
+            }
         }
         Ok(total_resolved)
     }
@@ -479,7 +542,8 @@ impl ApiState {
             self.coordinator.cloud_client(),
         )?;
 
-        CharacterRuntime::load(
+        let coordinator = self.coordinator.clone();
+        let rt = CharacterRuntime::load(
             char_cfg,
             node_cfg.device_id,
             self.store.clone(),
@@ -487,6 +551,9 @@ impl ApiState {
             plugins,
             sandbox,
         )
-        .await
+        .await?;
+        Ok(rt.with_priority_notifier(Arc::new(move || {
+            coordinator.notify_priority_change();
+        })))
     }
 }

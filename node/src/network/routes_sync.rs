@@ -91,12 +91,17 @@ async fn trigger_priority_sync(
     State(state): State<ApiState>,
 ) -> Result<Json<PrioritySyncResponse>, (StatusCode, String)> {
     match state.coordinator.sync_priority_once().await {
-        Ok(Some((acked_count, rejected_count, pulled_count))) => Ok(Json(PrioritySyncResponse {
-            cloud_configured: true,
-            acked_count,
-            rejected_count,
-            pulled_count,
-        })),
+        Ok(Some((acked_count, rejected_count, pulled_count))) => {
+            if rejected_count > 0 || pulled_count > 0 {
+                let _ = state.run_post_sync_fix_and_refresh(pulled_count).await;
+            }
+            Ok(Json(PrioritySyncResponse {
+                cloud_configured: true,
+                acked_count,
+                rejected_count,
+                pulled_count,
+            }))
+        }
         Ok(None) => Ok(Json(PrioritySyncResponse {
             cloud_configured: false,
             acked_count: 0,

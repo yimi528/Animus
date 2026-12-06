@@ -99,16 +99,27 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResponsesClient {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
 }
 
+impl std::fmt::Debug for ResponsesClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponsesClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &if self.api_key.is_empty() { "<empty>" } else { "<redacted>" })
+            .finish()
+    }
+}
+
 impl ResponsesClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(120));
         if let Ok(ca_path) = std::env::var("SSL_CERT_FILE")
             && let Ok(pem) = std::fs::read(&ca_path)
             && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
@@ -212,24 +223,29 @@ impl LlmProvider for ResponsesClient {
             }
 
             let mut byte_stream = resp.bytes_stream();
-            let mut buffer = String::new();
+            let mut raw_buffer: Vec<u8> = Vec::new();
             let mut final_output: Option<Vec<ModelOutputItem>> = None;
             let mut fallback_text = String::new();
 
             while let Some(chunk) = byte_stream.next().await {
                 let chunk = chunk.map_err(|e| format!("SSE stream read error: {e}"))?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                raw_buffer.extend_from_slice(&chunk);
 
-                while let Some(sep_idx) = buffer.find("\n\n") {
-                    let frame = buffer[..sep_idx].to_string();
-                    buffer.drain(..sep_idx + 2);
+                while let Some((sep_idx, sep_len)) = find_sse_delimiter(&raw_buffer) {
+                    let frame_bytes: Vec<u8> = raw_buffer.drain(..sep_idx).collect();
+                    raw_buffer.drain(..sep_len);
+                    let frame = String::from_utf8_lossy(&frame_bytes);
                     process_sse_frame(&frame, &delta_tx, &mut final_output, &mut fallback_text)
                         .await?;
                 }
             }
 
-            if !buffer.trim().is_empty() {
-                process_sse_frame(&buffer, &delta_tx, &mut final_output, &mut fallback_text).await?;
+            if !raw_buffer.is_empty() {
+                let frame = String::from_utf8_lossy(&raw_buffer);
+                if !frame.trim().is_empty() {
+                    process_sse_frame(&frame, &delta_tx, &mut final_output, &mut fallback_text)
+                        .await?;
+                }
             }
 
             if let Some(items) = final_output {
@@ -243,6 +259,25 @@ impl LlmProvider for ResponsesClient {
             }
         })
     }
+}
+
+fn find_sse_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
 }
 
 async fn process_sse_frame(

@@ -309,18 +309,18 @@ export class AnimusClient {
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        let sepIdx = buffer.indexOf("\n\n");
-        while (sepIdx !== -1) {
-          const frame = buffer.slice(0, sepIdx);
-          buffer = buffer.slice(sepIdx + 2);
-          const parsed = parseSseFrame(frame);
+        let extracted = extractSseFrame(buffer);
+        while (extracted) {
+          buffer = extracted.rest;
+          const parsed = parseSseFrame(extracted.frame);
           if (parsed) {
             yield parsed;
           }
-          sepIdx = buffer.indexOf("\n\n");
+          extracted = extractSseFrame(buffer);
         }
       }
 
+      buffer += decoder.decode();
       if (buffer.trim().length > 0) {
         const parsed = parseSseFrame(buffer);
         if (parsed) {
@@ -363,15 +363,22 @@ export class AnimusClient {
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        let sepIdx = buffer.indexOf("\n\n");
-        while (sepIdx !== -1) {
-          const frame = buffer.slice(0, sepIdx);
-          buffer = buffer.slice(sepIdx + 2);
-          const parsed = parseSseJson<ServerPushEvent>(frame);
+        let extracted = extractSseFrame(buffer);
+        while (extracted) {
+          buffer = extracted.rest;
+          const parsed = parseSseJson<ServerPushEvent>(extracted.frame);
           if (parsed) {
             yield parsed;
           }
-          sepIdx = buffer.indexOf("\n\n");
+          extracted = extractSseFrame(buffer);
+        }
+      }
+
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        const parsed = parseSseJson<ServerPushEvent>(buffer);
+        if (parsed) {
+          yield parsed;
         }
       }
     } finally {
@@ -396,6 +403,16 @@ export class AnimusClient {
   }
 }
 
+function extractSseFrame(buffer: string): { frame: string; rest: string } | null {
+  const lfIdx = buffer.indexOf("\n\n");
+  const crlfIdx = buffer.indexOf("\r\n\r\n");
+  if (lfIdx === -1 && crlfIdx === -1) return null;
+  if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx < lfIdx)) {
+    return { frame: buffer.slice(0, crlfIdx), rest: buffer.slice(crlfIdx + 4) };
+  }
+  return { frame: buffer.slice(0, lfIdx), rest: buffer.slice(lfIdx + 2) };
+}
+
 function parseSseFrame(frame: string): RuntimeStreamEvent | null {
   return parseSseJson<RuntimeStreamEvent>(frame);
 }
@@ -409,7 +426,11 @@ function parseSseJson<T>(frame: string): T | null {
     }
   }
   if (dataLines.length === 0) return null;
-  const payload = dataLines.join("\n");
+  const payload = dataLines.join("\n").trim();
   if (!payload || payload === "[DONE]") return null;
-  return JSON.parse(payload) as T;
+  try {
+    return JSON.parse(payload) as T;
+  } catch {
+    return null;
+  }
 }

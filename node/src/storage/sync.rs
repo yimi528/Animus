@@ -71,16 +71,27 @@ struct LeaseRequestWire<'a> {
 
 /// HTTP client for the Cloudflare Workers + D1 authoritative ledger.
 /// All sync mutations apply to local SQLite atomically via `StoreHandle`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CloudSyncClient {
     http: reqwest::Client,
     base_url: String,
     token: Option<String>,
 }
 
+impl std::fmt::Debug for CloudSyncClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudSyncClient")
+            .field("base_url", &self.base_url)
+            .field("token", &if self.token.is_some() { "<redacted>" } else { "<none>" })
+            .finish()
+    }
+}
+
 impl CloudSyncClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30));
         if let Ok(ca_path) = std::env::var("SSL_CERT_FILE")
             && let Ok(pem) = std::fs::read(&ca_path)
             && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
@@ -307,7 +318,8 @@ impl CloudSyncClient {
     }
 
     /// Pulls a single experience's authoritative `stream` events on demand from
-    /// Cloudflare D1 and caches them locally without advancing the global `stream` cursor.
+    /// Cloudflare D1 (paginating with `after_seq`) and caches them locally
+    /// without advancing the global `stream` cursor.
     pub async fn pull_experience_stream(
         &self,
         store: &StoreHandle,
@@ -315,53 +327,71 @@ impl CloudSyncClient {
         experience_id: Uuid,
         limit: usize,
     ) -> Result<usize, String> {
-        let limit = limit.clamp(1, 1000);
-        let url = format!(
-            "{}/api/v1/characters/{}/experiences/{}/stream?limit={}",
-            self.base_url, character_id, experience_id, limit
-        );
-        let mut req = self.http.get(&url);
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
+        let page_limit = limit.clamp(1, 1000);
+        let encoded_cid = percent_encode_path_segment(character_id);
+        let mut after_seq: u64 = 0;
+        let mut total_pulled = 0usize;
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("cloud experience pull failed: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("cloud experience pull HTTP {status}: {body}"));
-        }
+        for _ in 0..20 {
+            let url = format!(
+                "{}/api/v1/characters/{}/experiences/{}/stream?limit={}&after_seq={}",
+                self.base_url, encoded_cid, experience_id, page_limit, after_seq
+            );
+            let mut req = self.http.get(&url);
+            if let Some(tok) = &self.token {
+                req = req.bearer_auth(tok);
+            }
 
-        let wire: CloudExperienceStreamWire = resp
-            .json()
-            .await
-            .map_err(|e| format!("invalid cloud experience stream JSON: {e}"))?;
-        let pulled_count = wire.events.len();
-        if pulled_count == 0 {
-            return Ok(0);
-        }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("cloud experience pull failed: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("cloud experience pull HTTP {status}: {body}"));
+            }
 
-        let batch = SyncBatch {
-            channel: SyncChannel::Stream,
-            acked: Vec::new(),
-            rejected_event_ids: Vec::new(),
-            remote_events: wire
+            let wire: CloudExperienceStreamWire = resp
+                .json()
+                .await
+                .map_err(|e| format!("invalid cloud experience stream JSON: {e}"))?;
+            let page_count = wire.events.len();
+            if page_count == 0 {
+                break;
+            }
+
+            let last_seq = wire
                 .events
-                .into_iter()
-                .map(|r| (r.cloud_seq, r.event))
-                .collect(),
-            // Never advance global stream cursor on a targeted single-experience pull.
-            new_cursor: None,
-        };
-        store
-            .apply_sync_batch(batch)
-            .await
-            .map_err(|e| format!("failed to cache pulled experience stream: {e}"))?;
+                .last()
+                .map(|r| r.cloud_seq)
+                .unwrap_or(after_seq);
 
-        Ok(pulled_count)
+            let batch = SyncBatch {
+                channel: SyncChannel::Stream,
+                acked: Vec::new(),
+                rejected_event_ids: Vec::new(),
+                remote_events: wire
+                    .events
+                    .into_iter()
+                    .map(|r| (r.cloud_seq, r.event))
+                    .collect(),
+                // Never advance global stream cursor on a targeted single-experience pull.
+                new_cursor: None,
+            };
+            store
+                .apply_sync_batch(batch)
+                .await
+                .map_err(|e| format!("failed to cache pulled experience stream: {e}"))?;
+
+            total_pulled += page_count;
+            if page_count < page_limit || last_seq <= after_seq {
+                break;
+            }
+            after_seq = last_seq;
+        }
+
+        Ok(total_pulled)
     }
 
     /// Attempts to acquire or renew a global exclusive task lease (e.g. Dreaming, Heartbeat).
@@ -493,4 +523,16 @@ fn channel_wire_name(channel: SyncChannel) -> &'static str {
         SyncChannel::Priority => "priority",
         SyncChannel::Stream => "stream",
     }
+}
+
+fn percent_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
