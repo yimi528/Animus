@@ -320,3 +320,150 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     assert!(ctx_json.contains("The answer is 42."));
     assert!(ctx_json.contains("whiteboard.read"));
 }
+
+struct ImageInspectLlm {
+    turn: AtomicUsize,
+}
+
+impl LlmProvider for ImageInspectLlm {
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        use animus_node::core::{FunctionCallOutputContent, InputContentPart};
+
+        let step = self.turn.fetch_add(1, Ordering::SeqCst);
+        let saw_image = request.input.iter().any(|item| {
+            matches!(
+                item,
+                ContextItem::FunctionCallOutput {
+                    output: FunctionCallOutputContent::Parts(parts),
+                    ..
+                } if parts.iter().any(|p| matches!(
+                    p,
+                    InputContentPart::InputImage { image_url }
+                        if image_url.starts_with("data:image/png;base64,")
+                ))
+            )
+        });
+
+        Box::pin(async move {
+            if step == 0 {
+                Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "call_img_1".into(),
+                    tool_name: RUN_JS_TOOL_NAME.into(),
+                    arguments_json: json!({
+                        "code": r#"return await callTool("read", { path: "diagram.png" });"#
+                    })
+                    .to_string(),
+                }])
+            } else {
+                assert!(saw_image, "second turn must receive InputImage part");
+                Ok(vec![ModelOutputItem::Message {
+                    text: "Saw the PNG diagram.".into(),
+                }])
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn runtime_read_image_delivers_input_image_and_hydrates_or_falls_back_on_reload() {
+    use animus_node::core::{FunctionCallOutputContent, InputContentPart};
+    use animus_node::runtime::tools::fs::ReadTool;
+
+    let dir = TempDir::new("runtime-read-img");
+    let paths = DataPaths::from_root(&dir.path);
+    let img_path = dir.path.join("diagram.png");
+    let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad];
+    std::fs::write(&img_path, png).unwrap();
+
+    let config = CharacterConfig::new("cloudra", "Cloudra", "Be concise.", "gpt-5");
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    plugins
+        .register_plugin("fs", None, vec![Arc::new(ReadTool::new(dir.path.clone()))])
+        .unwrap();
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+    let llm = Arc::new(ImageInspectLlm {
+        turn: AtomicUsize::new(0),
+    });
+
+    let mut runtime = CharacterRuntime::load(
+        config.clone(),
+        "mac",
+        store.clone(),
+        llm.clone(),
+        plugins.clone(),
+        sandbox.clone(),
+    )
+    .await
+    .unwrap();
+
+    let outcome = runtime
+        .handle_user_input("Look at diagram.png")
+        .await
+        .expect("image turn");
+    assert_eq!(outcome.final_message.as_deref(), Some("Saw the PNG diagram."));
+    drop(runtime);
+
+    // Reload while local image file still exists -> hydrated back into InputImage.
+    let reloaded_ok = CharacterRuntime::load(
+        config.clone(),
+        "mac",
+        store.clone(),
+        llm.clone(),
+        plugins.clone(),
+        sandbox.clone(),
+    )
+    .await
+    .unwrap();
+    let has_hydrated_image = reloaded_ok.context().items().iter().any(|item| {
+        matches!(
+            item,
+            ContextItem::FunctionCallOutput {
+                output: FunctionCallOutputContent::Parts(parts),
+                ..
+            } if parts.iter().any(|p| matches!(
+                p,
+                InputContentPart::InputImage { image_url }
+                    if image_url.starts_with("data:image/png;base64,")
+            ))
+        )
+    });
+    assert!(
+        has_hydrated_image,
+        "reloaded local context must hydrate existing local image"
+    );
+    drop(reloaded_ok);
+
+    // Delete image file and reload -> graceful fallback to [image_unavailable: ...].
+    std::fs::remove_file(&img_path).unwrap();
+    let reloaded_missing = CharacterRuntime::load(
+        config,
+        "mac",
+        store,
+        llm,
+        plugins,
+        sandbox,
+    )
+    .await
+    .unwrap();
+    let fallback_ok = reloaded_missing.context().items().iter().any(|item| {
+        matches!(
+            item,
+            ContextItem::FunctionCallOutput {
+                output: FunctionCallOutputContent::Parts(parts),
+                ..
+            } if parts.len() == 1
+                && matches!(
+                    &parts[0],
+                    InputContentPart::InputText { text } if text.contains("[image_unavailable:")
+                )
+        )
+    });
+    assert!(
+        fallback_ok,
+        "reloaded context after image deletion must fall back to [image_unavailable:]"
+    );
+}

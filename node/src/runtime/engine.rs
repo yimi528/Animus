@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use super::llm::{
 use super::plugin::PluginRegistry;
 use super::sandbox::JsSandbox;
 use super::tools::TaskCompletionNotice;
+use super::tools::fs::read_local_image_data_url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -108,13 +110,14 @@ impl CharacterRuntime {
         let state = CoreState::fold(&config.character_id, &events);
 
         let resume_exp = state.resolve_active_experience_for_device(&device_id);
-        let stream = match resume_exp {
+        let mut stream = match resume_exp {
             Some(exp_id) => store
                 .load_experience_stream(&config.character_id, exp_id)
                 .await
                 .map_err(|e| format!("failed to load experience stream: {e}"))?,
             None => Vec::new(),
         };
+        hydrate_local_attachments(&mut stream, &device_id);
 
         let instructions = format!(
             "{}\n\n{}",
@@ -177,7 +180,7 @@ impl CharacterRuntime {
 
         if memory_changed {
             let resume_exp = new_state.resolve_active_experience_for_device(&self.device_id);
-            let stream = match resume_exp {
+            let mut stream = match resume_exp {
                 Some(exp_id) => self
                     .store
                     .load_experience_stream(&self.config.character_id, exp_id)
@@ -185,6 +188,7 @@ impl CharacterRuntime {
                     .map_err(|e| format!("failed to reload experience stream: {e}"))?,
                 None => Vec::new(),
             };
+            hydrate_local_attachments(&mut stream, &self.device_id);
             let instructions = format!(
                 "{}\n\n{}",
                 self.config.base_instructions.trim(),
@@ -258,11 +262,12 @@ impl CharacterRuntime {
                 .await
                 .map_err(|e| format!("reload ledger after compact: {e}"))?;
             self.state = CoreState::fold(&self.config.character_id, &events);
-            let stream = self
+            let mut stream = self
                 .store
                 .load_experience_stream(&self.config.character_id, exp_id)
                 .await
                 .map_err(|e| format!("reload stream after compact: {e}"))?;
+            hydrate_local_attachments(&mut stream, &self.device_id);
             let instructions = format!(
                 "{}\n\n{}",
                 self.config.base_instructions.trim(),
@@ -602,17 +607,22 @@ impl CharacterRuntime {
             )
             .await
         {
-            Ok(out) => {
+            Ok(mut out) => {
                 let text = if out.logs.is_empty() {
                     out.value_json
                 } else {
                     format!("logs:\n{}\nresult:\n{}", out.logs.join("\n"), out.value_json)
                 };
+                for att in &mut out.attachments {
+                    if att.source_device_id.is_none() {
+                        att.source_device_id = Some(self.device_id.clone());
+                    }
+                }
                 ToolCallResult {
                     call_id: call_id.to_string(),
                     output: text,
                     is_error: false,
-                    attachments: Vec::new(),
+                    attachments: out.attachments,
                 }
             }
             Err(err) => ToolCallResult {
@@ -688,5 +698,33 @@ impl CharacterRuntime {
             payload,
         )
         .map_err(|e| format!("invalid event envelope: {e}"))
+    }
+}
+
+/// Imperative-shell replay hydration: fills transient `inline_data_url` for
+/// image attachments that belong to this device and are still readable on disk.
+/// Remote or missing files stay `None` so pure `LocalContext` emits a graceful
+/// `[image_unavailable: ...]` fallback note.
+fn hydrate_local_attachments(events: &mut [EventEnvelope], local_device_id: &str) {
+    for env in events {
+        if let EventPayload::AgentStepCompleted { tool_results, .. } = &mut env.payload {
+            for res in tool_results {
+                for att in &mut res.attachments {
+                    if att.inline_data_url.is_some() {
+                        continue;
+                    }
+                    let is_local = att
+                        .source_device_id
+                        .as_deref()
+                        .is_none_or(|d| d == local_device_id);
+                    if is_local {
+                        att.inline_data_url = read_local_image_data_url(
+                            Path::new(&att.source_path),
+                            Some(&att.mime_type),
+                        );
+                    }
+                }
+            }
+        }
     }
 }

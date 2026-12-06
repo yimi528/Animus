@@ -320,3 +320,74 @@ async fn read_tool_rejects_oversized_image() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn sandbox_strips_media_sideband_from_js_and_collects_attachments() {
+    use animus_node::runtime::tools::fs::ReadTool;
+
+    let tmp = TempDir::new("sandbox-media-strip");
+    let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02];
+    std::fs::write(tmp.path.join("pic.png"), png).unwrap();
+
+    let plugins = PluginRegistry::new();
+    plugins
+        .register_plugin("fs", None, vec![Arc::new(ReadTool::new(tmp.path.clone()))])
+        .unwrap();
+
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+    let out = sandbox
+        .execute(
+            r#"const r = await callTool("read", { path: "pic.png" }); return r;"#,
+            plugins,
+            None,
+        )
+        .await
+        .expect("sandbox read image");
+
+    assert!(!out.value_json.contains("__animus_media"));
+    assert!(!out.value_json.contains("data:image/png;base64,"));
+    let val: Value = serde_json::from_str(&out.value_json).unwrap();
+    assert_eq!(val["attached"], true);
+    assert_eq!(val["mime_type"], "image/png");
+    assert_eq!(out.attachments.len(), 1);
+    assert_eq!(out.attachments[0].mime_type, "image/png");
+    assert!(
+        out.attachments[0]
+            .inline_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+    );
+}
+
+#[tokio::test]
+async fn sandbox_enforces_max_attachments_per_exec() {
+    use animus_node::runtime::tools::fs::ReadTool;
+
+    let tmp = TempDir::new("sandbox-media-limit");
+    let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02];
+    std::fs::write(tmp.path.join("pic.png"), png).unwrap();
+
+    let plugins = PluginRegistry::new();
+    plugins
+        .register_plugin("fs", None, vec![Arc::new(ReadTool::new(tmp.path.clone()))])
+        .unwrap();
+
+    let sandbox = JsSandbox::new(SandboxConfig::default());
+    let err = sandbox
+        .execute(
+            r#"
+            for (let i = 0; i < 9; i++) {
+                await callTool("read", { path: "pic.png" });
+            }
+            return "ok";
+            "#,
+            plugins,
+            None,
+        )
+        .await
+        .expect_err("9th attachment must fail limit check");
+    assert!(
+        err.contains("attachment limit"),
+        "unexpected error: {err}"
+    );
+}

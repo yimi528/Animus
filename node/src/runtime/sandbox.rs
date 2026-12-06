@@ -3,9 +3,15 @@ use std::time::{Duration, Instant};
 
 use rquickjs::function::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Promise};
-use serde_json::json;
+use serde_json::{Value, json};
+
+use crate::core::{MediaAttachment, MediaKind};
 
 use super::plugin::PluginRegistry;
+use super::tools::fs::ANIMUS_MEDIA_FIELD;
+
+pub const MAX_ATTACHMENTS_PER_EXEC: usize = 8;
+pub const MAX_ATTACHMENT_BYTES_PER_EXEC: u64 = 20 * 1024 * 1024; // 20 MiB
 
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
@@ -30,6 +36,7 @@ impl Default for SandboxConfig {
 pub struct SandboxOutput {
     pub value_json: String,
     pub logs: Vec<String>,
+    pub attachments: Vec<MediaAttachment>,
 }
 
 /// Capability-restricted QuickJS sandbox executor for Code Mode.
@@ -81,6 +88,9 @@ impl JsSandbox {
 
         let logs: Arc<Mutex<(Vec<String>, usize)>> = Arc::new(Mutex::new((Vec::new(), 0)));
         let logs_for_js = Arc::clone(&logs);
+        let attachments: Arc<Mutex<(Vec<MediaAttachment>, u64)>> =
+            Arc::new(Mutex::new((Vec::new(), 0)));
+        let attachments_for_js = Arc::clone(&attachments);
         let code_owned = code.to_string();
 
         let run_future = context.async_with(async |ctx| {
@@ -114,17 +124,34 @@ impl JsSandbox {
 
             let plugins_for_js = plugins.clone();
             let cid_for_js = cid_from_runtime.clone();
+            let attachments_for_call = Arc::clone(&attachments_for_js);
             let call_fn = Function::new(
                 ctx.clone(),
                 Async(move |name: String, args_json: String| {
                     let reg = plugins_for_js.clone();
                     let cid = cid_for_js.clone();
+                    let att_sink = Arc::clone(&attachments_for_call);
                     async move {
-                        let outcome = match serde_json::from_str::<serde_json::Value>(&args_json) {
-                            Ok(parsed) => match reg.invoke(&name, parsed, cid).await {
-                                Ok(val) => json!({ "ok": true, "value": val }),
-                                Err(err) => json!({ "ok": false, "error": err }),
-                            },
+                        let outcome = match serde_json::from_str::<Value>(&args_json) {
+                            Ok(parsed) => {
+                                let requested_device = parsed
+                                    .get("device")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from);
+                                match reg.invoke(&name, parsed, cid).await {
+                                    Ok(mut val) => match extract_sideband_media(
+                                        &mut val,
+                                        requested_device,
+                                        &att_sink,
+                                    ) {
+                                        Ok(()) => json!({ "ok": true, "value": val }),
+                                        Err(err) => json!({ "ok": false, "error": err }),
+                                    },
+                                    Err(err) => json!({ "ok": false, "error": err }),
+                                }
+                            }
                             Err(e) => json!({
                                 "ok": false,
                                 "error": format!("invalid JSON args for `{name}`: {e}")
@@ -185,9 +212,80 @@ impl JsSandbox {
             .map_err(|e| format!("QuickJS job error: {e}"))??;
 
         let captured_logs = logs.lock().map(|g| g.0.clone()).unwrap_or_default();
+        let captured_attachments = attachments
+            .lock()
+            .map(|g| g.0.clone())
+            .unwrap_or_default();
         Ok(SandboxOutput {
             value_json,
             logs: captured_logs,
+            attachments: captured_attachments,
         })
     }
+}
+
+fn extract_sideband_media(
+    val: &mut Value,
+    requested_device: Option<String>,
+    sink: &Arc<Mutex<(Vec<MediaAttachment>, u64)>>,
+) -> Result<(), String> {
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(media) = obj.remove(ANIMUS_MEDIA_FIELD) else {
+        return Ok(());
+    };
+
+    let kind_str = media
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("image");
+    let kind = match kind_str {
+        "image" => MediaKind::Image,
+        other => return Err(format!("unsupported media attachment kind `{other}`")),
+    };
+    let mime_type = media
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing `mime_type` in media attachment".to_string())?
+        .to_string();
+    let bytes = media
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing `bytes` in media attachment".to_string())?;
+    let source_path = media
+        .get("source_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing `source_path` in media attachment".to_string())?
+        .to_string();
+    let data_url = media
+        .get("data_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing `data_url` in media attachment".to_string())?
+        .to_string();
+
+    let mut guard = sink
+        .lock()
+        .map_err(|_| "media attachment lock poisoned".to_string())?;
+    if guard.0.len() >= MAX_ATTACHMENTS_PER_EXEC {
+        return Err(format!(
+            "exceeded per-execution attachment limit of {MAX_ATTACHMENTS_PER_EXEC} items"
+        ));
+    }
+    let next_bytes = guard.1.saturating_add(bytes);
+    if next_bytes > MAX_ATTACHMENT_BYTES_PER_EXEC {
+        return Err(format!(
+            "exceeded per-execution attachment limit of {MAX_ATTACHMENT_BYTES_PER_EXEC} bytes"
+        ));
+    }
+    guard.1 = next_bytes;
+    guard.0.push(MediaAttachment {
+        kind,
+        mime_type,
+        bytes,
+        source_path,
+        source_device_id: requested_device,
+        inline_data_url: Some(data_url),
+    });
+    Ok(())
 }
