@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 
+use super::guardrails::{SecurityGuardrails, resolve_guarded_path};
 use super::truncate::{DEFAULT_MAX_BYTES, slice_head};
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -69,68 +70,6 @@ fn sniff_file_image_mime(path: &Path) -> Result<Option<&'static str>, String> {
     Ok(detect_image_mime(&header[..read_len]))
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(c) => out.push(c),
-        }
-    }
-    out
-}
-
-/// Resolves `raw` relative to `workspace_root` (or validates an absolute path)
-/// and guarantees the canonicalized target stays inside `workspace_root`.
-pub(crate) fn resolve_contained_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("path must not be empty".to_string());
-    }
-
-    let ws_canon = fs::canonicalize(workspace_root)
-        .unwrap_or_else(|_| normalize_lexical(workspace_root));
-
-    let p = Path::new(trimmed);
-    let candidate = if p.is_absolute() {
-        normalize_lexical(p)
-    } else {
-        normalize_lexical(&ws_canon.join(p))
-    };
-
-    // Walk up to the deepest existing ancestor so symlinks cannot escape `workspace_root`.
-    let mut probe = candidate.clone();
-    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
-    while !probe.exists() {
-        let Some(name) = probe.file_name() else {
-            break;
-        };
-        tail_parts.push(name.to_os_string());
-        if !probe.pop() {
-            break;
-        }
-    }
-
-    let mut resolved = fs::canonicalize(&probe).unwrap_or(probe);
-    for part in tail_parts.into_iter().rev() {
-        resolved.push(part);
-    }
-
-    if !resolved.starts_with(&ws_canon) {
-        return Err(format!(
-            "path `{raw}` escapes workspace root `{}`",
-            ws_canon.display()
-        ));
-    }
-
-    Ok(resolved)
-}
-
 /// Atomic file write: write temp file in same directory -> fsync -> atomic rename.
 fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
@@ -164,12 +103,20 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
 }
 
 pub struct ReadTool {
-    workspace_root: PathBuf,
+    default_cwd: PathBuf,
+    guardrails: SecurityGuardrails,
 }
 
 impl ReadTool {
-    pub fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+    pub fn new(default_cwd: PathBuf) -> Self {
+        Self::with_guardrails(default_cwd, SecurityGuardrails::default())
+    }
+
+    pub fn with_guardrails(default_cwd: PathBuf, guardrails: SecurityGuardrails) -> Self {
+        Self {
+            default_cwd,
+            guardrails,
+        }
     }
 }
 
@@ -183,7 +130,8 @@ impl HostCapability for ReadTool {
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
-        let root = self.workspace_root.clone();
+        let cwd = self.default_cwd.clone();
+        let guardrails = self.guardrails.clone();
         Box::pin(async move {
             let raw_path = args
                 .get("path")
@@ -198,7 +146,7 @@ impl HostCapability for ReadTool {
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
 
-            let path = resolve_contained_path(&root, raw_path)?;
+            let path = resolve_guarded_path(&cwd, raw_path, &guardrails)?;
             if let Some(mime_type) = sniff_file_image_mime(&path)? {
                 let meta = fs::metadata(&path)
                     .map_err(|e| format!("failed to stat `{}`: {e}", path.display()))?;
@@ -248,12 +196,20 @@ impl HostCapability for ReadTool {
 }
 
 pub struct WriteTool {
-    workspace_root: PathBuf,
+    default_cwd: PathBuf,
+    guardrails: SecurityGuardrails,
 }
 
 impl WriteTool {
-    pub fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+    pub fn new(default_cwd: PathBuf) -> Self {
+        Self::with_guardrails(default_cwd, SecurityGuardrails::default())
+    }
+
+    pub fn with_guardrails(default_cwd: PathBuf, guardrails: SecurityGuardrails) -> Self {
+        Self {
+            default_cwd,
+            guardrails,
+        }
     }
 }
 
@@ -267,7 +223,8 @@ impl HostCapability for WriteTool {
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
-        let root = self.workspace_root.clone();
+        let cwd = self.default_cwd.clone();
+        let guardrails = self.guardrails.clone();
         Box::pin(async move {
             let raw_path = args
                 .get("path")
@@ -278,7 +235,7 @@ impl HostCapability for WriteTool {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing string `content`".to_string())?;
 
-            let path = resolve_contained_path(&root, raw_path)?;
+            let path = resolve_guarded_path(&cwd, raw_path, &guardrails)?;
             atomic_write(&path, content)?;
 
             Ok(json!({
@@ -291,12 +248,20 @@ impl HostCapability for WriteTool {
 }
 
 pub struct EditTool {
-    workspace_root: PathBuf,
+    default_cwd: PathBuf,
+    guardrails: SecurityGuardrails,
 }
 
 impl EditTool {
-    pub fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+    pub fn new(default_cwd: PathBuf) -> Self {
+        Self::with_guardrails(default_cwd, SecurityGuardrails::default())
+    }
+
+    pub fn with_guardrails(default_cwd: PathBuf, guardrails: SecurityGuardrails) -> Self {
+        Self {
+            default_cwd,
+            guardrails,
+        }
     }
 }
 
@@ -310,7 +275,8 @@ impl HostCapability for EditTool {
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
-        let root = self.workspace_root.clone();
+        let cwd = self.default_cwd.clone();
+        let guardrails = self.guardrails.clone();
         Box::pin(async move {
             let raw_path = args
                 .get("path")
@@ -329,7 +295,7 @@ impl HostCapability for EditTool {
                 return Err("`oldText` must not be empty".to_string());
             }
 
-            let path = resolve_contained_path(&root, raw_path)?;
+            let path = resolve_guarded_path(&cwd, raw_path, &guardrails)?;
             let existing = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
 

@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 
 use animus_node::network::{ApiState, P2pNode, PeerStore, attach_p2p_routing, build_api_router};
-use animus_node::runtime::{NodeConfig, PluginRegistry, register_coding_tools};
+use animus_node::runtime::{
+    NodeConfig, PluginRegistry, SecurityGuardrails, register_coding_tools_with_guardrails,
+};
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use tokio::net::TcpListener;
 
@@ -24,15 +26,27 @@ async fn main() {
         SqliteStore::open_in_data_dir(&paths).expect("open local SQLite ledger"),
     );
 
+    let listener = TcpListener::bind(addr)
+        .await
+        .expect("failed to bind local HTTP listener");
+    let bound_addr = listener.local_addr().expect("resolve local listener addr");
+
     let plugins = PluginRegistry::new();
     plugins
         .register_tool_docs_capability()
         .expect("register get-tool-docs");
     let (completion_tx, completion_rx) = tokio::sync::mpsc::channel(64);
-    register_coding_tools(
+    let guardrails = SecurityGuardrails::default_for_data_dir(
+        Some(paths.root()),
+        &config.bash.extra_denied_paths,
+        Some(bound_addr.port()),
+        config.bash.sandbox_enabled,
+    );
+    register_coding_tools_with_guardrails(
         &plugins,
         config.workspace_root.clone(),
         paths.blobs_dir.clone(),
+        guardrails,
         Some(completion_tx),
     )
     .expect("register built-in coding tools");
@@ -83,13 +97,9 @@ async fn main() {
     state.spawn_background_services(shutdown_rx);
     let _task_worker = state.spawn_task_completion_worker(completion_rx);
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .expect("failed to bind local HTTP listener");
-
     println!(
         "animus-node listening on http://{} (data: {})",
-        listener.local_addr().unwrap(),
+        bound_addr,
         paths.root().display()
     );
 

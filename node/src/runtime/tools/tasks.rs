@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 
+use super::guardrails::{
+    SecurityGuardrails, build_guarded_shell_command, resolve_guarded_path,
+};
 use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, read_tail_from_file};
 
 pub const DEFAULT_BASH_WAIT_MS: u64 = 15_000;
@@ -81,6 +83,7 @@ struct TaskRecord {
 pub struct BackgroundTaskManager {
     blobs_dir: PathBuf,
     default_cwd: PathBuf,
+    guardrails: SecurityGuardrails,
     tasks: Arc<Mutex<HashMap<String, TaskRecord>>>,
     completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
 }
@@ -91,10 +94,26 @@ impl BackgroundTaskManager {
         default_cwd: PathBuf,
         completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
     ) -> Self {
+        let guardrails = SecurityGuardrails::default_for_data_dir(
+            blobs_dir.parent(),
+            &[],
+            None,
+            true,
+        );
+        Self::with_guardrails(blobs_dir, default_cwd, guardrails, completion_tx)
+    }
+
+    pub fn with_guardrails(
+        blobs_dir: PathBuf,
+        default_cwd: PathBuf,
+        guardrails: SecurityGuardrails,
+        completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
+    ) -> Self {
         let _ = fs::create_dir_all(&blobs_dir);
         Self {
             blobs_dir,
             default_cwd,
+            guardrails,
             tasks: Arc::new(Mutex::new(HashMap::new())),
             completion_tx,
         }
@@ -121,12 +140,12 @@ impl BackgroundTaskManager {
 
         let workdir = match cwd {
             Some(c) if !c.trim().is_empty() => {
-                super::fs::resolve_contained_path(&self.default_cwd, &c)?
+                resolve_guarded_path(&self.default_cwd, &c, &self.guardrails)?
             }
             _ => self.default_cwd.clone(),
         };
 
-        let mut cmd = build_shell_command(&command);
+        let mut cmd = build_guarded_shell_command(&command, &self.guardrails);
         cmd.current_dir(&workdir)
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file))
@@ -320,18 +339,6 @@ impl BackgroundTaskManager {
         } else {
             Ok(json!({ "task_id": task_id, "killing": false, "notice": "task already finished" }))
         }
-    }
-}
-
-fn build_shell_command(command: &str) -> Command {
-    if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(command);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(command);
-        c
     }
 }
 

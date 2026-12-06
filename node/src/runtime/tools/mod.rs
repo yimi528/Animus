@@ -2,6 +2,7 @@
 //! event-injected background task controls (`task.status`, `task.kill`).
 
 pub mod fs;
+pub mod guardrails;
 pub mod memory;
 pub mod tasks;
 pub mod truncate;
@@ -15,6 +16,7 @@ use crate::runtime::plugin::{HostCapability, PluginRegistry};
 use crate::storage::StoreHandle;
 
 pub use fs::{EditTool, ReadTool, WriteTool};
+pub use guardrails::SecurityGuardrails;
 pub use memory::{CORE_MEMORY_PLUGIN_ID, register_memory_tools};
 pub use tasks::{
     BackgroundTaskManager, BashTool, DEFAULT_BASH_WAIT_MS, TaskCompletionNotice, TaskKillTool,
@@ -41,19 +43,50 @@ pub fn register_default_toolset(
     Ok(manager)
 }
 
-/// Registers the Pi-inspired file & shell toolset into `PluginRegistry` as a
-/// single hot-pluggable plugin, returning the `BackgroundTaskManager`.
+/// Registers the Pi-inspired file & shell toolset into `PluginRegistry` using
+/// default crown-jewel guardrails (protecting `blobs_dir`'s parent Animus data dir
+/// and standard user credential directories).
 pub fn register_coding_tools(
     registry: &PluginRegistry,
     workspace_root: PathBuf,
     blobs_dir: PathBuf,
     completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
 ) -> Result<BackgroundTaskManager, String> {
-    let manager = BackgroundTaskManager::new(blobs_dir, workspace_root.clone(), completion_tx);
+    let guardrails =
+        SecurityGuardrails::default_for_data_dir(blobs_dir.parent(), &[], None, true);
+    register_coding_tools_with_guardrails(
+        registry,
+        workspace_root,
+        blobs_dir,
+        guardrails,
+        completion_tx,
+    )
+}
+
+/// Registers the Pi-inspired file & shell toolset with explicit `SecurityGuardrails`.
+pub fn register_coding_tools_with_guardrails(
+    registry: &PluginRegistry,
+    default_cwd: PathBuf,
+    blobs_dir: PathBuf,
+    guardrails: SecurityGuardrails,
+    completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
+) -> Result<BackgroundTaskManager, String> {
+    let manager = BackgroundTaskManager::with_guardrails(
+        blobs_dir,
+        default_cwd.clone(),
+        guardrails.clone(),
+        completion_tx,
+    );
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
-        Arc::new(ReadTool::new(workspace_root.clone())),
-        Arc::new(WriteTool::new(workspace_root.clone())),
-        Arc::new(EditTool::new(workspace_root)),
+        Arc::new(ReadTool::with_guardrails(
+            default_cwd.clone(),
+            guardrails.clone(),
+        )),
+        Arc::new(WriteTool::with_guardrails(
+            default_cwd.clone(),
+            guardrails.clone(),
+        )),
+        Arc::new(EditTool::with_guardrails(default_cwd, guardrails)),
         Arc::new(BashTool::new(manager.clone())),
         Arc::new(TaskStatusTool::new(manager.clone())),
         Arc::new(TaskKillTool::new(manager.clone())),

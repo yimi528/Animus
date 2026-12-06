@@ -53,15 +53,27 @@ impl SandboxSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashSettings {
     pub default_wait_ms: u64,
+    /// Enable OS-level crown-jewel denylist sandbox for `bash` (macOS `sandbox-exec` / Linux `bwrap`).
+    #[serde(default = "default_true")]
+    pub sandbox_enabled: bool,
+    /// Additional sensitive paths to deny for both `bash` and file tools.
+    #[serde(default)]
+    pub extra_denied_paths: Vec<String>,
 }
 
 impl Default for BashSettings {
     fn default() -> Self {
         Self {
             default_wait_ms: DEFAULT_BASH_WAIT_MS,
+            sandbox_enabled: true,
+            extra_denied_paths: Vec::new(),
         }
     }
 }
@@ -235,10 +247,16 @@ impl NodeConfig {
                 self.sandbox.max_timeout_ms = v;
             }
         }
-        if let Some(bash) = patch.bash
-            && let Some(v) = bash.default_wait_ms
-        {
-            self.bash.default_wait_ms = v;
+        if let Some(bash) = patch.bash {
+            if let Some(v) = bash.default_wait_ms {
+                self.bash.default_wait_ms = v;
+            }
+            if let Some(v) = bash.sandbox_enabled {
+                self.bash.sandbox_enabled = v;
+            }
+            if let Some(v) = bash.extra_denied_paths {
+                self.bash.extra_denied_paths = v;
+            }
         }
         if let Some(p2p) = patch.p2p {
             if let Some(v) = p2p.relay_mode {
@@ -369,4 +387,6 @@ pub struct SandboxSettingsPatch {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BashSettingsPatch {
     pub default_wait_ms: Option<u64>,
+    pub sandbox_enabled: Option<bool>,
+    pub extra_denied_paths: Option<Vec<String>>,
 }
