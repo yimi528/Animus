@@ -6,9 +6,13 @@ pub mod context;
 pub mod event;
 pub mod state;
 
-pub use context::{ContextItem, ContextRole, LocalContext, ReasoningSummaryPart};
+pub use context::{
+    ContextItem, ContextRole, FunctionCallOutputContent, InputContentPart, LocalContext,
+    ReasoningSummaryPart,
+};
 pub use event::{
     CompactReference, CompactTrigger, CoreError, EventEnvelope, EventPayload, ExperienceStatus,
-    InputOrigin, MemoryLayer, MemoryUpdateSource, ModelOutputItem, SyncChannel, ToolCallResult,
+    InputOrigin, MediaAttachment, MediaKind, MemoryLayer, MemoryUpdateSource, ModelOutputItem,
+    SyncChannel, ToolCallResult,
 };
 pub use state::{CheckpointRecord, CoreState, ExperienceSummary, MemoryDoc, OpenConflict};

@@ -111,11 +111,34 @@ pub enum ModelOutputItem {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+}
+
+/// Lightweight multimodal attachment reference persisted in the event ledger.
+/// Binary/base64 payloads live strictly in memory (`inline_data_url`) and are
+/// never serialized into SQLite or Cloudflare D1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaAttachment {
+    pub kind: MediaKind,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_device_id: Option<String>,
+    #[serde(skip)]
+    pub inline_data_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallResult {
     pub call_id: String,
     pub output: String,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MediaAttachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

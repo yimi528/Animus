@@ -575,6 +575,7 @@ impl CharacterRuntime {
                     "unsupported direct tool `{tool_name}`; invoke host tools inside `{RUN_JS_TOOL_NAME}` via `await callTool(name, args)`"
                 ),
                 is_error: true,
+                attachments: Vec::new(),
             };
         }
 
@@ -585,6 +586,7 @@ impl CharacterRuntime {
                     call_id: call_id.to_string(),
                     output: format!("invalid `run_js` arguments JSON: {e}"),
                     is_error: true,
+                    attachments: Vec::new(),
                 };
             }
         };
@@ -610,12 +612,14 @@ impl CharacterRuntime {
                     call_id: call_id.to_string(),
                     output: text,
                     is_error: false,
+                    attachments: Vec::new(),
                 }
             }
             Err(err) => ToolCallResult {
                 call_id: call_id.to_string(),
                 output: err,
                 is_error: true,
+                attachments: Vec::new(),
             },
         }
     }

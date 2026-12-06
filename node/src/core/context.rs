@@ -33,6 +33,45 @@ impl ReasoningSummaryPart {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputContentPart {
+    InputText { text: String },
+    InputImage { image_url: String },
+}
+
+/// Wire-ready `output` payload for OpenAI Responses API `function_call_output`.
+/// Serializes as a plain JSON string when no multimodal attachments exist
+/// (preserving existing Prefix Cache wire format) or as an array of content parts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FunctionCallOutputContent {
+    Text(String),
+    Parts(Vec<InputContentPart>),
+}
+
+impl FunctionCallOutputContent {
+    pub fn contains(&self, pat: &str) -> bool {
+        match self {
+            Self::Text(s) => s.contains(pat),
+            Self::Parts(parts) => parts.iter().any(|p| match p {
+                InputContentPart::InputText { text } => text.contains(pat),
+                InputContentPart::InputImage { .. } => false,
+            }),
+        }
+    }
+
+    pub fn text_content(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Parts(parts) => parts.iter().find_map(|p| match p {
+                InputContentPart::InputText { text } => Some(text.as_str()),
+                InputContentPart::InputImage { .. } => None,
+            }),
+        }
+    }
+}
+
 /// Wire-ready item for stateless OpenAI Responses API (`store: false`) `input`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -55,7 +94,7 @@ pub enum ContextItem {
     },
     FunctionCallOutput {
         call_id: String,
-        output: String,
+        output: FunctionCallOutputContent,
     },
 }
 
@@ -257,10 +296,35 @@ fn append_payload_items(items: &mut Vec<ContextItem>, payload: &EventPayload) {
             }
 
             for result in tool_results {
-                let output = if result.is_error {
+                let mut text = if result.is_error {
                     format!("[tool_error] {}", result.output)
                 } else {
                     result.output.clone()
+                };
+                let output = if result.attachments.is_empty() {
+                    FunctionCallOutputContent::Text(text)
+                } else {
+                    let mut image_parts = Vec::new();
+                    for att in &result.attachments {
+                        if let Some(url) = &att.inline_data_url {
+                            image_parts.push(InputContentPart::InputImage {
+                                image_url: url.clone(),
+                            });
+                        } else {
+                            let dev = att.source_device_id.as_deref().unwrap_or("unknown");
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&format!(
+                                "[image_unavailable: {} (device={}, mime={}); call read again if needed]",
+                                att.source_path, dev, att.mime_type
+                            ));
+                        }
+                    }
+                    let mut parts = Vec::with_capacity(1 + image_parts.len());
+                    parts.push(InputContentPart::InputText { text });
+                    parts.extend(image_parts);
+                    FunctionCallOutputContent::Parts(parts)
                 };
                 items.push(ContextItem::FunctionCallOutput {
                     call_id: result.call_id.clone(),

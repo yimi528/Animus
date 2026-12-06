@@ -212,6 +212,7 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
                         call_id: "c1".into(),
                         output: "skill content".into(),
                         is_error: false,
+                        attachments: Vec::new(),
                     }],
                 )
                 .unwrap(),

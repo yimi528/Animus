@@ -55,6 +55,7 @@ fn agent_step_pairing_invariant_blocks_invalid_steps() {
             call_id: "call_ghost".into(),
             output: "oops".into(),
             is_error: false,
+            attachments: Vec::new(),
         }],
     );
     assert_eq!(
@@ -81,6 +82,7 @@ fn agent_step_pairing_invariant_blocks_invalid_steps() {
             call_id: "call_dup".into(),
             output: "ok".into(),
             is_error: false,
+            attachments: Vec::new(),
         }],
     );
     assert_eq!(
@@ -107,6 +109,7 @@ fn agent_step_pairing_invariant_blocks_invalid_steps() {
             call_id: "call_ok".into(),
             output: "loaded".into(),
             is_error: false,
+            attachments: Vec::new(),
         }],
     );
     assert!(valid.is_ok());
@@ -361,6 +364,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
                 call_id: "call_100".into(),
                 output: r#"["Core event fold"]"#.into(),
                 is_error: false,
+                attachments: Vec::new(),
             }],
         )
         .expect("valid step"),
@@ -564,4 +568,143 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
         state.latest_checkpoint(exp_id).map(|c| c.summary.as_str()),
         Some("Compacted summary")
     );
+}
+
+#[test]
+fn tool_call_result_attachments_roundtrip_and_skip_inline_data_url() {
+    use animus_node::core::{MediaAttachment, MediaKind};
+
+    let result = ToolCallResult {
+        call_id: "call_img".into(),
+        output: r#"{"attached":true}"#.into(),
+        is_error: false,
+        attachments: vec![MediaAttachment {
+            kind: MediaKind::Image,
+            mime_type: "image/png".into(),
+            bytes: 42,
+            source_path: "/tmp/a.png".into(),
+            source_device_id: Some("mac-1".into()),
+            inline_data_url: Some("data:image/png;base64,AAAA".into()),
+        }],
+    };
+
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(!json.contains("data:image/png;base64,AAAA"));
+    assert!(!json.contains("inline_data_url"));
+
+    let restored: ToolCallResult = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.attachments.len(), 1);
+    assert_eq!(restored.attachments[0].kind, MediaKind::Image);
+    assert_eq!(restored.attachments[0].mime_type, "image/png");
+    assert_eq!(restored.attachments[0].bytes, 42);
+    assert_eq!(restored.attachments[0].source_path, "/tmp/a.png");
+    assert_eq!(
+        restored.attachments[0].source_device_id.as_deref(),
+        Some("mac-1")
+    );
+    assert_eq!(restored.attachments[0].inline_data_url, None);
+
+    // Legacy JSON without `attachments` field must deserialize cleanly.
+    let legacy: ToolCallResult =
+        serde_json::from_str(r#"{"call_id":"c1","output":"ok","is_error":false}"#).unwrap();
+    assert!(legacy.attachments.is_empty());
+}
+
+#[test]
+fn function_call_output_renders_plain_string_without_attachments_and_parts_with_images() {
+    use animus_node::core::{MediaAttachment, MediaKind};
+
+    let exp_id = Uuid::now_v7();
+    let e_created = env(
+        10,
+        "mac-1",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: Some("Multimodal".into()),
+        },
+    );
+    let step_plain = env(
+        20,
+        "mac-1",
+        EventPayload::agent_step_completed(
+            exp_id,
+            "gpt-5",
+            vec![ModelOutputItem::ToolCall {
+                call_id: "call_plain".into(),
+                tool_name: "run_js".into(),
+                arguments_json: r#"{"code":"return 1"}"#.into(),
+            }],
+            vec![ToolCallResult {
+                call_id: "call_plain".into(),
+                output: "1".into(),
+                is_error: false,
+                attachments: Vec::new(),
+            }],
+        )
+        .unwrap(),
+    );
+    let step_img = env(
+        30,
+        "mac-1",
+        EventPayload::agent_step_completed(
+            exp_id,
+            "gpt-5",
+            vec![ModelOutputItem::ToolCall {
+                call_id: "call_img".into(),
+                tool_name: "run_js".into(),
+                arguments_json: r#"{"code":"return await callTool('read', {path:'a.png'})"}"#.into(),
+            }],
+            vec![ToolCallResult {
+                call_id: "call_img".into(),
+                output: r#"{"attached":true}"#.into(),
+                is_error: false,
+                attachments: vec![
+                    MediaAttachment {
+                        kind: MediaKind::Image,
+                        mime_type: "image/png".into(),
+                        bytes: 8,
+                        source_path: "/tmp/a.png".into(),
+                        source_device_id: Some("mac-1".into()),
+                        inline_data_url: Some("data:image/png;base64,AA==".into()),
+                    },
+                    MediaAttachment {
+                        kind: MediaKind::Image,
+                        mime_type: "image/jpeg".into(),
+                        bytes: 16,
+                        source_path: "/remote/b.jpg".into(),
+                        source_device_id: Some("pc-2".into()),
+                        inline_data_url: None,
+                    },
+                ],
+            }],
+        )
+        .unwrap(),
+    );
+
+    let all = [&e_created, &step_plain, &step_img];
+    let state = CoreState::fold("cloudra", all);
+    let ctx = LocalContext::build_initial(&state, "Base", 10, Some(exp_id), all);
+    let wire = serde_json::to_value(ctx.items()).unwrap();
+    let arr = wire.as_array().unwrap();
+
+    let plain_out = arr
+        .iter()
+        .find(|v| v["type"] == "function_call_output" && v["call_id"] == "call_plain")
+        .expect("plain function_call_output");
+    assert_eq!(plain_out["output"].as_str(), Some("1"));
+
+    let img_out = arr
+        .iter()
+        .find(|v| v["type"] == "function_call_output" && v["call_id"] == "call_img")
+        .expect("image function_call_output");
+    let parts = img_out["output"].as_array().expect("parts array");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["type"], "input_text");
+    let text = parts[0]["text"].as_str().unwrap();
+    assert!(text.contains(r#"{"attached":true}"#));
+    assert!(text.contains("[image_unavailable:"));
+    assert!(text.contains("/remote/b.jpg"));
+    assert!(text.contains("pc-2"));
+    assert_eq!(parts[1]["type"], "input_image");
+    assert_eq!(parts[1]["image_url"], "data:image/png;base64,AA==");
 }
