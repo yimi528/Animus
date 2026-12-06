@@ -1,16 +1,22 @@
+use std::convert::Infallible;
+
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::runtime::{BackupSyncStatus, FullBackupOutcome, MeteredDecision, StreamUploadOutcome};
 
-use super::state::ApiState;
+use super::state::{ApiState, ServerPushEvent};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
+        .route("/api/v1/events/stream", get(stream_server_events))
         .route("/api/v1/sync/status", get(get_sync_status))
         .route("/api/v1/sync/priority", post(trigger_priority_sync))
         .route("/api/v1/sync/experiences", post(upload_selected_experiences))
@@ -19,6 +25,25 @@ pub fn router() -> Router<ApiState> {
             "/api/v1/backup/metered-decision",
             post(respond_metered_decision),
         )
+}
+
+async fn stream_server_events(
+    State(state): State<ApiState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.subscribe_events();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                    return Some((Ok(Event::default().data(data)), rx));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 #[derive(Debug, Serialize)]
@@ -86,12 +111,17 @@ async fn upload_selected_experiences(
     State(state): State<ApiState>,
     Json(req): Json<UploadExperiencesRequest>,
 ) -> Result<Json<StreamUploadOutcome>, (StatusCode, String)> {
-    state
+    let outcome = state
         .coordinator
         .upload_experiences(req.experience_ids, req.force_on_metered)
         .await
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    if let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } = &outcome {
+        state.publish_event(ServerPushEvent::MeteredPromptPending {
+            prompt: prompt.clone(),
+        });
+    }
+    Ok(Json(outcome))
 }
 
 async fn trigger_full_backup(
@@ -99,12 +129,17 @@ async fn trigger_full_backup(
     payload: Option<Json<FullBackupRequest>>,
 ) -> Result<Json<FullBackupOutcome>, (StatusCode, String)> {
     let req = payload.map(|Json(v)| v).unwrap_or_default();
-    state
+    let outcome = state
         .coordinator
         .run_full_backup(req.local_only, req.force_on_metered)
         .await
-        .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } = &outcome.stream_upload {
+        state.publish_event(ServerPushEvent::MeteredPromptPending {
+            prompt: prompt.clone(),
+        });
+    }
+    Ok(Json(outcome))
 }
 
 async fn respond_metered_decision(

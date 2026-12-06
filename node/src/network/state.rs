@@ -1,13 +1,39 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 
 use crate::network::p2p::{P2pNode, PeerStore};
 use crate::runtime::{
     BackgroundCoordinator, CharacterConfig, CharacterRuntime, JsSandbox, LlmProvider, NodeConfig,
-    PluginRegistry, ResponsesClient, register_memory_tools,
+    PendingMeteredPrompt, PluginRegistry, ResponsesClient, RuntimeStreamEvent,
+    TaskCompletionNotice, register_memory_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
+
+/// Server-pushed proactive events streamed to connected clients via
+/// `GET /api/v1/events/stream`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerPushEvent {
+    BackgroundTaskFinished {
+        character_id: Option<String>,
+        task_id: String,
+        command: String,
+        exit_code: Option<i32>,
+        killed: bool,
+    },
+    CharacterStream {
+        character_id: String,
+        event: RuntimeStreamEvent,
+    },
+    MeteredPromptPending {
+        prompt: PendingMeteredPrompt,
+    },
+}
 
 /// Shared application state for the local HTTP/SSE API server.
 #[derive(Clone)]
@@ -19,6 +45,10 @@ pub struct ApiState {
     pub peers: PeerStore,
     pub p2p: Option<P2pNode>,
     pub coordinator: BackgroundCoordinator,
+    /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
+    /// stays warm across turns and same-character messages/wakeups serialize cleanly.
+    runtimes: Arc<Mutex<HashMap<String, Arc<AsyncMutex<CharacterRuntime>>>>>,
+    events_tx: broadcast::Sender<ServerPushEvent>,
     /// Optional custom provider (used by tests or custom backends).
     pub llm_override: Option<Arc<dyn LlmProvider>>,
 }
@@ -34,6 +64,7 @@ impl ApiState {
             .expect("load or initialize peers.json");
         let config = Arc::new(RwLock::new(config));
         let coordinator = BackgroundCoordinator::new(paths.clone(), store.clone(), Arc::clone(&config));
+        let (events_tx, _) = broadcast::channel(256);
         Self {
             paths,
             store,
@@ -42,6 +73,8 @@ impl ApiState {
             peers,
             p2p: None,
             coordinator,
+            runtimes: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
             llm_override: None,
         }
     }
@@ -60,6 +93,96 @@ impl ApiState {
     pub fn with_llm_override(mut self, llm: Arc<dyn LlmProvider>) -> Self {
         self.llm_override = Some(llm);
         self
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ServerPushEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn publish_event(&self, event: ServerPushEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    /// Returns the cached live `CharacterRuntime` for `character_id`, loading it
+    /// once on first access. Different characters run concurrently; same-character
+    /// turns and background wakeups serialize via the per-character `AsyncMutex`.
+    pub async fn get_or_load_runtime(
+        &self,
+        character_id: &str,
+    ) -> Result<Arc<AsyncMutex<CharacterRuntime>>, String> {
+        if let Some(existing) = self.runtimes.lock().unwrap().get(character_id).cloned() {
+            return Ok(existing);
+        }
+
+        let loaded = self.open_character_runtime(character_id).await?;
+        let mut guard = self.runtimes.lock().unwrap();
+        let entry = guard
+            .entry(character_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(loaded)));
+        Ok(Arc::clone(entry))
+    }
+
+    /// Evicts a single character's cached runtime so the next turn rebuilds its
+    /// `LocalContext` from the latest config/memory/ledger.
+    pub fn evict_runtime(&self, character_id: &str) {
+        self.runtimes.lock().unwrap().remove(character_id);
+    }
+
+    /// Evicts all cached runtimes (e.g. after hot-reloading global LLM/sandbox config).
+    pub fn evict_all_runtimes(&self) {
+        self.runtimes.lock().unwrap().clear();
+    }
+
+    /// Spawns a background loop that receives completed `bash` task notices,
+    /// publishes a server push event, and wakes the owning character's cached runtime.
+    pub fn spawn_task_completion_worker(
+        &self,
+        mut rx: mpsc::Receiver<TaskCompletionNotice>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            while let Some(notice) = rx.recv().await {
+                state.publish_event(ServerPushEvent::BackgroundTaskFinished {
+                    character_id: notice.character_id.clone(),
+                    task_id: notice.task_id.clone(),
+                    command: notice.command.clone(),
+                    exit_code: notice.exit_code,
+                    killed: notice.killed,
+                });
+
+                let Some(cid) = notice.character_id.clone() else {
+                    continue;
+                };
+                let Ok(rt_arc) = state.get_or_load_runtime(&cid).await else {
+                    continue;
+                };
+
+                let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+                let forward_state = state.clone();
+                let forward_cid = cid.clone();
+                let forward_task = tokio::spawn(async move {
+                    while let Some(ev) = stream_rx.recv().await {
+                        forward_state.publish_event(ServerPushEvent::CharacterStream {
+                            character_id: forward_cid.clone(),
+                            event: ev,
+                        });
+                    }
+                });
+
+                let mut rt = rt_arc.lock().await;
+                if let Err(err) = rt
+                    .handle_task_completion_stream(&notice, true, stream_tx.clone())
+                    .await
+                {
+                    let _ = stream_tx
+                        .send(RuntimeStreamEvent::Error { message: err })
+                        .await;
+                }
+                drop(rt);
+                drop(stream_tx);
+                let _ = forward_task.await;
+            }
+        })
     }
 
     pub fn config_file_path(&self) -> PathBuf {

@@ -28,11 +28,12 @@ async fn main() {
     plugins
         .register_tool_docs_capability()
         .expect("register get-tool-docs");
+    let (completion_tx, completion_rx) = tokio::sync::mpsc::channel(64);
     register_coding_tools(
         &plugins,
         config.workspace_root.clone(),
         paths.blobs_dir.clone(),
-        None,
+        Some(completion_tx),
     )
     .expect("register built-in coding tools");
 
@@ -64,6 +65,7 @@ async fn main() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     state.coordinator.spawn_background_loops(shutdown_rx);
+    let _task_worker = state.spawn_task_completion_worker(completion_rx);
 
     let listener = TcpListener::bind(addr)
         .await

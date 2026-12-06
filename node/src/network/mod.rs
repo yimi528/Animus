@@ -14,7 +14,7 @@ pub use p2p::{
     ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, IncomingNotification, IrohRemoteRouter,
     P2pNode, PeerRecord, PeerScope, PeerStore, RpcRequest, RpcResponse, attach_p2p_routing,
 };
-pub use state::ApiState;
+pub use state::{ApiState, ServerPushEvent};
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {

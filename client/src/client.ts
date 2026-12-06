@@ -16,6 +16,7 @@ import type {
   PrioritySyncResponse,
   PublicNodeConfig,
   RuntimeStreamEvent,
+  ServerPushEvent,
   StreamUploadOutcome,
   ToolSpec,
   TurnOutcome,
@@ -294,6 +295,53 @@ export class AnimusClient {
     }
   }
 
+  /**
+   * Subscribes to proactive server-pushed events (background task wakeups,
+   * character proactive replies, and metered-network upload prompts).
+   */
+  async *streamServerEvents(
+    signal?: AbortSignal,
+  ): AsyncGenerator<ServerPushEvent, void, void> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/v1/events/stream`, {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal,
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw new Error(`Animus event stream failed (${resp.status}): ${errText}`);
+    }
+    if (!resp.body) {
+      throw new Error("Animus event stream response has no body");
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          const parsed = parseSseJson<ServerPushEvent>(frame);
+          if (parsed) {
+            yield parsed;
+          }
+          sepIdx = buffer.indexOf("\n\n");
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   private async jsonRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
     const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
@@ -310,6 +358,10 @@ export class AnimusClient {
 }
 
 function parseSseFrame(frame: string): RuntimeStreamEvent | null {
+  return parseSseJson<RuntimeStreamEvent>(frame);
+}
+
+function parseSseJson<T>(frame: string): T | null {
   const dataLines: string[] = [];
   for (const rawLine of frame.split("\n")) {
     const line = rawLine.replace(/\r$/, "");
@@ -320,5 +372,5 @@ function parseSseFrame(frame: string): RuntimeStreamEvent | null {
   if (dataLines.length === 0) return null;
   const payload = dataLines.join("\n");
   if (!payload || payload === "[DONE]") return null;
-  return JSON.parse(payload) as RuntimeStreamEvent;
+  return JSON.parse(payload) as T;
 }

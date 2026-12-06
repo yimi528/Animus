@@ -224,6 +224,28 @@ impl CharacterRuntime {
         notice: &TaskCompletionNotice,
         wake_agent: bool,
     ) -> Result<Option<TurnOutcome>, String> {
+        self.handle_task_completion_inner(notice, wake_agent, None)
+            .await
+    }
+
+    /// Streaming variant of `handle_task_completion` used by the background
+    /// task wake-up worker to push live replies to connected clients.
+    pub async fn handle_task_completion_stream(
+        &mut self,
+        notice: &TaskCompletionNotice,
+        wake_agent: bool,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> Result<Option<TurnOutcome>, String> {
+        self.handle_task_completion_inner(notice, wake_agent, Some(event_tx))
+            .await
+    }
+
+    async fn handle_task_completion_inner(
+        &mut self,
+        notice: &TaskCompletionNotice,
+        wake_agent: bool,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<Option<TurnOutcome>, String> {
         let exp_id = self.ensure_active_experience_id().await?;
         let event = self.make_envelope(EventPayload::InputRecorded {
             experience_id: exp_id,
@@ -233,7 +255,24 @@ impl CharacterRuntime {
         self.commit_events(vec![event]).await?;
 
         if wake_agent {
-            let outcome = self.run_step_loop(exp_id, None).await?;
+            if let Some(tx) = &event_tx {
+                let _ = tx
+                    .send(RuntimeStreamEvent::TurnStarted {
+                        character_id: self.config.character_id.clone(),
+                        experience_id: exp_id,
+                    })
+                    .await;
+            }
+            let outcome = self.run_step_loop(exp_id, event_tx.clone()).await?;
+            if let Some(tx) = &event_tx {
+                let _ = tx
+                    .send(RuntimeStreamEvent::TurnCompleted {
+                        experience_id: outcome.experience_id,
+                        steps_executed: outcome.steps_executed,
+                        final_message: outcome.final_message.clone(),
+                    })
+                    .await;
+            }
             Ok(Some(outcome))
         } else {
             Ok(None)

@@ -33,6 +33,7 @@ async fn patch_config(
     updated
         .save_atomic(&state.config_file_path())
         .map_err(internal_err)?;
+    state.evict_all_runtimes();
 
     Ok(Json(updated.to_public()))
 }

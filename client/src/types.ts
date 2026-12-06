@@ -265,3 +265,22 @@ export type RuntimeStreamEvent =
       type: "error";
       message: string;
     };
+
+export type ServerPushEvent =
+  | {
+      type: "background_task_finished";
+      character_id: string | null;
+      task_id: string;
+      command: string;
+      exit_code: number | null;
+      killed: boolean;
+    }
+  | {
+      type: "character_stream";
+      character_id: string;
+      event: RuntimeStreamEvent;
+    }
+  | {
+      type: "metered_prompt_pending";
+      prompt: PendingMeteredPrompt;
+    };

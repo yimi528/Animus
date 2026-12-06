@@ -18,6 +18,13 @@ pub struct CapabilitySpec {
 pub trait HostCapability: Send + Sync {
     fn spec(&self) -> CapabilitySpec;
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    fn invoke_with_scope(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke(args)
+    }
 }
 
 struct RegisteredCapability {
@@ -242,12 +249,14 @@ impl PluginRegistry {
                 .read()
                 .map_err(|_| "plugin registry lock poisoned".to_string())?;
             guard
-                .get(&(tool_name.to_string(), cid_from_runtime))
+                .get(&(tool_name.to_string(), cid_from_runtime.clone()))
                 .or_else(|| guard.get(&(tool_name.to_string(), None)))
                 .map(|entry| Arc::clone(&entry.capability))
                 .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))?
         };
-        capability.invoke(args).await
+        capability
+            .invoke_with_scope(args, cid_from_runtime.as_deref())
+            .await
     }
 }
 

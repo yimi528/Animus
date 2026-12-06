@@ -66,6 +66,7 @@ async fn upsert_character(
         return Err(bad_request("character_id must not be empty"));
     }
     state.save_character(&cfg).map_err(internal_err)?;
+    state.evict_runtime(&cfg.character_id);
     Ok(Json(cfg))
 }
 
@@ -107,6 +108,7 @@ async fn patch_character(
         cfg.max_recent_experiences = v;
     }
     state.save_character(&cfg).map_err(internal_err)?;
+    state.evict_runtime(&id);
     Ok(Json(cfg))
 }
 
@@ -115,6 +117,7 @@ async fn delete_character(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let deleted = state.delete_character(&id).map_err(internal_err)?;
+    state.evict_runtime(&id);
     Ok(Json(json!({ "character_id": id, "deleted": deleted })))
 }
 
@@ -196,6 +199,8 @@ async fn put_memory_layer(
         .append_local(envelope)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
 
     Ok(Json(json!({
         "character_id": id,
@@ -266,6 +271,8 @@ async fn trigger_dream(
     )
     .await
     .map_err(internal_err)?;
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
     Ok(Json(json!({ "outcome": format!("{outcome:?}") })))
 }
 
@@ -280,11 +287,9 @@ async fn trigger_compact(
     Path(id): Path<String>,
     body: Option<Json<TriggerCompactBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mut rt = state
-        .open_character_runtime(&id)
-        .await
-        .map_err(not_found)?;
+    let rt_arc = state.get_or_load_runtime(&id).await.map_err(not_found)?;
     let extra_refs = body.map(|Json(b)| b.extra_references).unwrap_or_default();
+    let mut rt = rt_arc.lock().await;
     let outcome = rt
         .compact_now(CompactTrigger::Manual, extra_refs)
         .await
@@ -302,10 +307,8 @@ async fn send_message(
     Path(id): Path<String>,
     Json(body): Json<SendMessageBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mut rt = state
-        .open_character_runtime(&id)
-        .await
-        .map_err(not_found)?;
+    let rt_arc = state.get_or_load_runtime(&id).await.map_err(not_found)?;
+    let mut rt = rt_arc.lock().await;
     let outcome = rt
         .handle_user_input(body.text)
         .await
@@ -318,13 +321,11 @@ async fn send_message_stream(
     Path(id): Path<String>,
     Json(body): Json<SendMessageBody>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
-    let mut rt = state
-        .open_character_runtime(&id)
-        .await
-        .map_err(not_found)?;
+    let rt_arc = state.get_or_load_runtime(&id).await.map_err(not_found)?;
 
     let (tx, rx) = mpsc::channel::<RuntimeStreamEvent>(64);
     tokio::spawn(async move {
+        let mut rt = rt_arc.lock().await;
         if let Err(err) = rt.handle_user_input_stream(body.text, tx.clone()).await {
             let _ = tx.send(RuntimeStreamEvent::Error { message: err }).await;
         }

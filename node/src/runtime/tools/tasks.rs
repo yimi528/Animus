@@ -21,6 +21,7 @@ pub const DEFAULT_BASH_WAIT_MS: u64 = 15_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCompletionNotice {
     pub task_id: String,
+    pub character_id: Option<String>,
     pub command: String,
     pub exit_code: Option<i32>,
     pub killed: bool,
@@ -105,6 +106,7 @@ impl BackgroundTaskManager {
         cwd: Option<String>,
         wait_ms: u64,
         background: bool,
+        character_id: Option<String>,
     ) -> Result<Value, String> {
         fs::create_dir_all(&self.blobs_dir)
             .map_err(|e| format!("failed to ensure blobs dir: {e}"))?;
@@ -160,6 +162,7 @@ impl BackgroundTaskManager {
         let tasks_ref = Arc::clone(&self.tasks);
         let completion_tx = self.completion_tx.clone();
         let task_id_bg = task_id.clone();
+        let character_id_bg = character_id.clone();
         let command_bg = command.clone();
         let log_path_bg = log_path.clone();
 
@@ -198,6 +201,7 @@ impl BackgroundTaskManager {
                 let _ = tx
                     .send(TaskCompletionNotice {
                         task_id: task_id_bg,
+                        character_id: character_id_bg,
                         command: command_bg,
                         exit_code,
                         killed,
@@ -265,6 +269,7 @@ impl BackgroundTaskManager {
                     let _ = tx
                         .send(TaskCompletionNotice {
                             task_id: task_id.clone(),
+                            character_id,
                             command,
                             exit_code,
                             killed,
@@ -355,7 +360,16 @@ impl HostCapability for BashTool {
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_scope(args, None)
+    }
+
+    fn invoke_with_scope(
+        &self,
+        args: Value,
+        character_id: Option<&str>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let manager = self.manager.clone();
+        let character_id = character_id.map(str::to_string);
         Box::pin(async move {
             let command = args
                 .get("command")
@@ -372,7 +386,9 @@ impl HostCapability for BashTool {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            manager.run_bash(command, cwd, wait_ms, background).await
+            manager
+                .run_bash(command, cwd, wait_ms, background, character_id)
+                .await
         })
     }
 }

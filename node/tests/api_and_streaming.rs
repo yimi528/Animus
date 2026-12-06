@@ -315,3 +315,210 @@ async fn responses_client_parses_upstream_sse_stream_with_field_tags() {
     assert_eq!(deltas[2].delta, "world");
     assert_eq!(outputs.len(), 2);
 }
+
+struct WakeupRecordingLlm {
+    models_seen: std::sync::Mutex<Vec<String>>,
+}
+
+impl LlmProvider for WakeupRecordingLlm {
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        self.models_seen
+            .lock()
+            .unwrap()
+            .push(request.model.to_string());
+
+        let last_msg = request
+            .input
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                animus_node::core::ContextItem::Message { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let has_tool_output = request.input.iter().any(|item| {
+            matches!(item, animus_node::core::ContextItem::FunctionCallOutput { output, .. } if output.contains("running"))
+        });
+
+        Box::pin(async move {
+            if last_msg.contains("[background_task_finished]") {
+                return Ok(vec![ModelOutputItem::Message {
+                    text: "Proactive wakeup: background job finished!".into(),
+                }]);
+            }
+            if last_msg.contains("start_bg_job") && !has_tool_output {
+                return Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "call_bg_1".into(),
+                    tool_name: RUN_JS_TOOL_NAME.into(),
+                    arguments_json: json!({
+                        "code": r#"return await callTool("bash", { command: "sleep 0.15 && echo wake_ok", wait_ms: 40 });"#
+                    })
+                    .to_string(),
+                }]);
+            }
+            Ok(vec![ModelOutputItem::Message {
+                text: "Ack.".into(),
+            }])
+        })
+    }
+}
+
+#[tokio::test]
+async fn cached_runtime_eviction_and_background_bash_proactive_wakeup_stream() {
+    use animus_node::network::ServerPushEvent;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let dir = TempDir::new("cached-rt-wakeup");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let workspace = dir.path.join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let cfg = NodeConfig::default_for_root(workspace.clone());
+    cfg.save_atomic(&paths.root().join("config.json")).unwrap();
+
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    plugins.register_tool_docs_capability().unwrap();
+
+    let (completion_tx, completion_rx) = mpsc::channel(32);
+    register_coding_tools(
+        &plugins,
+        workspace,
+        paths.blobs_dir.clone(),
+        Some(completion_tx),
+    )
+    .unwrap();
+
+    let llm = Arc::new(WakeupRecordingLlm {
+        models_seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = ApiState::new(paths, store, plugins, cfg).with_llm_override(llm.clone());
+    let worker = state.spawn_task_completion_worker(completion_rx);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_api_router(state))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    // Create character with initial model `model-v1`.
+    http.post(format!("{base}/api/v1/characters"))
+        .json(&CharacterConfig::new(
+            "cloudra",
+            "Cloudra",
+            "Be concise.",
+            "model-v1",
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 1. First turn uses cached runtime with `model-v1`.
+    http.post(format!("{base}/api/v1/characters/cloudra/messages"))
+        .json(&json!({ "text": "hello 1" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 2. Patch model -> evicts cache -> next turn uses `model-v2`.
+    http.patch(format!("{base}/api/v1/characters/cloudra"))
+        .json(&json!({ "model": "model-v2" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Subscribe to global proactive SSE stream before launching slow bash job.
+    let sse_resp = http
+        .get(format!("{base}/api/v1/events/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert!(sse_resp.status().is_success());
+    let mut sse_stream = sse_resp.bytes_stream();
+
+    // Trigger a turn that starts a slow bash command (moves to background after 40ms).
+    http.post(format!("{base}/api/v1/characters/cloudra/messages"))
+        .json(&json!({ "text": "start_bg_job" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Read proactive events from `/api/v1/events/stream` until we see both task finish & proactive wakeup reply.
+    let mut saw_task_done = false;
+    let mut saw_proactive_reply = false;
+    let mut buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_task_done && saw_proactive_reply) {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(2), sse_stream.next()).await
+        {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(idx) = buf.find("\n\n") {
+                let frame = buf[..idx].to_string();
+                buf = buf[idx + 2..].to_string();
+                for line in frame.lines() {
+                    if let Some(json_str) = line.strip_prefix("data:") {
+                        if let Ok(ev) = serde_json::from_str::<ServerPushEvent>(json_str.trim()) {
+                            match ev {
+                                ServerPushEvent::BackgroundTaskFinished {
+                                    character_id,
+                                    exit_code,
+                                    ..
+                                } => {
+                                    assert_eq!(character_id.as_deref(), Some("cloudra"));
+                                    assert_eq!(exit_code, Some(0));
+                                    saw_task_done = true;
+                                }
+                                ServerPushEvent::CharacterStream {
+                                    character_id,
+                                    event:
+                                        RuntimeStreamEvent::TurnCompleted {
+                                            final_message: Some(msg),
+                                            ..
+                                        },
+                                } => {
+                                    assert_eq!(character_id, "cloudra");
+                                    if msg.contains("Proactive wakeup") {
+                                        saw_proactive_reply = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(saw_task_done, "must receive BackgroundTaskFinished over SSE");
+    assert!(
+        saw_proactive_reply,
+        "must receive character's proactive wakeup reply over SSE"
+    );
+
+    let seen = llm.models_seen.lock().unwrap().clone();
+    assert_eq!(seen.first().map(String::as_str), Some("model-v1"));
+    assert!(seen.iter().any(|m| m == "model-v2"));
+
+    worker.abort();
+    server.abort();
+}
