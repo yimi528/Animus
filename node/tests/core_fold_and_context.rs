@@ -122,7 +122,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
         100,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::SelfIdentity,
+            layer: MemoryLayer::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Animus.".into(),
             base_revision: 0,
@@ -180,7 +180,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
     );
 
     let state = CoreState::fold("cloudra", [&e_self, &e_recent_1, &e_conflict, &stale_fix]);
-    assert_eq!(state.memory(MemoryLayer::SelfIdentity).revision, 1);
+    assert_eq!(state.memory(MemoryLayer::Soul).revision, 1);
     assert_eq!(state.memory(MemoryLayer::UserLongTerm).revision, 0);
     assert_eq!(state.memory(MemoryLayer::UserRecent).revision, 1);
     assert_eq!(state.open_conflicts.len(), 1);
@@ -260,7 +260,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         10,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::SelfIdentity,
+            layer: MemoryLayer::Soul,
             source: MemoryUpdateSource::Manual,
             content: "Calm, direct personal agent.".into(),
             base_revision: 0,
@@ -410,10 +410,10 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
             content,
         } => {
             let i_base = content.find("Follow Animus invariants.").unwrap();
-            let i_self = content.find("# Self Identity").unwrap();
+            let i_soul = content.find("# Soul").unwrap();
             let i_long = content.find("# User Long-Term Memory").unwrap();
             let i_recent = content.find("# User Recent Preferences").unwrap();
-            assert!(i_base < i_self && i_self < i_long && i_long < i_recent);
+            assert!(i_base < i_soul && i_soul < i_long && i_long < i_recent);
         }
         other => panic!("expected system prefix message, got {other:?}"),
     }
@@ -446,7 +446,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         10,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::SelfIdentity,
+            layer: MemoryLayer::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Alpha.".into(),
             base_revision: 0,
@@ -459,7 +459,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         11,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::SelfIdentity,
+            layer: MemoryLayer::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Beta.".into(),
             base_revision: 0,
@@ -498,7 +498,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
 
     let mixed = [&a_mem, &b_mem, &a_exp, &b_exp, &b_msg];
     let state_a = CoreState::fold("alpha", mixed);
-    assert_eq!(state_a.memory(MemoryLayer::SelfIdentity).content, "I am Alpha.");
+    assert_eq!(state_a.memory(MemoryLayer::Soul).content, "I am Alpha.");
     assert!(state_a.experiences.contains_key(&exp_a));
     assert!(!state_a.experiences.contains_key(&exp_b));
 

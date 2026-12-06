@@ -208,3 +208,34 @@ pub fn build_js_capabilities(
     }
     Ok(caps)
 }
+
+/// Runs an optional plugin `configure(nextSettings)` export to validate or
+/// normalize user-provided plugin settings before persisting them.
+pub async fn invoke_js_configure(
+    plugin_dir: &Path,
+    entry: &str,
+    export_name: &str,
+    next_settings: Value,
+    registry: &PluginRegistry,
+    timeout_ms: Option<u64>,
+) -> Result<Value, String> {
+    let entry_path = plugin_dir.join(entry);
+    let cap = JsPluginCapability::from_entry_file(
+        &entry_path,
+        CapabilitySpec {
+            name: export_name.to_string(),
+            signature: "{ ...settings } -> object".into(),
+            description: "Plugin configuration validator".into(),
+        },
+        export_name.to_string(),
+        next_settings.clone(),
+        registry.clone(),
+        timeout_ms,
+    )?;
+    let out = cap.invoke(next_settings.clone()).await?;
+    if out.is_object() {
+        Ok(out)
+    } else {
+        Ok(next_settings)
+    }
+}

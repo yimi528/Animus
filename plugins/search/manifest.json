@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "search",
+  "name": "Search",
+  "version": "0.1.0",
+  "description": "Web search and webpage Markdown fetcher powered by DeepSeek's raw search/fetch API.",
+  "author": "Animus",
+  "scope": "global",
+  "kind": "mcp",
+  "timeout_ms": 30000,
+  "config_schema": [
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "secret",
+      "required": true,
+      "placeholder": "sk-...",
+      "description": "DeepSeek API key for /v1/tools/search and /v1/tools/fetch (stored with 0600 permissions)."
+    },
+    {
+      "key": "base_url",
+      "label": "API Base URL",
+      "type": "string",
+      "default": "https://api.deepseek.com",
+      "placeholder": "https://api.deepseek.com",
+      "description": "Base URL of the search/fetch API endpoint."
+    },
+    {
+      "key": "default_count",
+      "label": "Default Result Count",
+      "type": "number",
+      "default": 5,
+      "description": "Default number of search results (1-50) when count is omitted."
+    }
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "command": ["python3", "server.py"],
+    "env": {
+      "SEARCH_API_KEY": "${settings.api_key}",
+      "SEARCH_BASE_URL": "${settings.base_url}",
+      "SEARCH_DEFAULT_COUNT": "${settings.default_count}"
+    }
+  }
+}

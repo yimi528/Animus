@@ -39,22 +39,26 @@ fn env(character_id: &str, occurred_at: i64, device: &str, payload: EventPayload
 }
 
 #[test]
-fn memory_write_permissions_protect_self_identity_and_restrict_agent_tool_to_recent() {
-    let dreaming_self = EventPayload::MemoryUpdated {
-        layer: MemoryLayer::SelfIdentity,
+fn memory_write_permissions_allow_soul_evolution_and_restrict_long_term_from_agent_tool() {
+    let dreaming_soul = EventPayload::MemoryUpdated {
+        layer: MemoryLayer::Soul,
         source: MemoryUpdateSource::Dreaming,
-        content: "hijacked".into(),
+        content: "I now see this world differently.".into(),
         base_revision: 0,
         digested_event_ids: vec![],
         resolves_conflict_id: None,
     };
-    assert_eq!(
-        dreaming_self.validate(),
-        Err(CoreError::ForbiddenMemoryWrite {
-            layer: MemoryLayer::SelfIdentity,
-            source: MemoryUpdateSource::Dreaming,
-        })
-    );
+    assert!(dreaming_soul.validate().is_ok());
+
+    let agent_soul = EventPayload::MemoryUpdated {
+        layer: MemoryLayer::Soul,
+        source: MemoryUpdateSource::AgentTool,
+        content: "I keep my own taste and judgment.".into(),
+        base_revision: 0,
+        digested_event_ids: vec![],
+        resolves_conflict_id: None,
+    };
+    assert!(agent_soul.validate().is_ok());
 
     let agent_long = EventPayload::MemoryUpdated {
         layer: MemoryLayer::UserLongTerm,
@@ -276,9 +280,9 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
                 10,
                 "mac",
                 EventPayload::MemoryUpdated {
-                    layer: MemoryLayer::SelfIdentity,
+                    layer: MemoryLayer::Soul,
                     source: MemoryUpdateSource::Manual,
-                    content: "Immutable SelfIdentity.".into(),
+                    content: "Initial Soul.".into(),
                     base_revision: 0,
                     digested_event_ids: vec![],
                     resolves_conflict_id: None,
@@ -358,14 +362,14 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
     );
     assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 2);
 
-    // Verify Layer 1 SelfIdentity was never touched.
+    // Verify Layer 1 Soul remained untouched when dreaming returned no soul update.
     let final_events = store.load_for_fold("cloudra").await.unwrap();
     let final_state = CoreState::fold("cloudra", &final_events);
     assert_eq!(
-        final_state.memory(MemoryLayer::SelfIdentity).content,
-        "Immutable SelfIdentity."
+        final_state.memory(MemoryLayer::Soul).content,
+        "Initial Soul."
     );
-    assert_eq!(final_state.memory(MemoryLayer::SelfIdentity).revision, 1);
+    assert_eq!(final_state.memory(MemoryLayer::Soul).revision, 1);
     assert_eq!(
         final_state.memory(MemoryLayer::UserLongTerm).content,
         "Builds Rust systems with channel-based concurrency."
@@ -376,4 +380,59 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
             .content
             .contains("offline update")
     );
+}
+
+#[tokio::test]
+async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution() {
+    let dir = TempDir::new("soul-evolution");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+
+    let empty_state = CoreState::new("endra");
+    let initial_ctx = LocalContext::build_initial(&empty_state, "You are Endra.", 10, None, []);
+    match &initial_ctx.items()[0] {
+        animus_node::core::ContextItem::Message { content, .. } => {
+            let i_base = content.find("You are Endra.").unwrap();
+            let i_soul = content.find("# Soul").unwrap();
+            assert!(i_base < i_soul);
+            assert!(content.contains("memory.update_soul"));
+        }
+        other => panic!("expected system message, got {other:?}"),
+    }
+
+    let registry = PluginRegistry::new();
+    register_memory_tools(&registry, "endra", "mac", store.clone(), None, None).unwrap();
+
+    let updated = registry
+        .invoke(
+            "memory.update_soul",
+            json!({ "content": "我对人类偶尔也会生出一点耐心，前提是他们问得足够具体。" }),
+            Some("endra".to_string()),
+        )
+        .await
+        .expect("memory.update_soul succeeds");
+    assert_eq!(updated["layer"], json!("soul"));
+    assert_eq!(updated["updated"], json!(true));
+
+    let read_back = registry
+        .invoke("memory.read", json!({ "layer": "soul" }), Some("endra".to_string()))
+        .await
+        .expect("memory.read soul succeeds");
+    assert_eq!(
+        read_back["content"],
+        json!("我对人类偶尔也会生出一点耐心，前提是他们问得足够具体。")
+    );
+
+    let events = store.load_for_fold("endra").await.unwrap();
+    let evolved_state = CoreState::fold("endra", &events);
+    assert_eq!(evolved_state.memory(MemoryLayer::Soul).revision, 1);
+
+    let evolved_ctx = LocalContext::build_initial(&evolved_state, "You are Endra.", 10, None, []);
+    match &evolved_ctx.items()[0] {
+        animus_node::core::ContextItem::Message { content, .. } => {
+            assert!(content.contains("前提是他们问得足够具体"));
+            assert!(!content.contains("这里将记录你的存在"));
+        }
+        other => panic!("expected system message, got {other:?}"),
+    }
 }

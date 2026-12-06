@@ -76,6 +76,7 @@ impl McpClient {
         plugin_id: String,
         plugin_dir: PathBuf,
         cfg: &McpConfig,
+        settings: &Value,
         guardrails: &SecurityGuardrails,
         timeout_ms: Option<u64>,
     ) -> Result<Arc<Self>, String> {
@@ -91,7 +92,7 @@ impl McpClient {
                 let cmd_line = cfg
                     .command
                     .iter()
-                    .map(|a| shell_escape(a))
+                    .map(|a| shell_escape(&interpolate_settings(a, settings)))
                     .collect::<Vec<_>>()
                     .join(" ");
                 let mut cmd = build_guarded_shell_command(&cmd_line, guardrails);
@@ -100,7 +101,7 @@ impl McpClient {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null());
                 for (k, v) in &cfg.env {
-                    cmd.env(k, v);
+                    cmd.env(k, interpolate_settings(v, settings));
                 }
                 let mut child = cmd
                     .spawn()
@@ -120,13 +121,18 @@ impl McpClient {
                 }))
             }
             McpTransportKind::Http => {
-                let url = cfg
+                let raw_url = cfg
                     .url
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "MCP http plugin requires `url`".to_string())?
-                    .to_string();
+                    .ok_or_else(|| "MCP http plugin requires `url`".to_string())?;
+                let url = interpolate_settings(raw_url, settings);
+                let headers: BTreeMap<String, String> = cfg
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), interpolate_settings(v, settings)))
+                    .collect();
                 let client = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(10))
                     .read_timeout(timeout)
@@ -135,7 +141,7 @@ impl McpClient {
                 McpTransport::Http {
                     client,
                     url,
-                    headers: cfg.headers.clone(),
+                    headers,
                 }
             }
         };
@@ -363,6 +369,7 @@ pub async fn build_mcp_capabilities(
     plugin_id: &str,
     plugin_dir: PathBuf,
     cfg: &McpConfig,
+    settings: &Value,
     guardrails: &SecurityGuardrails,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<Arc<dyn HostCapability>>, String> {
@@ -370,6 +377,7 @@ pub async fn build_mcp_capabilities(
         plugin_id.to_string(),
         plugin_dir,
         cfg,
+        settings,
         guardrails,
         timeout_ms,
     )
@@ -390,6 +398,33 @@ pub async fn build_mcp_capabilities(
         }));
     }
     Ok(caps)
+}
+
+fn interpolate_settings(template: &str, settings: &Value) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("${settings.") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "${settings.".len()..];
+        if let Some(end) = after.find('}') {
+            let key = &after[..end];
+            if let Some(val) = settings.get(key) {
+                match val {
+                    Value::String(s) => out.push_str(s),
+                    Value::Number(n) => out.push_str(&n.to_string()),
+                    Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                    Value::Null => {}
+                    other => out.push_str(&other.to_string()),
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn shell_escape(arg: &str) -> String {

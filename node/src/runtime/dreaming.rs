@@ -24,15 +24,18 @@ pub enum DreamOutcome {
 #[derive(Debug, Deserialize)]
 struct DreamProposal {
     #[serde(default)]
+    soul: Option<String>,
+    #[serde(default)]
     user_long_term: Option<String>,
     #[serde(default)]
     user_recent: Option<String>,
 }
 
 /// Independent short-lived background Dreaming runner.
-/// Never touches the live conversation `LocalContext`, never modifies Layer 1
-/// (`SelfIdentity`), and tracks exact `digested_event_ids` so late-synced
-/// events from offline devices are never missed.
+/// Never touches the live conversation `LocalContext`, allows restrained
+/// first-person evolution of Layer 1 (`Soul`), consolidates `UserLongTerm` and
+/// `UserRecent`, and tracks exact `digested_event_ids` so late-synced events
+/// from offline devices are never missed.
 pub struct DreamingEngine;
 
 impl DreamingEngine {
@@ -90,6 +93,31 @@ impl DreamingEngine {
 
         let mut batch = Vec::new();
         let mut updated_layers = Vec::new();
+
+        if let Some(soul) = proposal.soul {
+            let trimmed = soul.trim();
+            if !trimmed.is_empty() && trimmed != state.memory(MemoryLayer::Soul).content.trim() {
+                let base_rev = state.memory(MemoryLayer::Soul).revision;
+                batch.push(
+                    EventEnvelope::new(
+                        Uuid::now_v7(),
+                        character_id,
+                        now_ms,
+                        device_id,
+                        EventPayload::MemoryUpdated {
+                            layer: MemoryLayer::Soul,
+                            source: MemoryUpdateSource::Dreaming,
+                            content: soul,
+                            base_revision: base_rev,
+                            digested_event_ids: digested_ids.clone(),
+                            resolves_conflict_id: None,
+                        },
+                    )
+                    .map_err(|e| format!("invalid dreaming soul event: {e}"))?,
+                );
+                updated_layers.push(MemoryLayer::Soul);
+            }
+        }
 
         if let Some(long_term) = proposal.user_long_term {
             let base_rev = state.memory(MemoryLayer::UserLongTerm).revision;
@@ -154,16 +182,16 @@ fn build_dreaming_prompt(state: &CoreState, undigested: &[&EventEnvelope]) -> Ve
     let system = concat!(
         "You are running an offline Dreaming memory consolidation pass for a single Character.\n",
         "Rules:\n",
-        "1. NEVER modify Layer 1 (SelfIdentity); it is read-only context.\n",
+        "1. Layer 1 (`soul`) is the character's own living worldview, tastes, views, and self-reflection in first person. Return `null` unless recent experiences genuinely shifted how the character sees itself or the world; never flatten it into generic helpful-assistant prose.\n",
         "2. Consolidate stable, recurring facts into Layer 2 (`user_long_term`), distinguishing past vs current state.\n",
         "3. Refresh Layer 3 (`user_recent`) with current preferences/active context and forget obsolete items.\n",
-        "4. Reply with strict JSON only: {\"user_long_term\": \"...\" | null, \"user_recent\": \"...\" | null}."
+        "4. Reply with strict JSON only: {\"soul\": \"...\" | null, \"user_long_term\": \"...\" | null, \"user_recent\": \"...\" | null}."
     );
 
     let events_json = serde_json::to_string_pretty(undigested).unwrap_or_else(|_| "[]".to_string());
     let user_body = format!(
-        "# Layer 1: SelfIdentity (READ-ONLY)\n{}\n\n# Layer 2: UserLongTerm (current)\n{}\n\n# Layer 3: UserRecent (current)\n{}\n\n# Undigested Stream Events ({})\n{}",
-        state.memory(MemoryLayer::SelfIdentity).content,
+        "# Layer 1: Soul (current)\n{}\n\n# Layer 2: UserLongTerm (current)\n{}\n\n# Layer 3: UserRecent (current)\n{}\n\n# Undigested Stream Events ({})\n{}",
+        state.memory(MemoryLayer::Soul).content,
         state.memory(MemoryLayer::UserLongTerm).content,
         state.memory(MemoryLayer::UserRecent).content,
         undigested.len(),

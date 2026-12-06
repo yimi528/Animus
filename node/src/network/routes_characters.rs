@@ -144,9 +144,9 @@ async fn get_memory(
     let core = CoreState::fold(&id, &events);
     Ok(Json(json!({
         "character_id": id,
-        "self_identity": {
-            "content": core.memory(MemoryLayer::SelfIdentity).content,
-            "revision": core.memory(MemoryLayer::SelfIdentity).revision,
+        "soul": {
+            "content": core.memory(MemoryLayer::Soul).content,
+            "revision": core.memory(MemoryLayer::Soul).revision,
         },
         "user_long_term": {
             "content": core.memory(MemoryLayer::UserLongTerm).content,
@@ -170,7 +170,7 @@ async fn put_memory_layer(
     Json(body): Json<PutMemoryBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let layer = match layer_str.as_str() {
-        "self_identity" => MemoryLayer::SelfIdentity,
+        "soul" => MemoryLayer::Soul,
         "user_long_term" => MemoryLayer::UserLongTerm,
         "user_recent" => MemoryLayer::UserRecent,
         other => return Err(bad_request(format!("unknown memory layer `{other}`"))),

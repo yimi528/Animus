@@ -2,20 +2,30 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
+use uuid::Uuid;
 
-use crate::core::{CoreState, SyncChannel};
+use crate::core::{CoreState, EventEnvelope, EventPayload, SyncChannel, WakeTriggerKind};
 use crate::network::p2p::{P2pNode, PeerStore};
 use crate::runtime::{
     BackgroundCoordinator, CharacterConfig, CharacterRuntime, ConflictFixEngine, DreamOutcome,
     DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt, PluginManager,
     PluginRegistry, ResponsesClient, RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome,
-    TaskCompletionNotice, register_memory_tools,
+    TaskCompletionNotice, execute_readonly_poll_command, register_memory_tools,
+    register_plugin_reload_tool, register_wake_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
+
+#[derive(Debug, Default, Clone)]
+struct WakeEphemeralState {
+    last_checked_ms: i64,
+    last_fired_ms: i64,
+    last_matched: bool,
+    last_slot: Option<i64>,
+}
 
 /// Server-pushed proactive events streamed to connected clients via
 /// `GET /api/v1/events/stream`.
@@ -59,6 +69,10 @@ pub struct ApiState {
     pub llm_override: Option<Arc<dyn LlmProvider>>,
     /// Optional Bearer token required for local HTTP API requests (except `/health`).
     api_token: Option<String>,
+    /// Ephemeral per-rule wake scheduler & cooldown state (in-memory only).
+    wake_state: Arc<Mutex<HashMap<Uuid, WakeEphemeralState>>>,
+    /// Startup timestamp used to avoid retroactively firing stale `Once` timers.
+    started_at_ms: i64,
 }
 
 impl ApiState {
@@ -77,9 +91,14 @@ impl ApiState {
             config.bash.sandbox_enabled,
         );
         let plugin_manager = PluginManager::new(paths.root(), plugins.clone(), guardrails);
+        let _ = register_plugin_reload_tool(&plugins, plugin_manager.clone());
         let config = Arc::new(RwLock::new(config));
         let coordinator = BackgroundCoordinator::new(paths.clone(), store.clone(), Arc::clone(&config));
         let (events_tx, _) = broadcast::channel(256);
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         Self {
             paths,
             store,
@@ -94,6 +113,8 @@ impl ApiState {
             events_tx,
             llm_override: None,
             api_token: None,
+            wake_state: Arc::new(Mutex::new(HashMap::new())),
+            started_at_ms,
         }
     }
 
@@ -184,6 +205,27 @@ impl ApiState {
         let keys: Vec<String> = self.runtimes.lock().unwrap().keys().cloned().collect();
         let mut stale = self.stale_runtimes.lock().unwrap();
         stale.extend(keys);
+    }
+
+    /// Appends a lightweight `RuntimeNotice` to the append-only tail of warm
+    /// `CharacterRuntime` instances (filtered to `target_character` when set)
+    /// so hot-plugging plugins never invalidates their existing Prefix Cache.
+    pub async fn notify_cached_runtimes_plugin_change(
+        &self,
+        notice: &str,
+        target_character: Option<&str>,
+    ) {
+        let runtimes: Vec<Arc<AsyncMutex<CharacterRuntime>>> = {
+            let guard = self.runtimes.lock().unwrap();
+            match target_character {
+                Some(cid) => guard.get(cid).cloned().into_iter().collect(),
+                None => guard.values().cloned().collect(),
+            }
+        };
+        for rt_arc in runtimes {
+            let mut rt = rt_arc.lock().await;
+            let _ = rt.notify_plugin_change(notice).await;
+        }
     }
 
     /// Spawns a background loop that receives completed `bash` task notices,
@@ -451,7 +493,7 @@ impl ApiState {
 
         // Loop 3: Periodic lease-guarded Dreaming (every 60 minutes).
         let dream_state = self.clone();
-        let mut dream_shutdown = shutdown;
+        let mut dream_shutdown = shutdown.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -466,6 +508,320 @@ impl ApiState {
                 let _ = dream_state.run_scheduled_dreaming_once().await;
             }
         });
+
+        // Loop 4: Self-wakeup rule evaluator (every 5 seconds).
+        let wake_state = self.clone();
+        let mut wake_shutdown = shutdown;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = wake_shutdown.changed() => {
+                        if *wake_shutdown.borrow() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                if *wake_shutdown.borrow() {
+                    break;
+                }
+                let _ = wake_state.evaluate_wake_rules_once().await;
+            }
+        });
+    }
+
+    pub fn try_acquire_wake_cooldown(
+        &self,
+        rule_id: Uuid,
+        cooldown_secs: u64,
+        now_ms: i64,
+    ) -> bool {
+        let mut guard = self.wake_state.lock().unwrap();
+        let entry = guard.entry(rule_id).or_default();
+        let cooldown_ms = (cooldown_secs as i64).saturating_mul(1000);
+        if entry.last_fired_ms > 0 && now_ms.saturating_sub(entry.last_fired_ms) < cooldown_ms {
+            return false;
+        }
+        entry.last_fired_ms = now_ms;
+        true
+    }
+
+    pub fn spawn_external_wake(&self, character_id: String, trigger_text: String) {
+        let task_state = self.clone();
+        tokio::spawn(async move {
+            let _ = task_state
+                .run_external_wake_sync(&character_id, trigger_text)
+                .await;
+        });
+    }
+
+    pub async fn run_external_wake_sync(
+        &self,
+        character_id: &str,
+        trigger_text: String,
+    ) -> Result<(), String> {
+        let rt_arc = self.get_or_load_runtime(character_id).await?;
+        let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+        let forward_state = self.clone();
+        let forward_cid = character_id.to_string();
+        let forward_task = tokio::spawn(async move {
+            while let Some(ev) = stream_rx.recv().await {
+                forward_state.publish_event(ServerPushEvent::CharacterStream {
+                    character_id: forward_cid.clone(),
+                    event: ev,
+                });
+            }
+        });
+
+        let mut rt = rt_arc.lock().await;
+        let res = rt
+            .handle_external_trigger_stream(trigger_text, stream_tx.clone())
+            .await;
+        if let Err(err) = &res {
+            let _ = stream_tx
+                .send(RuntimeStreamEvent::Error {
+                    message: err.clone(),
+                })
+                .await;
+        }
+        drop(rt);
+        drop(stream_tx);
+        let _ = forward_task.await;
+        res.map(|_| ())
+    }
+
+    /// Evaluates all characters' synced `wake_rules` once and spawns wakeups for
+    /// any rules that are due or whose read-only bash condition transitioned to match.
+    pub async fn evaluate_wake_rules_once(&self) -> Result<usize, String> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.evaluate_wake_rules_at(now_ms).await
+    }
+
+    pub async fn evaluate_wake_rules_at(&self, now_ms: i64) -> Result<usize, String> {
+        let cfg = self.config_snapshot();
+        let this_device = cfg.device_id.clone();
+        let workspace_root = cfg.workspace_root.clone();
+        let characters = self.list_characters()?;
+        let mut fired_count = 0usize;
+
+        for ch in characters {
+            let Ok(events) = self.store.load_for_fold(&ch.character_id).await else {
+                continue;
+            };
+            let core = CoreState::fold(&ch.character_id, &events);
+            for rule in core.wake_rules.values() {
+                if !rule.enabled {
+                    continue;
+                }
+                if let Some(target) = &rule.target_device
+                    && target != &this_device
+                {
+                    continue;
+                }
+
+                match &rule.kind {
+                    WakeTriggerKind::Webhook { .. } => continue,
+                    WakeTriggerKind::Once { fire_at_ms } => {
+                        if now_ms < *fire_at_ms {
+                            continue;
+                        }
+                        // Stale one-shot rule older than 5 minutes on cold start: do not retroactively fire.
+                        const STALE_GRACE_MS: i64 = 5 * 60 * 1000;
+                        if *fire_at_ms < self.started_at_ms.saturating_sub(STALE_GRACE_MS) {
+                            let _ = self
+                                .append_wake_deleted(&ch.character_id, &this_device, now_ms, rule.rule_id)
+                                .await;
+                            continue;
+                        }
+                        if !self
+                            .acquire_global_wake_lease(
+                                &ch.character_id,
+                                rule.rule_id,
+                                *fire_at_ms,
+                                rule.target_device.is_none(),
+                                rule.cooldown_secs.max(60),
+                                &this_device,
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        let _ = self
+                            .append_wake_deleted(&ch.character_id, &this_device, now_ms, rule.rule_id)
+                            .await;
+                        let text = format!(
+                            "[wake:once] rule=\"{}\" id={} device={}\nprompt: {}",
+                            rule.name, rule.rule_id, this_device, rule.prompt
+                        );
+                        self.spawn_external_wake(ch.character_id.clone(), text);
+                        fired_count += 1;
+                    }
+                    WakeTriggerKind::Interval {
+                        every_secs,
+                        anchor_ms,
+                    } => {
+                        let period_ms = (*every_secs as i64).saturating_mul(1000);
+                        if period_ms <= 0 || now_ms < *anchor_ms + period_ms {
+                            continue;
+                        }
+                        let slot = (now_ms - *anchor_ms) / period_ms;
+                        let already_ran_slot = {
+                            let guard = self.wake_state.lock().unwrap();
+                            guard
+                                .get(&rule.rule_id)
+                                .and_then(|s| s.last_slot)
+                                .is_some_and(|prev| prev >= slot)
+                        };
+                        if already_ran_slot {
+                            continue;
+                        }
+                        if !self.try_acquire_wake_cooldown(rule.rule_id, rule.cooldown_secs, now_ms)
+                        {
+                            continue;
+                        }
+                        if !self
+                            .acquire_global_wake_lease(
+                                &ch.character_id,
+                                rule.rule_id,
+                                slot,
+                                rule.target_device.is_none(),
+                                (*every_secs).max(rule.cooldown_secs),
+                                &this_device,
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        {
+                            let mut guard = self.wake_state.lock().unwrap();
+                            guard.entry(rule.rule_id).or_default().last_slot = Some(slot);
+                        }
+                        let text = format!(
+                            "[wake:interval] rule=\"{}\" id={} slot={} device={}\nprompt: {}",
+                            rule.name, rule.rule_id, slot, this_device, rule.prompt
+                        );
+                        self.spawn_external_wake(ch.character_id.clone(), text);
+                        fired_count += 1;
+                    }
+                    WakeTriggerKind::BashCondition {
+                        command,
+                        interval_secs,
+                        match_mode,
+                        pattern,
+                        edge_triggered,
+                    } => {
+                        let poll_ms = (*interval_secs as i64).saturating_mul(1000);
+                        let due = {
+                            let guard = self.wake_state.lock().unwrap();
+                            guard
+                                .get(&rule.rule_id)
+                                .map(|s| {
+                                    s.last_checked_ms == 0
+                                        || now_ms.saturating_sub(s.last_checked_ms) >= poll_ms
+                                })
+                                .unwrap_or(true)
+                        };
+                        if !due {
+                            continue;
+                        }
+                        let Ok(stdout) = execute_readonly_poll_command(command, &workspace_root).await
+                        else {
+                            let mut guard = self.wake_state.lock().unwrap();
+                            guard.entry(rule.rule_id).or_default().last_checked_ms = now_ms;
+                            continue;
+                        };
+                        let matched = match_mode.matches(&stdout, pattern);
+                        let should_fire = {
+                            let mut guard = self.wake_state.lock().unwrap();
+                            let entry = guard.entry(rule.rule_id).or_default();
+                            entry.last_checked_ms = now_ms;
+                            let prev = entry.last_matched;
+                            entry.last_matched = matched;
+                            if *edge_triggered {
+                                matched && !prev
+                            } else {
+                                matched
+                            }
+                        };
+                        if !should_fire {
+                            continue;
+                        }
+                        if !self.try_acquire_wake_cooldown(rule.rule_id, rule.cooldown_secs, now_ms)
+                        {
+                            continue;
+                        }
+                        let slot = now_ms / (rule.cooldown_secs.max(1) as i64 * 1000);
+                        if !self
+                            .acquire_global_wake_lease(
+                                &ch.character_id,
+                                rule.rule_id,
+                                slot,
+                                rule.target_device.is_none(),
+                                rule.cooldown_secs.max(60),
+                                &this_device,
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        let snippet: String = stdout.trim().chars().take(1000).collect();
+                        let text = format!(
+                            "[wake:bash_condition] rule=\"{}\" id={} device={}\nprompt: {}\nmatched_stdout:\n{}",
+                            rule.name, rule.rule_id, this_device, rule.prompt, snippet
+                        );
+                        self.spawn_external_wake(ch.character_id.clone(), text);
+                        fired_count += 1;
+                    }
+                }
+            }
+        }
+        Ok(fired_count)
+    }
+
+    async fn acquire_global_wake_lease(
+        &self,
+        character_id: &str,
+        rule_id: Uuid,
+        slot: i64,
+        is_global: bool,
+        ttl_secs: u64,
+        device_id: &str,
+    ) -> bool {
+        if !is_global {
+            return true;
+        }
+        let Some(cloud) = self.coordinator.cloud_client() else {
+            return true;
+        };
+        let key = format!("wake:{character_id}:{rule_id}:{slot}");
+        matches!(
+            cloud.acquire_lease(&key, device_id, ttl_secs).await,
+            Ok(resp) if resp.acquired
+        )
+    }
+
+    async fn append_wake_deleted(
+        &self,
+        character_id: &str,
+        device_id: &str,
+        now_ms: i64,
+        rule_id: Uuid,
+    ) -> Result<(), String> {
+        let env = EventEnvelope::new(
+            Uuid::now_v7(),
+            character_id,
+            now_ms,
+            device_id,
+            EventPayload::WakeRuleDeleted { rule_id },
+        )
+        .map_err(|e| format!("invalid WakeRuleDeleted: {e}"))?;
+        self.store
+            .append_local(env)
+            .await
+            .map_err(|e| format!("failed to append WakeRuleDeleted: {e}"))?;
+        self.coordinator.notify_priority_change();
+        Ok(())
     }
 
     pub fn config_file_path(&self) -> PathBuf {
@@ -539,7 +895,7 @@ impl ApiState {
         let sandbox = JsSandbox::new(node_cfg.sandbox.to_sandbox_config());
         let llm = self.current_llm();
 
-        // Ensure `get-tool-docs` and this character's memory tools are registered.
+        // Ensure `get-tool-docs` and this character's memory + wake tools are registered.
         let plugins = self.plugins.clone();
         plugins.register_tool_docs_capability()?;
         register_memory_tools(
@@ -549,6 +905,14 @@ impl ApiState {
             self.store.clone(),
             self.p2p.clone(),
             self.coordinator.cloud_client(),
+        )?;
+        let wake_coord = self.coordinator.clone();
+        register_wake_tools(
+            &plugins,
+            character_id,
+            &node_cfg.device_id,
+            self.store.clone(),
+            Some(Arc::new(move || wake_coord.notify_priority_change())),
         )?;
 
         let coordinator = self.coordinator.clone();

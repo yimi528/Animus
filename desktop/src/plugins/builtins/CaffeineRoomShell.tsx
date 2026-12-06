@@ -45,6 +45,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onAddAttachedFiles,
   onRemoveAttachedFile,
   onSaveCharacter,
+  onDeleteCharacter,
   onSaveConfig,
   onTriggerCompact,
   onTriggerDream,
@@ -936,7 +937,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                       <div className="flex justify-between" style={{ color: p.comment }}>
                         <span>{t.memoryLayersLabel}</span>
                         <span>
-                          r{memory?.self_identity.revision ?? 0}/r
+                          r{memory?.soul.revision ?? 0}/r
                           {memory?.user_long_term.revision ?? 0}/r
                           {memory?.user_recent.revision ?? 0}
                         </span>
@@ -1061,6 +1062,18 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             >
               {saving ? t.saving : t.saveConfig}
             </button>
+
+            {selectedChar && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void onDeleteCharacter(selectedChar.character_id)}
+                className="w-full py-1 cursor-pointer"
+                style={{ ...btnStyle, color: p.red }}
+              >
+                {appearance.locale === "zh" ? "移除当前角色" : "Delete character"}
+              </button>
+            )}
           </form>
 
           {/* Bottom: "{Character}'s Activity Space" */}

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use super::event::{
-    CompactReference, EventEnvelope, EventPayload, ExperienceStatus, MemoryLayer,
+    CompactReference, EventEnvelope, EventPayload, ExperienceStatus, MemoryLayer, WakeRule,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +58,7 @@ pub struct CoreState {
     pub open_conflicts: BTreeMap<Uuid, OpenConflict>,
     pub experiences: BTreeMap<Uuid, ExperienceSummary>,
     pub checkpoints: BTreeMap<Uuid, CheckpointRecord>,
+    pub wake_rules: BTreeMap<Uuid, WakeRule>,
     pub revoked_event_ids: BTreeSet<Uuid>,
     pub seen_event_ids: BTreeSet<Uuid>,
 }
@@ -74,6 +75,7 @@ impl CoreState {
             open_conflicts: BTreeMap::new(),
             experiences: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
+            wake_rules: BTreeMap::new(),
             revoked_event_ids: BTreeSet::new(),
             seen_event_ids: BTreeSet::new(),
         }
@@ -254,6 +256,14 @@ impl CoreState {
                     exp.last_active_at = event.occurred_at;
                     exp.last_active_device_id = event.source_device_id.clone();
                 }
+            }
+
+            EventPayload::WakeRuleUpserted { rule } => {
+                self.wake_rules.insert(rule.rule_id, rule.clone());
+            }
+
+            EventPayload::WakeRuleDeleted { rule_id } => {
+                self.wake_rules.remove(rule_id);
             }
         }
     }

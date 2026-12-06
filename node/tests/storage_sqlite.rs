@@ -182,7 +182,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         100,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::SelfIdentity,
+            layer: MemoryLayer::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Animus.".into(),
             base_revision: 0,

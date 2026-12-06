@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS idx_cloud_events_exp_stream
 
 CREATE TABLE IF NOT EXISTS memory_revisions (
     character_id     TEXT    NOT NULL,
-    layer            TEXT    NOT NULL CHECK (layer IN ('self_identity', 'user_long_term', 'user_recent')),
+    layer            TEXT    NOT NULL CHECK (layer IN ('soul', 'user_long_term', 'user_recent')),
     current_revision INTEGER NOT NULL,
     PRIMARY KEY (character_id, layer)
 );

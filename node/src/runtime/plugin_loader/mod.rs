@@ -14,7 +14,7 @@ use crate::runtime::plugin::{CapabilitySpec, PluginRegistry, PluginVisibility};
 use crate::runtime::tools::guardrails::SecurityGuardrails;
 
 use self::cmd_driver::build_command_capabilities;
-use self::js_driver::build_js_capabilities;
+use self::js_driver::{build_js_capabilities, invoke_js_configure};
 use self::mcp_driver::{McpConfig, build_mcp_capabilities};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +73,38 @@ fn default_schema_version() -> u32 {
     1
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginConfigFieldType {
+    String,
+    Secret,
+    Number,
+    Boolean,
+    Select,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginConfigField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type", default = "default_config_field_type")]
+    pub field_type: PluginConfigFieldType,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+fn default_config_field_type() -> PluginConfigFieldType {
+    PluginConfigFieldType::String
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
     #[serde(default = "default_schema_version")]
@@ -100,6 +132,11 @@ pub struct PluginManifest {
     pub mcp: Option<McpConfig>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub config_schema: Vec<PluginConfigField>,
+    /// Optional exported JS function name invoked to validate/normalize settings on save.
+    #[serde(default)]
+    pub configure: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<ManifestCapability>,
 }
@@ -157,6 +194,10 @@ pub struct PluginRecord {
     pub character_scope: Option<String>,
     #[serde(default)]
     pub settings: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_schema: Vec<PluginConfigField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configured_secrets: Vec<String>,
     pub capabilities: Vec<CapabilitySpec>,
 }
 
@@ -371,6 +412,8 @@ impl PluginManager {
                         description: c.description.clone(),
                     })
                     .collect();
+                let (public_settings, configured_secrets) =
+                    sanitize_settings_for_api(&cfg.settings, &manifest.config_schema);
                 summary.disabled.push(id.clone());
                 next_records.insert(
                     id.clone(),
@@ -387,14 +430,23 @@ impl PluginManager {
                         status: PluginStatus::Disabled,
                         error: None,
                         character_scope: cfg.character_scope,
-                        settings: cfg.settings,
+                        settings: public_settings,
+                        config_schema: manifest.config_schema,
+                        configured_secrets,
                         capabilities: specs,
                     },
                 );
                 continue;
             }
 
-            match self.instantiate_and_register(&dir, &manifest, &cfg).await {
+            let effective_settings =
+                apply_schema_defaults(&cfg.settings, &manifest.config_schema);
+            let mut effective_cfg = cfg.clone();
+            effective_cfg.settings = effective_settings;
+            let (public_settings, configured_secrets) =
+                sanitize_settings_for_api(&effective_cfg.settings, &manifest.config_schema);
+
+            match self.instantiate_and_register(&dir, &manifest, &effective_cfg).await {
                 Ok(specs) => {
                     summary.loaded.push(id.clone());
                     next_records.insert(
@@ -412,7 +464,9 @@ impl PluginManager {
                             status: PluginStatus::Loaded,
                             error: None,
                             character_scope: cfg.character_scope,
-                            settings: cfg.settings,
+                            settings: public_settings,
+                            config_schema: manifest.config_schema,
+                            configured_secrets,
                             capabilities: specs,
                         },
                     );
@@ -434,7 +488,9 @@ impl PluginManager {
                             status: PluginStatus::Error,
                             error: Some(err),
                             character_scope: cfg.character_scope,
-                            settings: cfg.settings,
+                            settings: public_settings,
+                            config_schema: manifest.config_schema,
+                            configured_secrets,
                             capabilities: Vec::new(),
                         },
                     );
@@ -531,6 +587,7 @@ impl PluginManager {
                     &manifest.id,
                     dir.to_path_buf(),
                     mcp_cfg,
+                    &cfg.settings,
                     &self.guardrails,
                     manifest.timeout_ms,
                 )
@@ -584,6 +641,8 @@ impl PluginManager {
                 error: None,
                 character_scope: reg.character_scope,
                 settings: Value::Object(serde_json::Map::new()),
+                config_schema: Vec::new(),
+                configured_secrets: Vec::new(),
                 capabilities: reg.capabilities,
             });
         }
@@ -605,6 +664,43 @@ impl PluginManager {
             ));
         }
 
+        let dir = self.plugins_dir.join(&id);
+        let manifest = fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PluginManifest>(&raw).ok());
+
+        let merged_settings = if let Some(incoming) = patch.settings {
+            let existing_settings = self
+                .persisted
+                .read()
+                .ok()
+                .and_then(|g| g.plugins.get(&id).map(|p| p.settings.clone()))
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            let schema = manifest
+                .as_ref()
+                .map(|m| m.config_schema.as_slice())
+                .unwrap_or(&[]);
+            let mut merged = merge_settings_preserving_secrets(&existing_settings, &incoming, schema);
+            if let Some(m) = manifest.as_ref()
+                && let Some(configure_fn) = m.configure.as_deref()
+                && m.kind == PluginKind::Js
+                && let Some(entry) = m.entry.as_deref()
+            {
+                merged = invoke_js_configure(
+                    &dir,
+                    entry,
+                    configure_fn,
+                    merged,
+                    &self.registry,
+                    m.timeout_ms,
+                )
+                .await?;
+            }
+            Some(merged)
+        } else {
+            None
+        };
+
         {
             let mut guard = self
                 .persisted
@@ -617,7 +713,7 @@ impl PluginManager {
             if let Some(scope) = patch.character_scope {
                 entry.character_scope = scope;
             }
-            if let Some(settings) = patch.settings {
+            if let Some(settings) = merged_settings {
                 entry.settings = settings;
             }
             save_state_file(&self.state_file, &guard)?;
@@ -710,6 +806,14 @@ fn builtin_metadata(plugin_id: &str) -> (&'static str, &'static str) {
             "Core Memory & Experience",
             "Built-in memory layers, experience timeline, and compact expansion tools.",
         ),
+        "core.wake" => (
+            "Core Self-Wakeup",
+            "Built-in cloud-synced self-wakeup triggers (timers, peer webhooks, read-only bash polling).",
+        ),
+        "core.plugins" => (
+            "Core Plugin Controls",
+            "Built-in agent tool (`plugins.reload`) to hot-reload disk plugins without invalidating Prefix Cache.",
+        ),
         "core.meta" => (
             "Core Meta Discovery",
             "Built-in on-demand tool documentation (`get-tool-docs`) and cluster plugin discovery.",
@@ -733,8 +837,77 @@ fn error_record(id: &str, err: String) -> PluginRecord {
         error: Some(err),
         character_scope: None,
         settings: Value::Object(serde_json::Map::new()),
+        config_schema: Vec::new(),
+        configured_secrets: Vec::new(),
         capabilities: Vec::new(),
     }
+}
+
+fn apply_schema_defaults(settings: &Value, schema: &[PluginConfigField]) -> Value {
+    let mut map = settings.as_object().cloned().unwrap_or_default();
+    for field in schema {
+        let missing = match map.get(&field.key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) if s.is_empty() => true,
+            _ => false,
+        };
+        if missing && let Some(def) = &field.default {
+            map.insert(field.key.clone(), def.clone());
+        }
+    }
+    Value::Object(map)
+}
+
+fn merge_settings_preserving_secrets(
+    existing: &Value,
+    incoming: &Value,
+    schema: &[PluginConfigField],
+) -> Value {
+    let mut out = existing.as_object().cloned().unwrap_or_default();
+    let secret_keys: BTreeSet<&str> = schema
+        .iter()
+        .filter(|f| f.field_type == PluginConfigFieldType::Secret)
+        .map(|f| f.key.as_str())
+        .collect();
+    if let Some(inc_map) = incoming.as_object() {
+        for (k, v) in inc_map {
+            if secret_keys.contains(k.as_str()) {
+                let is_empty = match v {
+                    Value::Null => true,
+                    Value::String(s) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if is_empty {
+                    continue;
+                }
+            }
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn sanitize_settings_for_api(
+    settings: &Value,
+    schema: &[PluginConfigField],
+) -> (Value, Vec<String>) {
+    let mut public = settings.as_object().cloned().unwrap_or_default();
+    let mut configured_secrets = Vec::new();
+    for field in schema {
+        if field.field_type == PluginConfigFieldType::Secret
+            && let Some(val) = public.remove(&field.key)
+        {
+            let present = match val {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Null => false,
+                _ => true,
+            };
+            if present {
+                configured_secrets.push(field.key.clone());
+            }
+        }
+    }
+    (Value::Object(public), configured_secrets)
 }
 
 fn load_state_file(path: &Path) -> PluginsStateFile {
@@ -750,5 +923,80 @@ fn save_state_file(path: &Path, state: &PluginsStateFile) -> Result<(), String> 
     }
     let body = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize plugins.json: {e}"))?;
-    fs::write(path, body).map_err(|e| format!("failed to write plugins.json: {e}"))
+    fs::write(path, body).map_err(|e| format!("failed to write plugins.json: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub const CORE_PLUGINS_PLUGIN_ID: &str = "core.plugins";
+
+/// Registers the built-in `plugins.reload` tool so an agent can hot-reload
+/// disk-backed plugins on the current (or a remote peer) device without
+/// rebuilding its warm Prefix Cache.
+pub fn register_plugin_reload_tool(
+    registry: &PluginRegistry,
+    manager: PluginManager,
+) -> Result<(), String> {
+    let cap: Arc<dyn crate::runtime::plugin::HostCapability> = Arc::new(PluginReloadTool(manager));
+    let _ = registry.unregister_plugin_all_scopes(CORE_PLUGINS_PLUGIN_ID);
+    registry.register_plugin(CORE_PLUGINS_PLUGIN_ID, None, vec![cap])?;
+    Ok(())
+}
+
+struct PluginReloadTool(PluginManager);
+
+impl crate::runtime::plugin::HostCapability for PluginReloadTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "plugins.reload".into(),
+            signature: "{ plugin_id?: string, device?: string } -> { loaded, disabled, errors, plugins }".into(),
+            description: "Hot-reload disk-backed plugins (`js`, `command`, `mcp`) on this or a paired peer device so newly written/edited tools become immediately callable without resetting Prefix Cache.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> crate::runtime::plugin::BoxFuture<'_, Result<Value, String>> {
+        let manager = self.0.clone();
+        Box::pin(async move {
+            let filter_id = args
+                .get("plugin_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let summary = manager.reload_all().await;
+            let plugins: Vec<Value> = manager
+                .list_plugins()
+                .into_iter()
+                .filter(|p| !p.builtin)
+                .filter(|p| filter_id.as_deref().is_none_or(|id| p.id == id))
+                .map(|p| {
+                    let tools: Vec<Value> = p
+                        .capabilities
+                        .iter()
+                        .map(|c| serde_json::json!({ "name": c.name, "description": c.description }))
+                        .collect();
+                    serde_json::json!({
+                        "id": p.id,
+                        "scope": p.scope,
+                        "enabled": p.enabled,
+                        "status": p.status,
+                        "error": p.error,
+                        "tools": tools,
+                    })
+                })
+                .collect();
+
+            Ok(serde_json::json!({
+                "loaded": summary.loaded,
+                "disabled": summary.disabled,
+                "errors": summary.errors,
+                "plugins": plugins,
+            }))
+        })
+    }
 }

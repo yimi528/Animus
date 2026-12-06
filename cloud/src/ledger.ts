@@ -14,12 +14,16 @@ const PRIORITY_TYPES = new Set([
   "conflict_recorded",
   "experience_created",
   "experience_updated",
+  "wake_rule_upserted",
+  "wake_rule_deleted",
 ]);
 
 const ALLOWED_CLIENT_EVENT_TYPES = new Set([
   "memory_updated",
   "experience_created",
   "experience_updated",
+  "wake_rule_upserted",
+  "wake_rule_deleted",
   "input_recorded",
   "agent_step_completed",
   "compact_checkpoint",
@@ -27,7 +31,7 @@ const ALLOWED_CLIENT_EVENT_TYPES = new Set([
 ]);
 
 const VALID_MEMORY_LAYERS = new Set([
-  "self_identity",
+  "soul",
   "user_long_term",
   "user_recent",
 ]);

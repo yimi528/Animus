@@ -169,7 +169,7 @@ impl CharacterRuntime {
         let new_state = CoreState::fold(&self.config.character_id, &events);
 
         let memory_changed = [
-            crate::core::MemoryLayer::SelfIdentity,
+            crate::core::MemoryLayer::Soul,
             crate::core::MemoryLayer::UserLongTerm,
             crate::core::MemoryLayer::UserRecent,
         ]
@@ -333,7 +333,18 @@ impl CharacterRuntime {
         wake_agent: bool,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> Result<Option<TurnOutcome>, String> {
-        self.handle_task_completion_inner(notice, wake_agent, Some(event_tx))
+        self.handle_external_trigger_inner(notice.format_for_event(), wake_agent, Some(event_tx))
+            .await
+    }
+
+    /// Injects an `ExternalTrigger` (e.g. from a wake timer, webhook, or bash
+    /// condition) and runs a streaming turn pushed to connected clients.
+    pub async fn handle_external_trigger_stream(
+        &mut self,
+        content: String,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> Result<Option<TurnOutcome>, String> {
+        self.handle_external_trigger_inner(content, true, Some(event_tx))
             .await
     }
 
@@ -343,11 +354,21 @@ impl CharacterRuntime {
         wake_agent: bool,
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<Option<TurnOutcome>, String> {
+        self.handle_external_trigger_inner(notice.format_for_event(), wake_agent, event_tx)
+            .await
+    }
+
+    async fn handle_external_trigger_inner(
+        &mut self,
+        content: String,
+        wake_agent: bool,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<Option<TurnOutcome>, String> {
         let exp_id = self.ensure_active_experience_id().await?;
         let event = self.make_envelope(EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::ExternalTrigger,
-            content: notice.format_for_event(),
+            content,
         })?;
         self.commit_events(vec![event]).await?;
 

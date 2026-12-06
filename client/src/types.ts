@@ -89,11 +89,11 @@ export interface CharacterPatch {
   max_recent_experiences?: number;
 }
 
-export type MemoryLayerName = "self_identity" | "user_long_term" | "user_recent";
+export type MemoryLayerName = "soul" | "user_long_term" | "user_recent";
 
 export interface CharacterMemorySnapshot {
   character_id: string;
-  self_identity: { content: string; revision: number };
+  soul: { content: string; revision: number };
   user_long_term: { content: string; revision: number };
   user_recent: { content: string; revision: number };
 }
@@ -314,6 +314,19 @@ export interface PluginCapabilitySpec {
   description: string;
 }
 
+export type PluginConfigFieldType = "string" | "secret" | "number" | "boolean" | "select";
+
+export interface PluginConfigField {
+  key: string;
+  label: string;
+  type: PluginConfigFieldType;
+  required?: boolean;
+  default?: unknown;
+  placeholder?: string;
+  description?: string;
+  options?: string[];
+}
+
 export interface PluginRecord {
   id: string;
   name: string;
@@ -328,6 +341,8 @@ export interface PluginRecord {
   error?: string;
   character_scope?: string | null;
   settings?: Record<string, unknown>;
+  config_schema?: PluginConfigField[];
+  configured_secrets?: string[];
   capabilities: PluginCapabilitySpec[];
 }
 

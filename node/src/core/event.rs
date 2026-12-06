@@ -50,14 +50,15 @@ impl EventEnvelope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryLayer {
-    SelfIdentity,
+    #[serde(alias = "self_identity")]
+    Soul,
     UserLongTerm,
     UserRecent,
 }
 
 impl MemoryLayer {
     pub const ALL: [MemoryLayer; 3] = [
-        MemoryLayer::SelfIdentity,
+        MemoryLayer::Soul,
         MemoryLayer::UserLongTerm,
         MemoryLayer::UserRecent,
     ];
@@ -77,6 +78,185 @@ pub enum MemoryUpdateSource {
 pub enum ExperienceStatus {
     Active,
     Completed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StdoutMatchMode {
+    Contains,
+    NotContains,
+    Equals,
+    NonEmpty,
+    Glob,
+}
+
+impl StdoutMatchMode {
+    pub fn matches(self, stdout: &str, pattern: &str) -> bool {
+        match self {
+            StdoutMatchMode::Contains => stdout.contains(pattern),
+            StdoutMatchMode::NotContains => !stdout.contains(pattern),
+            StdoutMatchMode::Equals => stdout.trim() == pattern.trim(),
+            StdoutMatchMode::NonEmpty => !stdout.trim().is_empty(),
+            StdoutMatchMode::Glob => glob_match(pattern, stdout.trim()),
+        }
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub const MIN_WAKE_INTERVAL_SECS: u64 = 60;
+pub const MIN_WAKE_POLL_SECS: u64 = 30;
+pub const DEFAULT_WAKE_COOLDOWN_SECS: u64 = 60;
+pub const MAX_WAKE_RULES_PER_CHARACTER: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WakeTriggerKind {
+    Once {
+        fire_at_ms: i64,
+    },
+    Interval {
+        every_secs: u64,
+        anchor_ms: i64,
+    },
+    Webhook {
+        secret_token: String,
+    },
+    BashCondition {
+        command: String,
+        interval_secs: u64,
+        match_mode: StdoutMatchMode,
+        #[serde(default)]
+        pattern: String,
+        #[serde(default = "default_true")]
+        edge_triggered: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeRule {
+    pub rule_id: Uuid,
+    pub name: String,
+    pub prompt: String,
+    pub kind: WakeTriggerKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device: Option<String>,
+    #[serde(default = "default_wake_cooldown_secs")]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_wake_cooldown_secs() -> u64 {
+    DEFAULT_WAKE_COOLDOWN_SECS
+}
+
+/// Static read-only guard for background `BashCondition` polling commands.
+pub fn validate_readonly_bash_command(command: &str) -> Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("bash condition command must not be empty".to_string());
+    }
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("bash condition command must be a single line".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'\\' if !in_single => {
+                i += 1;
+            }
+            b'>' if !in_single && !in_double => {
+                return Err("output redirection (`>`) is forbidden in read-only wake polling".to_string());
+            }
+            b'&' if !in_single && !in_double => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    i += 1;
+                } else {
+                    return Err("backgrounding (`&`) is forbidden in read-only wake polling".to_string());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    const FORBIDDEN_BINS: &[&str] = &[
+        "rm", "mv", "cp", "mkdir", "rmdir", "touch", "chmod", "chown", "chgrp", "tee", "dd",
+        "truncate", "kill", "pkill", "killall", "sudo", "su", "ln", "install", "mkfs", "mount",
+        "umount", "shutdown", "reboot", "eval", "exec",
+    ];
+    const FORBIDDEN_GIT_SUBS: &[&str] = &[
+        "commit", "push", "reset", "checkout", "clean", "merge", "rebase", "pull", "add", "rm",
+        "mv", "stash", "apply", "cherry-pick",
+    ];
+
+    for segment in trimmed.split([';', '|']).flat_map(|s| s.split("&&")) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let mut idx = 0usize;
+        while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('-') {
+            idx += 1;
+        }
+        let Some(&cmd_raw) = tokens.get(idx) else {
+            continue;
+        };
+        let cmd = cmd_raw.rsplit('/').next().unwrap_or(cmd_raw);
+        if FORBIDDEN_BINS.contains(&cmd) {
+            return Err(format!("command `{cmd}` is not allowed in read-only wake polling"));
+        }
+        if (cmd == "sed" || cmd == "perl")
+            && tokens[idx + 1..]
+                .iter()
+                .any(|arg| *arg == "-i" || arg.starts_with("-i"))
+        {
+            return Err(format!("in-place `{cmd} -i` is not allowed in read-only wake polling"));
+        }
+        if cmd == "git"
+            && let Some(&sub) = tokens.get(idx + 1)
+            && FORBIDDEN_GIT_SUBS.contains(&sub)
+        {
+            return Err(format!("`git {sub}` is not allowed in read-only wake polling"));
+        }
+    }
+
+    Ok(())
 }
 
 /// Semantic origin of non-model inputs. Mapping to LLM API roles is handled
@@ -218,6 +398,12 @@ pub enum EventPayload {
         #[serde(default)]
         reason: Option<String>,
     },
+    WakeRuleUpserted {
+        rule: WakeRule,
+    },
+    WakeRuleDeleted {
+        rule_id: Uuid,
+    },
 }
 
 impl EventPayload {
@@ -240,21 +426,11 @@ impl EventPayload {
     pub fn validate(&self) -> Result<(), CoreError> {
         match self {
             EventPayload::MemoryUpdated { layer, source, .. } => {
-                // Layer 1 (SelfIdentity) can only be edited manually by the user
-                // (or conflict-fixed after a manual edit conflict).
-                if *layer == MemoryLayer::SelfIdentity
-                    && !matches!(
-                        source,
-                        MemoryUpdateSource::Manual | MemoryUpdateSource::ConflictFix
-                    )
+                // Live agent tool calls may update Layer 1 (Soul) and Layer 3 (UserRecent),
+                // while Layer 2 (UserLongTerm) is reserved for Dreaming, Manual, or ConflictFix.
+                if *source == MemoryUpdateSource::AgentTool
+                    && !matches!(layer, MemoryLayer::Soul | MemoryLayer::UserRecent)
                 {
-                    return Err(CoreError::ForbiddenMemoryWrite {
-                        layer: *layer,
-                        source: *source,
-                    });
-                }
-                // Live agent tool calls may only update Layer 3 (UserRecent).
-                if *source == MemoryUpdateSource::AgentTool && *layer != MemoryLayer::UserRecent {
                     return Err(CoreError::ForbiddenMemoryWrite {
                         layer: *layer,
                         source: *source,
@@ -279,6 +455,64 @@ impl EventPayload {
                 }
                 Ok(())
             }
+            EventPayload::WakeRuleUpserted { rule } => {
+                if rule.name.trim().is_empty() {
+                    return Err(CoreError::EmptyField("wake_rule.name"));
+                }
+                if rule.prompt.trim().is_empty() {
+                    return Err(CoreError::EmptyField("wake_rule.prompt"));
+                }
+                if let Some(dev) = &rule.target_device
+                    && dev.trim().is_empty()
+                {
+                    return Err(CoreError::EmptyField("wake_rule.target_device"));
+                }
+                match &rule.kind {
+                    WakeTriggerKind::Once { fire_at_ms } => {
+                        if *fire_at_ms <= 0 {
+                            return Err(CoreError::InvalidWakeRule(
+                                "once.fire_at_ms must be a positive Unix ms timestamp".into(),
+                            ));
+                        }
+                    }
+                    WakeTriggerKind::Interval { every_secs, .. } => {
+                        if *every_secs < MIN_WAKE_INTERVAL_SECS {
+                            return Err(CoreError::InvalidWakeRule(format!(
+                                "interval.every_secs must be at least {MIN_WAKE_INTERVAL_SECS}s"
+                            )));
+                        }
+                    }
+                    WakeTriggerKind::Webhook { secret_token } => {
+                        if secret_token.trim().len() < 16 {
+                            return Err(CoreError::InvalidWakeRule(
+                                "webhook.secret_token must be at least 16 characters".into(),
+                            ));
+                        }
+                    }
+                    WakeTriggerKind::BashCondition {
+                        command,
+                        interval_secs,
+                        match_mode,
+                        pattern,
+                        ..
+                    } => {
+                        if *interval_secs < MIN_WAKE_POLL_SECS {
+                            return Err(CoreError::InvalidWakeRule(format!(
+                                "bash_condition.interval_secs must be at least {MIN_WAKE_POLL_SECS}s"
+                            )));
+                        }
+                        if *match_mode != StdoutMatchMode::NonEmpty && pattern.is_empty() {
+                            return Err(CoreError::InvalidWakeRule(
+                                "bash_condition.pattern must not be empty for this match_mode"
+                                    .into(),
+                            ));
+                        }
+                        validate_readonly_bash_command(command)
+                            .map_err(CoreError::InvalidWakeRule)?;
+                    }
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -288,7 +522,9 @@ impl EventPayload {
             EventPayload::MemoryUpdated { .. }
             | EventPayload::ConflictRecorded { .. }
             | EventPayload::ExperienceCreated { .. }
-            | EventPayload::ExperienceUpdated { .. } => SyncChannel::Priority,
+            | EventPayload::ExperienceUpdated { .. }
+            | EventPayload::WakeRuleUpserted { .. }
+            | EventPayload::WakeRuleDeleted { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
@@ -298,7 +534,10 @@ impl EventPayload {
 
     pub fn experience_id(&self) -> Option<Uuid> {
         match self {
-            EventPayload::MemoryUpdated { .. } | EventPayload::ConflictRecorded { .. } => None,
+            EventPayload::MemoryUpdated { .. }
+            | EventPayload::ConflictRecorded { .. }
+            | EventPayload::WakeRuleUpserted { .. }
+            | EventPayload::WakeRuleDeleted { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
             | EventPayload::ExperienceUpdated { experience_id, .. }
             | EventPayload::InputRecorded { experience_id, .. }
@@ -358,6 +597,7 @@ pub enum CoreError {
     DuplicateToolResultId(String),
     MissingToolResult(String),
     UnexpectedToolResult(String),
+    InvalidWakeRule(String),
 }
 
 impl fmt::Display for CoreError {
@@ -378,6 +618,7 @@ impl fmt::Display for CoreError {
             CoreError::UnexpectedToolResult(id) => {
                 write!(f, "tool result `{id}` does not match any tool call in step")
             }
+            CoreError::InvalidWakeRule(msg) => write!(f, "invalid wake rule: {msg}"),
         }
     }
 }

@@ -117,7 +117,7 @@ impl ConflictFixEngine {
 
 fn build_fix_prompt(conflict: &OpenConflict, cloud_content: &str) -> Vec<ContextItem> {
     let layer_name = match conflict.layer {
-        MemoryLayer::SelfIdentity => "self_identity",
+        MemoryLayer::Soul => "soul",
         MemoryLayer::UserLongTerm => "user_long_term",
         MemoryLayer::UserRecent => "user_recent",
     };

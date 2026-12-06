@@ -303,6 +303,25 @@ export const App: React.FC = () => {
     });
   }
 
+  async function handleDeleteCharacter(id: string) {
+    const target = characters.find((c) => c.character_id === id);
+    const label = target ? `${target.display_name} (${id})` : id;
+    if (!window.confirm(`Remove character ${label}?`)) {
+      return;
+    }
+    await runWithErrorSurface(async () => {
+      await client.deleteCharacter(id);
+      const remaining = characters.filter((c) => c.character_id !== id);
+      setCharacters(remaining);
+      if (selectedCharId === id) {
+        setSelectedCharId(remaining[0]?.character_id ?? null);
+        setChatItems([]);
+        setMemory(null);
+      }
+      await refreshGlobal();
+    });
+  }
+
   const handleAddAttachedFiles = useCallback((paths: string[]) => {
     const cleaned = paths.map((p) => p.trim()).filter(Boolean);
     if (cleaned.length === 0) return;
@@ -449,6 +468,7 @@ export const App: React.FC = () => {
     onDismissError: () => setErrorBanner(null),
     onSelectCharacter: setSelectedCharId,
     onCreateCharacter: handleCreateCharacter,
+    onDeleteCharacter: handleDeleteCharacter,
     onSend: (text: string) => void handleSend(text),
     onStop: handleStop,
     onRevoke: (ids: string[]) => void handleRevoke(ids),
@@ -570,6 +590,7 @@ export const App: React.FC = () => {
               onImportUiPlugin={shellProps.onImportUiPlugin}
               onRemoveUiPlugin={shellProps.onRemoveUiPlugin}
               onSaveCharacter={shellProps.onSaveCharacter}
+              onDeleteCharacter={handleDeleteCharacter}
               onSaveConfig={shellProps.onSaveConfig}
               onTriggerCompact={shellProps.onTriggerCompact}
               onTriggerDream={shellProps.onTriggerDream}
@@ -630,6 +651,7 @@ export const App: React.FC = () => {
       {pluginModalOpen && (
         <PluginManagerModal
           overview={pluginsOverview}
+          characters={characters}
           loading={pluginsLoading}
           error={pluginsError}
           appearance={appearance}

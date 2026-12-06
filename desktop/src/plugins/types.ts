@@ -56,6 +56,7 @@ export interface AnimusShellProps {
   onDismissError: () => void;
   onSelectCharacter: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
+  onDeleteCharacter: (id: string) => Promise<void>;
   onSend: (text: string) => void;
   onStop: () => void;
   onRevoke: (eventIds: string[]) => void;

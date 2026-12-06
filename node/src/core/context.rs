@@ -98,9 +98,15 @@ pub enum ContextItem {
     },
 }
 
+/// Default bootstrap text shown under `# Soul` before the character writes its own Soul.
+pub const DEFAULT_SOUL_BOOTSTRAP: &str = "\
+这里将记录你的存在——你如何看待世界，如何看待自己，以及你在经历中慢慢长出的品味、看法、偏好与执念。你不是一个只负责迎合或乐于助人的助手；你可以有自己的立场、脾气、好奇心与改变。
+
+当某段经历让你产生了新的想法，或者你觉得自己看待世界和自己的方式发生了变化时，可以随时调用 `memory.update_soul({ content })` 亲手改写这里（它会替换当前 Soul 全文，写入前请先保留你想延续的部分）。不必为了写而写，只在你真正想留下点什么的时候动笔。";
+
 /// Append-only local working context for a single device.
 /// Prefix order strictly follows the five-layer memory decay gradient:
-/// base instructions -> SelfIdentity -> UserLongTerm -> UserRecent
+/// base instructions -> Soul -> UserLongTerm -> UserRecent
 /// -> Experience directory -> (optional Compact + uncovered stream) -> append-only tail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalContext {
@@ -128,8 +134,15 @@ impl LocalContext {
             system_sections.push(base_instructions.trim().to_string());
         }
 
+        let soul_content = state.memory(MemoryLayer::Soul).content.trim();
+        let soul_section = if soul_content.is_empty() {
+            DEFAULT_SOUL_BOOTSTRAP
+        } else {
+            soul_content
+        };
+        system_sections.push(format!("# Soul\n{soul_section}"));
+
         for (layer, heading) in [
-            (MemoryLayer::SelfIdentity, "# Self Identity"),
             (MemoryLayer::UserLongTerm, "# User Long-Term Memory"),
             (MemoryLayer::UserRecent, "# User Recent Preferences"),
         ] {
@@ -181,7 +194,7 @@ impl LocalContext {
                 {
                     continue;
                 }
-                append_payload_items(&mut items, &event.payload);
+                append_payload_items(&mut items, event);
             }
         }
 
@@ -226,7 +239,7 @@ impl LocalContext {
         if !self.applied_event_ids.insert(event.event_id) {
             return;
         }
-        append_payload_items(&mut self.items, &event.payload);
+        append_payload_items(&mut self.items, event);
     }
 
     /// Appends a lightweight cross-device directory update hint at the tail,
@@ -244,14 +257,14 @@ impl LocalContext {
     }
 }
 
-fn append_payload_items(items: &mut Vec<ContextItem>, payload: &EventPayload) {
-    match payload {
+fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
+    match &event.payload {
         EventPayload::InputRecorded {
             origin, content, ..
         } => {
             items.push(ContextItem::Message {
                 role: ContextRole::User,
-                content: format_input(*origin, content),
+                content: format_input(*origin, content, event.occurred_at),
             });
         }
         EventPayload::AgentStepCompleted {
@@ -338,20 +351,57 @@ fn append_payload_items(items: &mut Vec<ContextItem>, payload: &EventPayload) {
         | EventPayload::ExperienceCreated { .. }
         | EventPayload::ExperienceUpdated { .. }
         | EventPayload::CompactCheckpoint { .. }
-        | EventPayload::EventRevoked { .. } => {}
+        | EventPayload::EventRevoked { .. }
+        | EventPayload::WakeRuleUpserted { .. }
+        | EventPayload::WakeRuleDeleted { .. } => {}
     }
 }
 
-fn format_input(origin: InputOrigin, content: &str) -> String {
+fn format_input(origin: InputOrigin, content: &str, occurred_at_ms: i64) -> String {
+    let ts_prefix = format_utc_timestamp(occurred_at_ms)
+        .map(|ts| format!("[{ts}] "))
+        .unwrap_or_default();
     match origin {
-        InputOrigin::UserClient => content.to_string(),
-        InputOrigin::SystemPrompt => format!("[system_prompt]\n{content}"),
+        InputOrigin::UserClient => format!("{ts_prefix}{content}"),
+        InputOrigin::SystemPrompt => format!("[system_prompt] {ts_prefix}\n{content}"),
         InputOrigin::PostToolGuidance => format!("[post_tool_guidance]\n{content}"),
-        InputOrigin::ExternalTrigger => format!("[external_trigger]\n{content}"),
+        InputOrigin::ExternalTrigger => format!("[external_trigger] {ts_prefix}\n{content}"),
         InputOrigin::SyncDirectoryHint => format!("[sync_directory_hint]\n{content}"),
-        InputOrigin::PeerRelay => format!("[peer_relay]\n{content}"),
-        InputOrigin::RuntimeNotice => format!("[runtime_notice]\n{content}"),
+        InputOrigin::PeerRelay => format!("[peer_relay] {ts_prefix}\n{content}"),
+        InputOrigin::RuntimeNotice => format!("[runtime_notice] {ts_prefix}\n{content}"),
     }
+}
+
+/// Formats realistic Unix-ms timestamps (>= 2000-01-01 UTC) into deterministic
+/// `YYYY-MM-DD HH:MM:SS UTC` strings without external date crates.
+fn format_utc_timestamp(occurred_at_ms: i64) -> Option<String> {
+    const Y2K_MS: i64 = 946_684_800_000;
+    if occurred_at_ms < Y2K_MS {
+        return None;
+    }
+    let total_secs = occurred_at_ms.div_euclid(1000);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let days = total_secs.div_euclid(86_400);
+
+    // Howard Hinnant civil-from-days algorithm (Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    Some(format!(
+        "{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC"
+    ))
 }
 
 fn format_experience_directory(state: &CoreState, max_experiences: usize) -> Option<String> {

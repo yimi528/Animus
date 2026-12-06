@@ -160,7 +160,7 @@ async fn api_config_characters_memory_and_field_tagged_sse_stream_work_end_to_en
     assert_eq!(patched["sandbox"]["default_timeout_ms"], json!(90000));
     assert!(patched["llm"].get("api_key").is_none());
 
-    // 2. Create character & manually edit Layer 1 SelfIdentity.
+    // 2. Create character & manually edit Layer 1 Soul.
     let char_cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5.2");
     http.post(format!("{base}/api/v1/characters"))
         .json(&char_cfg)
@@ -171,7 +171,7 @@ async fn api_config_characters_memory_and_field_tagged_sse_stream_work_end_to_en
         .unwrap();
 
     let mem_put: Value = http
-        .put(format!("{base}/api/v1/characters/cloudra/memory/self_identity"))
+        .put(format!("{base}/api/v1/characters/cloudra/memory/soul"))
         .json(&json!({ "content": "A green dragon wandering across devices." }))
         .send()
         .await

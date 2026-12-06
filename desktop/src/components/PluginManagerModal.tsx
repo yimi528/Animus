@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
+  CharacterConfig,
+  PluginConfigField,
   PluginNodeGroup,
   PluginPatch,
   PluginRecord,
@@ -13,6 +15,7 @@ type ManagerTab = "global" | "nodes" | "ui";
 
 interface PluginManagerModalProps {
   overview: PluginsOverviewResponse | null;
+  characters: CharacterConfig[];
   loading: boolean;
   error: string | null;
   appearance: AppearanceSettings;
@@ -35,8 +38,176 @@ const KIND_BADGE: Record<string, string> = {
   mcp: "mcp",
 };
 
+interface PluginSettingsFormProps {
+  record: PluginRecord;
+  schema: PluginConfigField[];
+  onSave: (settings: Record<string, unknown>) => Promise<void>;
+}
+
+const PluginSettingsForm: React.FC<PluginSettingsFormProps> = ({ record, schema, onSave }) => {
+  const configuredSecrets = useMemo(
+    () => new Set(record.configured_secrets ?? []),
+    [record.configured_secrets],
+  );
+  const [draft, setDraft] = useState<Record<string, unknown>>(() => {
+    const initial: Record<string, unknown> = {};
+    for (const field of schema) {
+      if (field.type === "secret") {
+        initial[field.key] = "";
+      } else if (record.settings && record.settings[field.key] !== undefined) {
+        initial[field.key] = record.settings[field.key];
+      } else if (field.default !== undefined) {
+        initial[field.key] = field.default;
+      } else {
+        initial[field.key] = field.type === "boolean" ? false : "";
+      }
+    }
+    return initial;
+  });
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  useEffect(() => {
+    const next: Record<string, unknown> = {};
+    for (const field of schema) {
+      if (field.type === "secret") {
+        next[field.key] = "";
+      } else if (record.settings && record.settings[field.key] !== undefined) {
+        next[field.key] = record.settings[field.key];
+      } else if (field.default !== undefined) {
+        next[field.key] = field.default;
+      } else {
+        next[field.key] = field.type === "boolean" ? false : "";
+      }
+    }
+    setDraft(next);
+  }, [record.id, record.settings, schema]);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const payload: Record<string, unknown> = {};
+      for (const field of schema) {
+        const val = draft[field.key];
+        if (field.type === "secret") {
+          const str = typeof val === "string" ? val.trim() : "";
+          if (str.length > 0) {
+            payload[field.key] = str;
+          }
+        } else if (field.type === "number") {
+          const num = Number(val);
+          if (!Number.isNaN(num)) {
+            payload[field.key] = num;
+          }
+        } else if (field.type === "boolean") {
+          payload[field.key] = Boolean(val);
+        } else {
+          payload[field.key] = val ?? "";
+        }
+      }
+      await onSave(payload);
+      setFeedback({ ok: true, msg: "Saved & reloaded." });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        msg: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="p-2.5 rounded border border-[var(--border)] bg-[var(--surface-muted)] space-y-2"
+    >
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[var(--fg)]">Plugin Configuration</span>
+        {feedback && (
+          <span className={`text-[10px] ${feedback.ok ? "text-emerald-500" : "text-red-500"}`}>
+            {feedback.msg}
+          </span>
+        )}
+      </div>
+      <div className="space-y-2">
+        {schema.map((field) => {
+          const isSecretConfigured = field.type === "secret" && configuredSecrets.has(field.key);
+          const rawVal = draft[field.key];
+          return (
+            <label key={field.key} className="block space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[var(--fg)]">
+                  {field.label}
+                  {field.required && <span className="text-red-500 ml-0.5">*</span>}
+                </span>
+                {isSecretConfigured && (
+                  <span className="text-[10px] text-emerald-500 font-mono">configured</span>
+                )}
+              </div>
+              {field.type === "boolean" ? (
+                <input
+                  type="checkbox"
+                  checked={Boolean(rawVal)}
+                  onChange={(e) => setDraft((d) => ({ ...d, [field.key]: e.target.checked }))}
+                  className="cursor-pointer"
+                />
+              ) : field.type === "select" && field.options && field.options.length > 0 ? (
+                <select
+                  value={String(rawVal ?? "")}
+                  onChange={(e) => setDraft((d) => ({ ...d, [field.key]: e.target.value }))}
+                  className="w-full px-2 py-1 text-[11px] rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
+                >
+                  {field.options.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type={
+                    field.type === "secret"
+                      ? "password"
+                      : field.type === "number"
+                        ? "number"
+                        : "text"
+                  }
+                  value={String(rawVal ?? "")}
+                  placeholder={
+                    isSecretConfigured
+                      ? "Leave blank to keep existing secret"
+                      : (field.placeholder ?? "")
+                  }
+                  onChange={(e) => setDraft((d) => ({ ...d, [field.key]: e.target.value }))}
+                  className="w-full px-2 py-1 text-[11px] font-mono rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
+                />
+              )}
+              {field.description && (
+                <div className="text-[10px] text-[var(--fg-muted)]">{field.description}</div>
+              )}
+            </label>
+          );
+        })}
+      </div>
+      <div className="flex justify-end">
+        <button
+          type="submit"
+          disabled={saving}
+          className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
+        >
+          {saving ? "Saving..." : "Save settings"}
+        </button>
+      </div>
+    </form>
+  );
+};
+
 export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   overview,
+  characters,
   loading,
   error,
   appearance,
@@ -91,6 +262,17 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
     }
   }
 
+  async function handleCharacterScopeChange(rec: PluginRecord, nextScope: string) {
+    setBusyId(rec.id);
+    try {
+      await onPatchPlugin(rec.id, {
+        character_scope: nextScope.trim() ? nextScope.trim() : null,
+      });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleDelete(rec: PluginRecord) {
     setBusyId(rec.id);
     try {
@@ -130,6 +312,11 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--fg-muted)]">
                 {rec.scope === "global" ? "global" : "node"}
               </span>
+              {rec.character_scope && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--accent-border)] text-[var(--accent)] font-mono">
+                  @{rec.character_scope}
+                </span>
+              )}
               {rec.version && (
                 <span className="text-[10px] text-[var(--fg-muted)] font-mono">v{rec.version}</span>
               )}
@@ -149,6 +336,20 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
           {allowMutate && !rec.builtin && (
             <div className="flex items-center gap-1.5 shrink-0">
+              <select
+                disabled={isBusy}
+                value={rec.character_scope ?? ""}
+                onChange={(e) => void handleCharacterScopeChange(rec, e.target.value)}
+                title="Character scope"
+                className="px-1.5 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] cursor-pointer"
+              >
+                <option value="">All characters</option>
+                {characters.map((ch) => (
+                  <option key={ch.character_id} value={ch.character_id}>
+                    {ch.display_name} ({ch.character_id})
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 disabled={isBusy}
@@ -174,11 +375,18 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
         </div>
 
         {isExpanded && (
-          <div className="px-3 pb-3 pt-1 border-t border-[var(--border)] space-y-1.5 bg-[var(--surface)]">
+          <div className="px-3 pb-3 pt-1 border-t border-[var(--border)] space-y-2 bg-[var(--surface)]">
             <div className="text-[10px] font-mono text-[var(--fg-muted)]">
               id: {rec.id}
               {rec.character_scope ? ` · character: ${rec.character_scope}` : ""}
             </div>
+            {allowMutate && !rec.builtin && rec.config_schema && rec.config_schema.length > 0 && (
+              <PluginSettingsForm
+                record={rec}
+                schema={rec.config_schema}
+                onSave={(settings) => onPatchPlugin(rec.id, { settings })}
+              />
+            )}
             {rec.capabilities.length === 0 ? (
               <div className="text-[11px] text-[var(--fg-muted)]">No exported functions.</div>
             ) : (

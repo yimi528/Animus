@@ -32,6 +32,7 @@ interface RightInspectorProps {
   onImportUiPlugin: () => Promise<void>;
   onRemoveUiPlugin: (id: string) => Promise<void>;
   onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
+  onDeleteCharacter: (id: string) => Promise<void>;
   onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;
   onTriggerCompact: () => Promise<void>;
   onTriggerDream: () => Promise<void>;
@@ -54,6 +55,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onImportUiPlugin,
   onRemoveUiPlugin,
   onSaveCharacter,
+  onDeleteCharacter,
   onSaveConfig,
   onTriggerCompact,
   onTriggerDream,
@@ -310,7 +312,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <div className="flex items-center justify-between text-[11px] font-mono text-[var(--fg-muted)]">
                     <span>{t.memoryLayersLabel}</span>
                     <span>
-                      r{memory?.self_identity.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
+                      r{memory?.soul.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
                       {memory?.user_recent.revision ?? 0}
                     </span>
                   </div>
@@ -488,6 +490,17 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         >
           {saving ? t.saving : t.saveConfig}
         </button>
+
+        {character && (
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void onDeleteCharacter(character.character_id)}
+            className="w-full py-1.5 text-xs rounded border border-[var(--border)] text-red-500 hover:border-red-500 disabled:opacity-50 cursor-pointer"
+          >
+            {appearance.locale === "zh" ? "移除角色" : "Delete character"}
+          </button>
+        )}
       </form>
 
       {/* Bottom: "{Character}'s Activity Space" -> opens SVG Device Node Graph */}

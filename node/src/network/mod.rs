@@ -6,6 +6,7 @@ pub mod routes_config;
 pub mod routes_p2p;
 pub mod routes_plugins;
 pub mod routes_sync;
+pub mod routes_webhooks;
 pub mod state;
 
 use axum::extract::{Request, State};
@@ -34,9 +35,10 @@ pub fn build_router() -> Router {
     Router::new().route("/health", get(health))
 }
 
-/// Full local HTTP + SSE API router for Electron / CLI clients.
+/// Full local HTTP + SSE API router for Electron / CLI clients, plus
+/// per-rule authenticated peer webhook routes.
 pub fn build_api_router(state: ApiState) -> Router {
-    Router::new()
+    let guarded = Router::new()
         .route("/health", get(health))
         .merge(routes_config::router())
         .merge(routes_plugins::router())
@@ -46,7 +48,10 @@ pub fn build_api_router(state: ApiState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_local_api,
-        ))
+        ));
+
+    guarded
+        .merge(routes_webhooks::router())
         .with_state(state)
 }
 
@@ -73,7 +78,7 @@ fn is_allowed_host(host_header: &str) -> bool {
     false
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

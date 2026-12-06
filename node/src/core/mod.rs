@@ -11,8 +11,10 @@ pub use context::{
     ReasoningSummaryPart,
 };
 pub use event::{
-    CompactReference, CompactTrigger, CoreError, EventEnvelope, EventPayload, ExperienceStatus,
-    InputOrigin, MediaAttachment, MediaKind, MemoryLayer, MemoryUpdateSource, ModelOutputItem,
-    SyncChannel, ToolCallResult,
+    CompactReference, CompactTrigger, CoreError, DEFAULT_WAKE_COOLDOWN_SECS, EventEnvelope,
+    EventPayload, ExperienceStatus, InputOrigin, MAX_WAKE_RULES_PER_CHARACTER,
+    MIN_WAKE_INTERVAL_SECS, MIN_WAKE_POLL_SECS, MediaAttachment, MediaKind, MemoryLayer,
+    MemoryUpdateSource, ModelOutputItem, StdoutMatchMode, SyncChannel, ToolCallResult, WakeRule,
+    WakeTriggerKind, validate_readonly_bash_command,
 };
 pub use state::{CheckpointRecord, CoreState, ExperienceSummary, MemoryDoc, OpenConflict};

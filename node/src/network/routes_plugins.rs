@@ -128,7 +128,13 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
 
 async fn reload_plugins(State(state): State<ApiState>) -> Json<Value> {
     let summary = state.plugin_manager.reload_all().await;
-    state.evict_all_runtimes();
+    let notice = format!(
+        "Plugins reloaded (loaded: [{}]). Use `get-tool-docs` or `plugins.discover` if you need updated tool details.",
+        summary.loaded.join(", ")
+    );
+    state
+        .notify_cached_runtimes_plugin_change(&notice, None)
+        .await;
     let has_global = state
         .plugin_manager
         .list_plugins()
@@ -155,7 +161,23 @@ async fn import_plugin(
         .import_plugin_dir(&body.source_dir)
         .await
         .map_err(bad_request)?;
-    state.evict_all_runtimes();
+    let tool_list: Vec<String> = record
+        .capabilities
+        .iter()
+        .map(|t| format!("{} ({})", t.name, t.description))
+        .collect();
+    let scope_label = match record.scope {
+        PluginScope::Global => "global",
+        PluginScope::Node => "node",
+    };
+    let notice = format!(
+        "Plugin `{}` ({scope_label}) imported and is now live. Tools: [{}]. Call via `await callTool(name, args)` or inspect via `get-tool-docs`.",
+        record.id,
+        tool_list.join("; ")
+    );
+    state
+        .notify_cached_runtimes_plugin_change(&notice, record.character_scope.as_deref())
+        .await;
     let cloud_sync_triggered =
         trigger_global_sync_if_needed(&state, record.scope == PluginScope::Global).await;
     Ok(Json(json!({
@@ -169,12 +191,35 @@ async fn patch_plugin(
     Path(plugin_id): Path<String>,
     Json(patch): Json<PluginPatch>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let prev_scope = state
+        .plugin_manager
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.id == plugin_id)
+        .and_then(|p| p.character_scope);
     let record = state
         .plugin_manager
         .patch_plugin(&plugin_id, patch)
         .await
         .map_err(bad_request)?;
-    state.evict_all_runtimes();
+    let tool_names: Vec<&str> = record.capabilities.iter().map(|t| t.name.as_str()).collect();
+    let notice = format!(
+        "Plugin `{}` updated (enabled={}, tools=[{}]).",
+        record.id,
+        record.enabled,
+        tool_names.join(", ")
+    );
+    if prev_scope != record.character_scope
+        && let Some(old_cid) = prev_scope.as_deref()
+    {
+        let revoke_notice = format!("Plugin `{}` is no longer scoped to you.", record.id);
+        state
+            .notify_cached_runtimes_plugin_change(&revoke_notice, Some(old_cid))
+            .await;
+    }
+    state
+        .notify_cached_runtimes_plugin_change(&notice, record.character_scope.as_deref())
+        .await;
     let cloud_sync_triggered =
         trigger_global_sync_if_needed(&state, record.scope == PluginScope::Global).await;
     Ok(Json(json!({
@@ -212,7 +257,13 @@ async fn delete_or_unregister_plugin(
             .delete_plugin(&plugin_id)
             .await
             .map_err(bad_request)?;
-        state.evict_all_runtimes();
+        let notice = format!(
+            "Plugin `{plugin_id}` removed (removed tools: [{}]).",
+            removed.join(", ")
+        );
+        state
+            .notify_cached_runtimes_plugin_change(&notice, rec.character_scope.as_deref())
+            .await;
         let cloud_sync_triggered = trigger_global_sync_if_needed(&state, is_global).await;
         return Ok(Json(json!({
             "plugin_id": plugin_id,

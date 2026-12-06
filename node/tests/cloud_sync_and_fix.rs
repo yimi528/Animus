@@ -104,7 +104,7 @@ fn channel_str(channel: SyncChannel) -> &'static str {
 
 fn layer_str(layer: MemoryLayer) -> &'static str {
     match layer {
-        MemoryLayer::SelfIdentity => "self_identity",
+        MemoryLayer::Soul => "soul",
         MemoryLayer::UserLongTerm => "user_long_term",
         MemoryLayer::UserRecent => "user_recent",
     }

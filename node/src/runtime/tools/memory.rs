@@ -16,7 +16,7 @@ pub const CORE_MEMORY_PLUGIN_ID: &str = "core.memory";
 
 /// Registers the Experience & Memory tools (`experience.list`, `experience.open`,
 /// `experience.expand_compact`, `experience.create`, `experience.update`,
-/// `memory.read`, `memory.update_recent`) for a specific character.
+/// `memory.read`, `memory.update_soul`, `memory.update_recent`) for a specific character.
 pub fn register_memory_tools(
     registry: &PluginRegistry,
     character_id: impl Into<String>,
@@ -38,6 +38,7 @@ pub fn register_memory_tools(
         Arc::new(ExperienceCreateTool(ctx.clone())),
         Arc::new(ExperienceUpdateTool(ctx.clone())),
         Arc::new(MemoryReadTool(ctx.clone())),
+        Arc::new(MemoryUpdateSoulTool(ctx.clone())),
         Arc::new(MemoryUpdateRecentTool(ctx)),
     ];
     registry.register_plugin(CORE_MEMORY_PLUGIN_ID, Some(character_id), capabilities)?;
@@ -434,8 +435,8 @@ impl HostCapability for MemoryReadTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "memory.read".into(),
-            signature: "{ layer?: 'self_identity'|'user_long_term'|'user_recent' } -> { ... }".into(),
-            description: "Read current content of one or all three Memory layers.".into(),
+            signature: "{ layer?: 'soul'|'user_long_term'|'user_recent' } -> { ... }".into(),
+            description: "Read current content of one or all three Memory layers (Soul, UserLongTerm, UserRecent).".into(),
         }
     }
 
@@ -445,13 +446,13 @@ impl HostCapability for MemoryReadTool {
             let state = ctx.load_state().await?;
             match args.get("layer").and_then(Value::as_str) {
                 None => Ok(json!({
-                    "self_identity": state.memory(MemoryLayer::SelfIdentity).content,
+                    "soul": state.memory(MemoryLayer::Soul).content,
                     "user_long_term": state.memory(MemoryLayer::UserLongTerm).content,
                     "user_recent": state.memory(MemoryLayer::UserRecent).content,
                 })),
-                Some("self_identity") => Ok(json!({
-                    "layer": "self_identity",
-                    "content": state.memory(MemoryLayer::SelfIdentity).content,
+                Some("soul") => Ok(json!({
+                    "layer": "soul",
+                    "content": state.memory(MemoryLayer::Soul).content,
                 })),
                 Some("user_long_term") => Ok(json!({
                     "layer": "user_long_term",
@@ -463,6 +464,47 @@ impl HostCapability for MemoryReadTool {
                 })),
                 Some(other) => Err(format!("unknown memory layer `{other}`")),
             }
+        })
+    }
+}
+
+struct MemoryUpdateSoulTool(MemoryToolContext);
+
+impl HostCapability for MemoryUpdateSoulTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "memory.update_soul".into(),
+            signature: "{ content: string } -> { layer: 'soul', updated: true }".into(),
+            description: "Rewrite Layer 1 (Soul) in your own voice to record how you see yourself, the world, your tastes, views, and personal evolution.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let ctx = self.0.clone();
+        Box::pin(async move {
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string `content`".to_string())?
+                .to_string();
+
+            let state = ctx.load_state().await?;
+            let base_revision = state.memory(MemoryLayer::Soul).revision;
+            let envelope = ctx.make_envelope(EventPayload::MemoryUpdated {
+                layer: MemoryLayer::Soul,
+                source: MemoryUpdateSource::AgentTool,
+                content,
+                base_revision,
+                digested_event_ids: vec![],
+                resolves_conflict_id: None,
+            })?;
+
+            ctx.store
+                .append_local(envelope)
+                .await
+                .map_err(|e| format!("failed to update soul memory: {e}"))?;
+
+            Ok(json!({ "layer": "soul", "updated": true }))
         })
     }
 }

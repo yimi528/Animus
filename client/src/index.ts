@@ -24,6 +24,8 @@ export type {
   PendingExperienceSummary,
   PendingMeteredPrompt,
   PluginCapabilitySpec,
+  PluginConfigField,
+  PluginConfigFieldType,
   PluginKind,
   PluginMutationResponse,
   PluginNodeGroup,

@@ -1,6 +1,6 @@
 export type SyncChannel = "priority" | "stream";
 
-export type MemoryLayer = "self_identity" | "user_long_term" | "user_recent";
+export type MemoryLayer = "soul" | "user_long_term" | "user_recent";
 
 export interface EventEnvelope {
   event_id: string;

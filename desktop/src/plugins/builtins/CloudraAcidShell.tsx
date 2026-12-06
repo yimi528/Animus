@@ -84,6 +84,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onAddAttachedFiles,
   onRemoveAttachedFile,
   onSaveCharacter,
+  onDeleteCharacter,
   onSaveConfig,
   onTriggerCompact,
   onTriggerDream,
@@ -1033,7 +1034,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                       <div className="flex items-center justify-between text-[11px]">
                         <span style={{ color: ACID.fgMuted }}>{t.memoryLayersLabel}</span>
                         <span className="font-mono" style={{ color: ACID.fgSecondary }}>
-                          r{memory?.self_identity.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
+                          r{memory?.soul.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
                           {memory?.user_recent.revision ?? 0}
                         </span>
                       </div>
@@ -1180,6 +1181,22 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
             >
               {saving ? t.saving : t.saveConfig}
             </button>
+
+            {selectedChar && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void onDeleteCharacter(selectedChar.character_id)}
+                className="w-full h-8 rounded-[9px] text-xs cursor-pointer disabled:opacity-50"
+                style={{
+                  border: `1px solid ${ACID.borderStrong}`,
+                  color: "#b91c1c",
+                  backgroundColor: "transparent",
+                }}
+              >
+                {appearance.locale === "zh" ? "移除当前角色" : "Delete character"}
+              </button>
+            )}
           </form>
 
           {/* Bottom: Activity Space */}

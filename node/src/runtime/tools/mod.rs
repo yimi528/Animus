@@ -7,6 +7,7 @@ pub mod guardrails;
 pub mod memory;
 pub mod tasks;
 pub mod truncate;
+pub mod wake;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,11 +29,15 @@ pub use tasks::{
     TaskState, TaskStatusTool,
 };
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HeadSlice, TailSlice};
+pub use wake::{
+    CORE_WAKE_PLUGIN_ID, MAX_WAKE_STDOUT_BYTES, execute_readonly_poll_command, register_wake_tools,
+    validate_wake_poll_command,
+};
 
 pub const CORE_CODING_PLUGIN_ID: &str = "core.coding";
 
-/// Registers the default Animus toolset (`get-tool-docs`, `core.coding`, and
-/// character-scoped `core.memory`) into a `PluginRegistry`.
+/// Registers the default Animus toolset (`get-tool-docs`, `core.coding`,
+/// character-scoped `core.memory`, and character-scoped `core.wake`) into a `PluginRegistry`.
 pub fn register_default_toolset(
     registry: &PluginRegistry,
     character_id: impl Into<String>,
@@ -42,9 +47,19 @@ pub fn register_default_toolset(
     store: StoreHandle,
     completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
 ) -> Result<BackgroundTaskManager, String> {
+    let character_id = character_id.into();
+    let device_id = device_id.into();
     registry.register_tool_docs_capability()?;
     let manager = register_coding_tools(registry, workspace_root, blobs_dir, completion_tx)?;
-    register_memory_tools(registry, character_id, device_id, store, None, None)?;
+    register_memory_tools(
+        registry,
+        character_id.clone(),
+        device_id.clone(),
+        store.clone(),
+        None,
+        None,
+    )?;
+    register_wake_tools(registry, character_id, device_id, store, None)?;
     Ok(manager)
 }
 

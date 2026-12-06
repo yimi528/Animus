@@ -242,10 +242,28 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
     register_coding_tools(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
 
     let state = ApiState::new(paths.clone(), store, plugins, cfg);
+    let char_cfg = animus_node::runtime::CharacterConfig::new(
+        "endra",
+        "Endra",
+        "You are Endra.",
+        "deepseek-v4",
+    );
+    state.save_character(&char_cfg).unwrap();
+    // Warm the character runtime BEFORE importing a global plugin to verify Prefix Cache stays intact.
+    let rt_arc = state.get_or_load_runtime("endra").await.unwrap();
+    let prefix_before = {
+        let rt = rt_arc.lock().await;
+        let ctx = rt.context();
+        ctx.items()[..ctx.prefix_len()].to_vec()
+    };
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let server_state = state.clone();
     let server = tokio::spawn(async move {
-        axum::serve(listener, build_api_router(state)).await.unwrap();
+        axum::serve(listener, build_api_router(server_state))
+            .await
+            .unwrap();
     });
 
     let base = format!("http://{addr}");
@@ -292,6 +310,22 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
     assert_eq!(imp_val["plugin"]["id"], "ext.greet");
     assert_eq!(imp_val["plugin"]["status"], "loaded");
 
+    // Verify warm runtime prefix stayed byte-for-byte identical while tail received RuntimeNotice.
+    {
+        let rt = rt_arc.lock().await;
+        let ctx = rt.context();
+        assert_eq!(
+            &ctx.items()[..ctx.prefix_len()],
+            prefix_before.as_slice(),
+            "hot-importing a global plugin must not mutate warm Prefix Cache"
+        );
+        let tail_text = format!("{:?}", ctx.items().last());
+        assert!(
+            tail_text.contains("ext.greet") && tail_text.contains("ext.hello"),
+            "expected tail RuntimeNotice announcing imported plugin, got: {tail_text}"
+        );
+    }
+
     let list_val: Value = http
         .get(format!("{base}/api/v1/plugins"))
         .send()
@@ -325,5 +359,225 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
         .unwrap();
     assert_eq!(del_ext.status(), StatusCode::OK);
 
+    // Agent writes a new plugin directly into `plugins/` and self-reloads via `plugins.reload`.
+    let self_dir = paths.root().join("plugins").join("self.made");
+    fs::create_dir_all(&self_dir).unwrap();
+    fs::write(
+        self_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "self.made",
+            "name": "Self Made",
+            "version": "0.1.0",
+            "description": "Created directly by agent.",
+            "scope": "global",
+            "kind": "js",
+            "entry": "index.js",
+            "capabilities": [{
+                "name": "self.ping",
+                "signature": "{} -> { ok: boolean }",
+                "description": "Self ping.",
+                "export": "ping"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        self_dir.join("index.js"),
+        "module.exports = { ping: async () => ({ ok: true }) };",
+    )
+    .unwrap();
+
+    let reload_out = state
+        .plugins
+        .invoke("plugins.reload", json!({ "plugin_id": "self.made" }), None)
+        .await
+        .expect("plugins.reload tool succeeds");
+    assert!(
+        reload_out["loaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "self.made")
+    );
+    let ping_out = state
+        .plugins
+        .invoke("self.ping", json!({}), None)
+        .await
+        .expect("newly self-reloaded tool works immediately");
+    assert_eq!(ping_out["ok"], json!(true));
+
     server.abort();
+}
+
+#[tokio::test]
+async fn plugin_config_schema_redacts_secrets_runs_configure_hook_and_injects_mcp_env() {
+    let dir = TempDir::new("plugin-config-center");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let plugins = PluginRegistry::new();
+    let guardrails = SecurityGuardrails::default_for_data_dir(Some(paths.root()), &[], None, false);
+    let manager = PluginManager::new(paths.root(), plugins.clone(), guardrails);
+
+    // 1. JS plugin with `config_schema` (including `secret`) and `configure` entry hook.
+    let js_dir = paths.root().join("plugins").join("cfg.js");
+    fs::create_dir_all(&js_dir).unwrap();
+    fs::write(
+        js_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "cfg.js",
+            "name": "Configurable JS",
+            "scope": "global",
+            "kind": "js",
+            "entry": "index.js",
+            "configure": "configure",
+            "config_schema": [
+                { "key": "api_key", "label": "API Key", "type": "secret", "required": true },
+                { "key": "endpoint", "label": "Endpoint", "type": "string", "default": "https://example.com" }
+            ],
+            "capabilities": [{
+                "name": "cfg.whoami",
+                "signature": "{} -> { key_len: number, endpoint: string }",
+                "description": "Report configured key length.",
+                "export": "whoami"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        js_dir.join("index.js"),
+        r#"
+        module.exports = {
+          configure: async (s) => {
+            if (!s.api_key || !String(s.api_key).startsWith("sk-")) {
+              throw new Error("api_key must start with sk-");
+            }
+            return { ...s, endpoint: String(s.endpoint || "").trim() };
+          },
+          whoami: async (_args, { settings }) => ({
+            key_len: (settings.api_key || "").length,
+            endpoint: settings.endpoint || ""
+          })
+        };
+        "#,
+    )
+    .unwrap();
+
+    // 2. MCP plugin receiving `${settings.api_key}` in stdio env.
+    let mcp_dir = paths.root().join("plugins").join("cfg.mcp");
+    fs::create_dir_all(&mcp_dir).unwrap();
+    fs::write(
+        mcp_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "cfg.mcp",
+            "name": "Configurable MCP",
+            "scope": "global",
+            "kind": "mcp",
+            "config_schema": [
+                { "key": "api_key", "label": "API Key", "type": "secret" }
+            ],
+            "mcp": {
+                "transport": "stdio",
+                "command": ["python3", "srv.py"],
+                "env": { "INJECTED_KEY": "${settings.api_key}" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        mcp_dir.join("srv.py"),
+        r#"
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("id") is None:
+        continue
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "cfg.mcp", "version": "0.1.0"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "check", "description": "Check env", "inputSchema": {"type": "object"}}]}
+    elif m == "tools/call":
+        res = {"content": [{"type": "text", "text": json.dumps({"env_key": os.environ.get("INJECTED_KEY", "")})}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let summary = manager.reload_all().await;
+    assert!(summary.errors.is_empty(), "errors: {:?}", summary.errors);
+
+    // Invalid secret rejected by `configure` hook.
+    let bad = manager
+        .patch_plugin(
+            "cfg.js",
+            animus_node::runtime::PluginPatch {
+                settings: Some(json!({ "api_key": "bad-key" })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(bad.is_err());
+
+    // Valid secret accepted, redacted in API response, and preserved when omitted on next patch.
+    let saved = manager
+        .patch_plugin(
+            "cfg.js",
+            animus_node::runtime::PluginPatch {
+                settings: Some(json!({ "api_key": "sk-secret-1234", "endpoint": " https://api.test " })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("valid configure succeeds");
+    assert!(saved.settings.get("api_key").is_none(), "secret must be redacted from API");
+    assert_eq!(saved.configured_secrets, vec!["api_key".to_string()]);
+    assert_eq!(saved.settings["endpoint"], json!("https://api.test"));
+
+    let saved2 = manager
+        .patch_plugin(
+            "cfg.js",
+            animus_node::runtime::PluginPatch {
+                settings: Some(json!({ "api_key": "", "endpoint": "https://api.v2" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("empty secret preserves prior value");
+    assert_eq!(saved2.configured_secrets, vec!["api_key".to_string()]);
+
+    let who = plugins
+        .invoke("cfg.whoami", json!({}), None)
+        .await
+        .expect("whoami runs with preserved secret");
+    assert_eq!(who["key_len"], json!(14));
+    assert_eq!(who["endpoint"], json!("https://api.v2"));
+
+    // MCP env interpolation passes configured secret to stdio child process.
+    let mcp_saved = manager
+        .patch_plugin(
+            "cfg.mcp",
+            animus_node::runtime::PluginPatch {
+                settings: Some(json!({ "api_key": "sk-mcp-999" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("mcp secret patch succeeds");
+    assert!(mcp_saved.settings.get("api_key").is_none());
+    assert_eq!(mcp_saved.configured_secrets, vec!["api_key".to_string()]);
+
+    let mcp_out = plugins
+        .invoke("cfg.mcp.check", json!({}), None)
+        .await
+        .expect("mcp tool sees interpolated env");
+    assert!(mcp_out.to_string().contains("sk-mcp-999"));
 }

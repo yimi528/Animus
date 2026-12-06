@@ -35,8 +35,9 @@ pub use plugin::{
     PluginVisibility, RegisteredPluginInfo, RemoteToolRouter,
 };
 pub use plugin_loader::{
-    ManifestCapability, PluginKind, PluginManager, PluginManifest, PluginPatch, PluginRecord,
-    PluginReloadSummary, PluginScope, PluginStatus,
+    CORE_PLUGINS_PLUGIN_ID, ManifestCapability, PluginConfigField, PluginConfigFieldType,
+    PluginKind, PluginManager, PluginManifest, PluginPatch, PluginRecord, PluginReloadSummary,
+    PluginScope, PluginStatus, register_plugin_reload_tool,
 };
 pub use sandbox::{JsSandbox, SandboxConfig, SandboxOutput};
 pub use scheduler::{
@@ -46,7 +47,9 @@ pub use scheduler::{
 };
 pub use tools::{
     APPROVE_TOOL_NAME, BackgroundTaskManager, BashCommandGuard, CORE_CODING_PLUGIN_ID,
-    CORE_MEMORY_PLUGIN_ID, DENY_TOOL_NAME, GuardDecision, LlmBashGuard, RiskMatch,
-    SecurityGuardrails, TaskCompletionNotice, match_high_risk_command, register_coding_tools,
+    CORE_MEMORY_PLUGIN_ID, CORE_WAKE_PLUGIN_ID, DENY_TOOL_NAME, GuardDecision, LlmBashGuard,
+    MAX_WAKE_STDOUT_BYTES, RiskMatch, SecurityGuardrails, TaskCompletionNotice,
+    execute_readonly_poll_command, match_high_risk_command, register_coding_tools,
     register_coding_tools_with_guardrails, register_default_toolset, register_memory_tools,
+    register_wake_tools, validate_wake_poll_command,
 };
