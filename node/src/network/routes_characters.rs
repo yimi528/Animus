@@ -64,8 +64,8 @@ async fn upsert_character(
     State(state): State<ApiState>,
     Json(cfg): Json<CharacterConfig>,
 ) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
-    if cfg.character_id.trim().is_empty() {
-        return Err(bad_request("character_id must not be empty"));
+    if let Err(err) = CharacterConfig::validate_id(&cfg.character_id) {
+        return Err(bad_request(&err));
     }
     state.save_character(&cfg).map_err(internal_err)?;
     state.evict_runtime(&cfg.character_id);
@@ -76,6 +76,9 @@ async fn get_character(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
+    if let Err(err) = CharacterConfig::validate_id(&id) {
+        return Err(bad_request(&err));
+    }
     state.load_character(&id).map(Json).map_err(not_found)
 }
 
@@ -93,6 +96,9 @@ async fn patch_character(
     Path(id): Path<String>,
     Json(patch): Json<CharacterPatch>,
 ) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
+    if let Err(err) = CharacterConfig::validate_id(&id) {
+        return Err(bad_request(&err));
+    }
     let mut cfg = state.load_character(&id).map_err(not_found)?;
     if let Some(v) = patch.display_name {
         cfg.display_name = v;
@@ -118,6 +124,9 @@ async fn delete_character(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(err) = CharacterConfig::validate_id(&id) {
+        return Err(bad_request(&err));
+    }
     let deleted = state.delete_character(&id).map_err(internal_err)?;
     state.evict_runtime(&id);
     Ok(Json(json!({ "character_id": id, "deleted": deleted })))

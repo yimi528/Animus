@@ -18,6 +18,8 @@ pub enum PeerScope {
     ExperiencePull,
     Notify,
     RpcTool,
+    /// Explicit elevated scope required for remote shell/write/edit mutations.
+    RpcShell,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -29,13 +29,6 @@ export const PluginSlot: React.FC<PluginSlotProps> = ({ plugin, slot, ctx, class
     try {
       if (plugin.mountSlot) {
         cleanup = plugin.mountSlot(el, slot, ctx);
-      } else if (plugin.widgetCode) {
-        const fn = new Function("container", "slot", "ctx", plugin.widgetCode) as (
-          container: HTMLElement,
-          slot: UiPluginSlotName,
-          ctx: UiPluginContext,
-        ) => void | (() => void);
-        cleanup = fn(el, slot, ctx);
       }
     } catch (err) {
       setSlotError(err instanceof Error ? err.message : String(err));

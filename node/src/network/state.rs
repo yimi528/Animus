@@ -54,6 +54,8 @@ pub struct ApiState {
     events_tx: broadcast::Sender<ServerPushEvent>,
     /// Optional custom provider (used by tests or custom backends).
     pub llm_override: Option<Arc<dyn LlmProvider>>,
+    /// Optional Bearer token required for local HTTP API requests (except `/health`).
+    api_token: Option<String>,
 }
 
 impl ApiState {
@@ -79,7 +81,20 @@ impl ApiState {
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             llm_override: None,
+            api_token: None,
         }
+    }
+
+    pub fn with_api_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        if !token.trim().is_empty() {
+            self.api_token = Some(token);
+        }
+        self
+    }
+
+    pub fn api_token(&self) -> Option<&str> {
+        self.api_token.as_deref()
     }
 
     pub fn with_cloud_http_client(mut self, client: reqwest::Client) -> Self {
@@ -417,12 +432,14 @@ impl ApiState {
     }
 
     pub fn load_character(&self, character_id: &str) -> Result<CharacterConfig, String> {
+        CharacterConfig::validate_id(character_id)?;
         let path = CharacterConfig::default_config_path(self.paths.root(), character_id);
         CharacterConfig::load_from_file(&path)
             .map_err(|e| format!("character `{character_id}` not found: {e}"))
     }
 
     pub fn save_character(&self, config: &CharacterConfig) -> Result<(), String> {
+        CharacterConfig::validate_id(&config.character_id)?;
         let path = CharacterConfig::default_config_path(self.paths.root(), &config.character_id);
         config
             .save_to_file(&path)
@@ -430,6 +447,7 @@ impl ApiState {
     }
 
     pub fn delete_character(&self, character_id: &str) -> Result<bool, String> {
+        CharacterConfig::validate_id(character_id)?;
         let path = CharacterConfig::default_config_path(self.paths.root(), character_id);
         if !path.is_file() {
             return Ok(false);

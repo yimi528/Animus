@@ -7,8 +7,13 @@ pub mod routes_p2p;
 pub mod routes_sync;
 pub mod state;
 
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
+use serde_json::json;
 
 pub use p2p::{
     ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, IncomingNotification, IrohRemoteRouter,
@@ -35,7 +40,84 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_local_api,
+        ))
         .with_state(state)
+}
+
+fn is_allowed_host(host_header: &str) -> bool {
+    let raw = host_header.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        raw.split(':').next().unwrap_or("")
+    };
+    if matches!(host_only, "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    if let Ok(extra) = std::env::var("ANIMUS_ALLOWED_HOSTS") {
+        return extra
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|allowed| allowed.eq_ignore_ascii_case(host_only));
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn guard_local_api(
+    State(state): State<ApiState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // 1. Block DNS rebinding via Host header allowlist.
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let host_str = host_val.to_str().unwrap_or("");
+        if !is_allowed_host(host_str) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden Host header" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 2. Enforce Bearer token authentication when configured (except `/health`).
+    if req.uri().path() != "/health"
+        && let Some(expected) = state.api_token()
+    {
+        let provided = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn health() -> Json<HealthResponse> {

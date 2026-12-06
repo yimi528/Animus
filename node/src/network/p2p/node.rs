@@ -9,7 +9,7 @@ use crate::runtime::{P2pRelayMode, P2pSettings, PluginRegistry};
 use crate::storage::StoreHandle;
 
 use super::identity::load_or_create_secret_key;
-use super::peers::{AuthResult, PeerStore};
+use super::peers::{AuthResult, PeerScope, PeerStore};
 use super::protocol::{ANIMUS_RPC_ALPN, RpcRequest, RpcResponse};
 
 const MAX_RPC_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
@@ -349,20 +349,57 @@ async fn dispatch_request(
             tool_name,
             arguments_json,
             character_id,
-        } => match serde_json::from_str::<serde_json::Value>(&arguments_json) {
-            Ok(args) => match plugins.invoke(&tool_name, args, character_id).await {
-                Ok(val) => RpcResponse::ToolOutput {
-                    output_json: val.to_string(),
+        } => {
+            if matches!(
+                tool_name.as_str(),
+                "memory.update_recent" | "experience.create" | "experience.update"
+            ) {
+                return RpcResponse::Error {
+                    code: "forbidden".to_string(),
+                    message: format!("tool `{tool_name}` cannot be invoked remotely over P2P"),
+                };
+            }
+
+            if matches!(tool_name.as_str(), "bash" | "write" | "edit" | "task_kill")
+                && peers.check_auth(remote_peer_id, PeerScope::RpcShell) != AuthResult::Allowed
+            {
+                return RpcResponse::Error {
+                    code: "forbidden".to_string(),
+                    message: format!(
+                        "peer `{remote_peer_id}` lacks elevated scope `RpcShell` for `{tool_name}`"
+                    ),
+                };
+            }
+
+            match serde_json::from_str::<serde_json::Value>(&arguments_json) {
+                Ok(args) => {
+                    let has_device_pivot = args
+                        .as_object()
+                        .and_then(|obj| obj.get("device"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_device_pivot {
+                        return RpcResponse::Error {
+                            code: "forbidden".to_string(),
+                            message: "multi-hop P2P tool forwarding is not allowed".to_string(),
+                        };
+                    }
+
+                    match plugins.invoke(&tool_name, args, character_id).await {
+                        Ok(val) => RpcResponse::ToolOutput {
+                            output_json: val.to_string(),
+                        },
+                        Err(err) => RpcResponse::Error {
+                            code: "tool_error".to_string(),
+                            message: err,
+                        },
+                    }
+                }
+                Err(e) => RpcResponse::Error {
+                    code: "bad_request".to_string(),
+                    message: format!("invalid arguments_json: {e}"),
                 },
-                Err(err) => RpcResponse::Error {
-                    code: "tool_error".to_string(),
-                    message: err,
-                },
-            },
-            Err(e) => RpcResponse::Error {
-                code: "bad_request".to_string(),
-                message: format!("invalid arguments_json: {e}"),
-            },
-        },
+            }
+        }
     }
 }

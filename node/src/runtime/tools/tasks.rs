@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,12 +121,7 @@ impl BackgroundTaskManager {
 
         let workdir = match cwd {
             Some(c) if !c.trim().is_empty() => {
-                let p = Path::new(&c);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    self.default_cwd.join(p)
-                }
+                super::fs::resolve_contained_path(&self.default_cwd, &c)?
             }
             _ => self.default_cwd.clone(),
         };

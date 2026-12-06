@@ -153,6 +153,19 @@ impl CoreState {
             } => {
                 self.experiences
                     .entry(*experience_id)
+                    .and_modify(|exp| {
+                        // Fill authoritative creation metadata if stream/update events
+                        // created a provisional entry before `ExperienceCreated` arrived.
+                        exp.source_device_id = event.source_device_id.clone();
+                        exp.created_at = exp.created_at.min(event.occurred_at);
+                        if exp.title.is_none() {
+                            exp.title = title.clone();
+                        }
+                        if event.occurred_at > exp.last_active_at {
+                            exp.last_active_at = event.occurred_at;
+                            exp.last_active_device_id = event.source_device_id.clone();
+                        }
+                    })
                     .or_insert_with(|| ExperienceSummary {
                         experience_id: *experience_id,
                         title: title.clone(),
@@ -170,25 +183,23 @@ impl CoreState {
                 title,
                 status,
             } => {
-                if let Some(exp) = self.experiences.get_mut(experience_id) {
-                    if let Some(new_title) = title {
-                        exp.title = Some(new_title.clone());
-                    }
-                    if let Some(new_status) = status {
-                        exp.status = *new_status;
-                    }
-                    if event.occurred_at >= exp.last_active_at {
-                        exp.last_active_at = event.occurred_at;
-                        exp.last_active_device_id = event.source_device_id.clone();
-                    }
+                let exp = self.ensure_experience_entry(*experience_id, event);
+                if let Some(new_title) = title {
+                    exp.title = Some(new_title.clone());
+                }
+                if let Some(new_status) = status {
+                    exp.status = *new_status;
+                }
+                if event.occurred_at >= exp.last_active_at {
+                    exp.last_active_at = event.occurred_at;
+                    exp.last_active_device_id = event.source_device_id.clone();
                 }
             }
 
             EventPayload::InputRecorded { experience_id, .. }
             | EventPayload::AgentStepCompleted { experience_id, .. } => {
-                if let Some(exp) = self.experiences.get_mut(experience_id)
-                    && event.occurred_at >= exp.last_active_at
-                {
+                let exp = self.ensure_experience_entry(*experience_id, event);
+                if event.occurred_at >= exp.last_active_at {
                     exp.last_active_at = event.occurred_at;
                     exp.last_active_device_id = event.source_device_id.clone();
                 }
@@ -222,15 +233,48 @@ impl CoreState {
                     },
                 );
 
-                if let Some(exp) = self.experiences.get_mut(experience_id) {
-                    exp.latest_checkpoint_id = Some(event.event_id);
-                    if event.occurred_at >= exp.last_active_at {
-                        exp.last_active_at = event.occurred_at;
-                        exp.last_active_device_id = event.source_device_id.clone();
+                let should_advance_cp = match self
+                    .experiences
+                    .get(experience_id)
+                    .and_then(|e| e.latest_checkpoint_id)
+                    .and_then(|id| self.checkpoints.get(&id))
+                {
+                    None => true,
+                    Some(existing) => {
+                        *previous_checkpoint_id == Some(existing.checkpoint_event_id)
+                            || event.occurred_at >= existing.occurred_at
                     }
+                };
+
+                let exp = self.ensure_experience_entry(*experience_id, event);
+                if should_advance_cp {
+                    exp.latest_checkpoint_id = Some(event.event_id);
+                }
+                if event.occurred_at >= exp.last_active_at {
+                    exp.last_active_at = event.occurred_at;
+                    exp.last_active_device_id = event.source_device_id.clone();
                 }
             }
         }
+    }
+
+    fn ensure_experience_entry(
+        &mut self,
+        experience_id: Uuid,
+        event: &EventEnvelope,
+    ) -> &mut ExperienceSummary {
+        self.experiences
+            .entry(experience_id)
+            .or_insert_with(|| ExperienceSummary {
+                experience_id,
+                title: None,
+                status: ExperienceStatus::Active,
+                source_device_id: event.source_device_id.clone(),
+                last_active_device_id: event.source_device_id.clone(),
+                created_at: event.occurred_at,
+                last_active_at: event.occurred_at,
+                latest_checkpoint_id: None,
+            })
     }
 
     pub fn memory(&self, layer: MemoryLayer) -> &MemoryDoc {

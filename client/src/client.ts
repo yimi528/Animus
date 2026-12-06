@@ -26,6 +26,7 @@ import type {
 
 export interface AnimusClientOptions {
   baseUrl?: string;
+  apiToken?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -35,11 +36,21 @@ export interface AnimusClientOptions {
  */
 export class AnimusClient {
   private readonly baseUrl: string;
+  private readonly apiToken?: string;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: AnimusClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
+    this.apiToken = options.apiToken;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private buildHeaders(extra?: Record<string, string>): Record<string, string> | undefined {
+    if (!this.apiToken && !extra) return undefined;
+    return {
+      ...(extra ?? {}),
+      ...(this.apiToken ? { Authorization: `Bearer ${this.apiToken}` } : {}),
+    };
   }
 
   async health(): Promise<{ status: string; service: string }> {
@@ -271,10 +282,10 @@ export class AnimusClient {
       `${this.baseUrl}/api/v1/characters/${encodeURIComponent(characterId)}/messages/stream`,
       {
         method: "POST",
-        headers: {
+        headers: this.buildHeaders({
           "Content-Type": "application/json",
           Accept: "text/event-stream",
-        },
+        }),
         body: JSON.stringify({ text }),
         signal,
       },
@@ -330,7 +341,7 @@ export class AnimusClient {
   ): AsyncGenerator<ServerPushEvent, void, void> {
     const resp = await this.fetchImpl(`${this.baseUrl}/api/v1/events/stream`, {
       method: "GET",
-      headers: { Accept: "text/event-stream" },
+      headers: this.buildHeaders({ Accept: "text/event-stream" }),
       signal,
     });
 
@@ -371,7 +382,9 @@ export class AnimusClient {
   private async jsonRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
     const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      headers: this.buildHeaders(
+        body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      ),
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
 

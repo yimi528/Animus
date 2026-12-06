@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -9,13 +9,66 @@ use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 
 use super::truncate::{DEFAULT_MAX_BYTES, slice_head};
 
-fn resolve_path(workspace_root: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        workspace_root.join(p)
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(c) => out.push(c),
+        }
     }
+    out
+}
+
+/// Resolves `raw` relative to `workspace_root` (or validates an absolute path)
+/// and guarantees the canonicalized target stays inside `workspace_root`.
+pub(crate) fn resolve_contained_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+
+    let ws_canon = fs::canonicalize(workspace_root)
+        .unwrap_or_else(|_| normalize_lexical(workspace_root));
+
+    let p = Path::new(trimmed);
+    let candidate = if p.is_absolute() {
+        normalize_lexical(p)
+    } else {
+        normalize_lexical(&ws_canon.join(p))
+    };
+
+    // Walk up to the deepest existing ancestor so symlinks cannot escape `workspace_root`.
+    let mut probe = candidate.clone();
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else {
+            break;
+        };
+        tail_parts.push(name.to_os_string());
+        if !probe.pop() {
+            break;
+        }
+    }
+
+    let mut resolved = fs::canonicalize(&probe).unwrap_or(probe);
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    if !resolved.starts_with(&ws_canon) {
+        return Err(format!(
+            "path `{raw}` escapes workspace root `{}`",
+            ws_canon.display()
+        ));
+    }
+
+    Ok(resolved)
 }
 
 /// Atomic file write: write temp file in same directory -> fsync -> atomic rename.
@@ -85,7 +138,7 @@ impl HostCapability for ReadTool {
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
 
-            let path = resolve_path(&root, raw_path);
+            let path = resolve_contained_path(&root, raw_path)?;
             let content = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
             let slice = slice_head(&content, offset, limit, DEFAULT_MAX_BYTES);
@@ -134,7 +187,7 @@ impl HostCapability for WriteTool {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing string `content`".to_string())?;
 
-            let path = resolve_path(&root, raw_path);
+            let path = resolve_contained_path(&root, raw_path)?;
             atomic_write(&path, content)?;
 
             Ok(json!({
@@ -185,7 +238,7 @@ impl HostCapability for EditTool {
                 return Err("`oldText` must not be empty".to_string());
             }
 
-            let path = resolve_path(&root, raw_path);
+            let path = resolve_contained_path(&root, raw_path)?;
             let existing = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
 

@@ -209,7 +209,8 @@ export const MESSAGES: Record<Locale, Messages> = {
       capabilities: "查看设备能力",
       experience_pull: "拉取近期经历",
       notify: "接收状态通知",
-      rpc_tool: "远程执行工具",
+      rpc_tool: "远程只读工具",
+      rpc_shell: "远程写入与 Shell",
     },
 
     backupModalTitle: "同步与备份",
@@ -327,7 +328,8 @@ export const MESSAGES: Record<Locale, Messages> = {
       capabilities: "デバイス能力の参照",
       experience_pull: "最近の履歴を取得",
       notify: "通知の受信",
-      rpc_tool: "リモートツール実行",
+      rpc_tool: "リモート参照ツール",
+      rpc_shell: "リモート書込・Shell",
     },
 
     backupModalTitle: "同期とバックアップ",
@@ -445,7 +447,8 @@ export const MESSAGES: Record<Locale, Messages> = {
       capabilities: "Inspect device capabilities",
       experience_pull: "Pull recent history",
       notify: "Receive notifications",
-      rpc_tool: "Run remote tools",
+      rpc_tool: "Run remote read tools",
+      rpc_shell: "Run remote write & shell",
     },
 
     backupModalTitle: "Sync & Backup",

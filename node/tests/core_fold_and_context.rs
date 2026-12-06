@@ -504,3 +504,64 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
     assert!(!json_a.contains("Beta"));
     assert!(!json_a.contains("BETA_SECRET"));
 }
+
+#[test]
+fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
+    let exp_id = Uuid::now_v7();
+
+    let e_created = env(
+        10,
+        "mac",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: Some("Initial Title".into()),
+        },
+    );
+    let e_input = env(
+        20,
+        "pc",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "hello from pc".into(),
+        },
+    );
+    let e_cp = env(
+        30,
+        "pc",
+        EventPayload::CompactCheckpoint {
+            experience_id: exp_id,
+            previous_checkpoint_id: None,
+            covered_event_ids: vec![e_input.event_id],
+            summary: "Compacted summary".into(),
+            references: vec![],
+            trigger: CompactTrigger::ContextLimit,
+            model: "gpt-5".into(),
+        },
+    );
+    let e_updated = env(
+        40,
+        "pc",
+        EventPayload::ExperienceUpdated {
+            experience_id: exp_id,
+            title: Some("Renamed Title".into()),
+            status: None,
+        },
+    );
+
+    // Simulate stream channel events syncing before pending ExperienceCreated.
+    let out_of_order = [&e_input, &e_cp, &e_updated, &e_created];
+    let state = CoreState::fold("cloudra", out_of_order);
+
+    let summary = state.experiences.get(&exp_id).expect("experience present");
+    assert_eq!(summary.source_device_id, "mac");
+    assert_eq!(summary.created_at, 10);
+    assert_eq!(summary.last_active_device_id, "pc");
+    assert_eq!(summary.last_active_at, 40);
+    assert_eq!(summary.title.as_deref(), Some("Renamed Title"));
+    assert_eq!(summary.latest_checkpoint_id, Some(e_cp.event_id));
+    assert_eq!(
+        state.latest_checkpoint(exp_id).map(|c| c.summary.as_str()),
+        Some("Compacted summary")
+    );
+}

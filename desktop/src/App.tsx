@@ -13,6 +13,7 @@ import {
   type PeerScope,
   type PublicNodeConfig,
 } from "@animus/client";
+import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
@@ -82,7 +83,10 @@ function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
 
 export const App: React.FC = () => {
   const apiUrl = window.animusDesktop?.apiUrl || "http://127.0.0.1:8787";
-  const client = useMemo(() => new AnimusClient({ baseUrl: apiUrl }), [apiUrl]);
+  const client = useMemo(
+    () => new AnimusClient({ baseUrl: apiUrl, fetchImpl: createElectronApiFetch(apiUrl) }),
+    [apiUrl],
+  );
 
   const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearance());
   const t = MESSAGES[appearance.locale];

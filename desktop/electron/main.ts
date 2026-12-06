@@ -1,11 +1,15 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage } from "electron";
 import { ChildProcess, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 
-const DEFAULT_API_URL = process.env.ANIMUS_URL || "http://127.0.0.1:8787";
+const DEFAULT_API_URL = (process.env.ANIMUS_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
 let nodeProcess: ChildProcess | null = null;
+let apiToken: string | null = process.env.ANIMUS_API_TOKEN?.trim() || null;
+const activeStreams = new Map<string, AbortController>();
 
 interface DiskUiPluginPack {
   id: string;
@@ -27,31 +31,48 @@ function sanitizePluginId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
 }
 
+function readRegularFileContained(dir: string, fileName: string): string | undefined {
+  const safeName = path.basename(fileName);
+  const fullPath = path.join(dir, safeName);
+  if (!fs.existsSync(fullPath)) return undefined;
+  const stat = fs.lstatSync(fullPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+  const realDir = fs.realpathSync(dir);
+  const realFile = fs.realpathSync(fullPath);
+  if (!realFile.startsWith(realDir + path.sep)) return undefined;
+  return fs.readFileSync(realFile, "utf-8");
+}
+
+function containsSymlink(dir: string): boolean {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) return true;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory() && containsSymlink(full)) return true;
+  }
+  return false;
+}
+
 function loadDiskUiPlugins(): DiskUiPluginPack[] {
   const root = uiPluginsRoot();
   const out: DiskUiPluginPack[] = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     const dir = path.join(root, entry.name);
-    const manifestPath = path.join(dir, "manifest.json");
-    if (!fs.existsSync(manifestPath)) continue;
     try {
-      const raw = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as Record<string, unknown>;
+      const manifestRaw = readRegularFileContained(dir, "manifest.json");
+      if (!manifestRaw) continue;
+      const raw = JSON.parse(manifestRaw) as Record<string, unknown>;
       const id = sanitizePluginId(String(raw.id || entry.name));
       const name = String(raw.name || id).trim();
       if (!id || !name) continue;
       const cssFile = typeof raw.style === "string" ? raw.style : "style.css";
-      const widgetFile = typeof raw.widget === "string" ? raw.widget : "widget.js";
-      const cssPath = path.join(dir, path.basename(cssFile));
-      const widgetPath = path.join(dir, path.basename(widgetFile));
       out.push({
         id,
         name,
         description: typeof raw.description === "string" ? raw.description : undefined,
         author: typeof raw.author === "string" ? raw.author : undefined,
         version: typeof raw.version === "string" ? raw.version : undefined,
-        styleCss: fs.existsSync(cssPath) ? fs.readFileSync(cssPath, "utf-8") : undefined,
-        widgetCode: fs.existsSync(widgetPath) ? fs.readFileSync(widgetPath, "utf-8") : undefined,
+        styleCss: readRegularFileContained(dir, cssFile),
       });
     } catch {
       // Skip malformed plugin directories gracefully
@@ -82,8 +103,20 @@ function registerUiPluginIpc(): void {
       throw new Error("Invalid plugin id in manifest.json");
     }
     const destDir = path.join(uiPluginsRoot(), id);
-    fs.rmSync(destDir, { recursive: true, force: true });
-    fs.cpSync(srcDir, destDir, { recursive: true });
+    const resolvedSrc = path.resolve(srcDir);
+    const resolvedDest = path.resolve(destDir);
+    if (
+      resolvedSrc === resolvedDest ||
+      resolvedDest.startsWith(resolvedSrc + path.sep) ||
+      resolvedSrc.startsWith(resolvedDest + path.sep)
+    ) {
+      throw new Error("Cannot import a plugin folder onto itself");
+    }
+    if (containsSymlink(resolvedSrc)) {
+      throw new Error("Plugin folders containing symlinks are not allowed");
+    }
+    fs.rmSync(resolvedDest, { recursive: true, force: true });
+    fs.cpSync(resolvedSrc, resolvedDest, { recursive: true });
     return { cancelled: false, importedId: id, plugins: loadDiskUiPlugins() };
   });
 
@@ -139,16 +172,173 @@ function findLocalNodeBinary(): string | null {
   return null;
 }
 
+function resolveLocalApiToken(): string | null {
+  if (apiToken) return apiToken;
+  const dataDir = process.env.ANIMUS_DATA_DIR || path.join(os.homedir(), ".animus");
+  const tokenPath = path.join(dataDir, "api.token");
+  try {
+    const raw = fs.readFileSync(tokenPath, "utf-8").trim();
+    if (raw) {
+      apiToken = raw;
+      return apiToken;
+    }
+  } catch {
+    // Token file may not exist yet before local node starts
+  }
+  return null;
+}
+
+function assertAllowedApiPath(rawPath: string): string {
+  if (typeof rawPath !== "string" || (!rawPath.startsWith("/api/v1/") && rawPath !== "/health")) {
+    throw new Error(`Disallowed API path: ${String(rawPath)}`);
+  }
+  return rawPath;
+}
+
+function buildProxyHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (k.toLowerCase() !== "authorization" && k.toLowerCase() !== "host") {
+        headers[k] = v;
+      }
+    }
+  }
+  const token = resolveLocalApiToken();
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function registerApiProxyIpc(): void {
+  ipcMain.handle(
+    "animus:api-request",
+    async (
+      _evt,
+      req: { path: string; method?: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      const apiPath = assertAllowedApiPath(req.path);
+      const resp = await fetch(`${DEFAULT_API_URL}${apiPath}`, {
+        method: req.method || "GET",
+        headers: buildProxyHeaders(req.headers),
+        body: req.body,
+      });
+      const bodyText = await resp.text();
+      const headers: Record<string, string> = {};
+      resp.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+      return {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers,
+        bodyText,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "animus:api-stream-open",
+    async (
+      evt,
+      req: {
+        streamId: string;
+        path: string;
+        method?: string;
+        headers?: Record<string, string>;
+        body?: string;
+      },
+    ) => {
+      const apiPath = assertAllowedApiPath(req.path);
+      const controller = new AbortController();
+      activeStreams.set(req.streamId, controller);
+
+      try {
+        const resp = await fetch(`${DEFAULT_API_URL}${apiPath}`, {
+          method: req.method || "GET",
+          headers: buildProxyHeaders(req.headers),
+          body: req.body,
+          signal: controller.signal,
+        });
+        const headers: Record<string, string> = {};
+        resp.headers.forEach((v, k) => {
+          headers[k] = v;
+        });
+
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          void (async () => {
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!evt.sender.isDestroyed()) {
+                  evt.sender.send("animus:api-stream-event", {
+                    type: "chunk",
+                    streamId: req.streamId,
+                    chunk: value,
+                  });
+                }
+              }
+              if (!evt.sender.isDestroyed()) {
+                evt.sender.send("animus:api-stream-event", {
+                  type: "end",
+                  streamId: req.streamId,
+                });
+              }
+            } catch (err) {
+              if (!controller.signal.aborted && !evt.sender.isDestroyed()) {
+                evt.sender.send("animus:api-stream-event", {
+                  type: "error",
+                  streamId: req.streamId,
+                  message: err instanceof Error ? err.message : String(err),
+                });
+              }
+            } finally {
+              activeStreams.delete(req.streamId);
+              reader.releaseLock();
+            }
+          })();
+        } else {
+          activeStreams.delete(req.streamId);
+        }
+
+        return {
+          status: resp.status,
+          statusText: resp.statusText,
+          headers,
+        };
+      } catch (err) {
+        activeStreams.delete(req.streamId);
+        throw err;
+      }
+    },
+  );
+
+  ipcMain.on("animus:api-stream-abort", (_evt, streamId: string) => {
+    const controller = activeStreams.get(streamId);
+    if (controller) {
+      controller.abort();
+      activeStreams.delete(streamId);
+    }
+  });
+}
+
 async function ensureLocalNode(): Promise<void> {
   if (await checkHealth(DEFAULT_API_URL)) {
+    resolveLocalApiToken();
     return;
   }
   const binary = findLocalNodeBinary();
   if (!binary) {
     return;
   }
+  if (!apiToken) {
+    apiToken = crypto.randomBytes(32).toString("hex");
+  }
   nodeProcess = spawn(binary, [], {
-    env: { ...process.env },
+    env: { ...process.env, ANIMUS_API_TOKEN: apiToken },
     stdio: "ignore",
   });
   for (let i = 0; i < 20; i++) {
@@ -200,6 +390,7 @@ app.whenReady().then(async () => {
     }
   }
   registerUiPluginIpc();
+  registerApiProxyIpc();
   await ensureLocalNode();
   createWindow();
 
@@ -217,6 +408,10 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  for (const controller of activeStreams.values()) {
+    controller.abort();
+  }
+  activeStreams.clear();
   if (nodeProcess && !nodeProcess.killed) {
     nodeProcess.kill("SIGINT");
     nodeProcess = null;

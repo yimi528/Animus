@@ -58,6 +58,21 @@ impl CharacterConfig {
         fs::write(path, body)
     }
 
+    pub fn validate_id(character_id: &str) -> Result<(), String> {
+        if character_id.is_empty() || character_id.len() > 64 {
+            return Err("character_id must be 1..=64 ASCII characters".to_string());
+        }
+        if !character_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(
+                "character_id may only contain ASCII letters, digits, '-' and '_'".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn default_config_path(data_root: &Path, character_id: &str) -> PathBuf {
         data_root
             .join("characters")

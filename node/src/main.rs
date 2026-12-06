@@ -42,6 +42,22 @@ async fn main() {
 
     // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
     let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
+    if std::env::var("ANIMUS_DISABLE_API_AUTH").as_deref() != Ok("1") {
+        let token = std::env::var("ANIMUS_API_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            });
+        let token_path = paths.root().join("api.token");
+        write_secret_file(&token_path, &token);
+        state = state.with_api_token(token);
+    }
     match P2pNode::start_with_settings(
         &config.device_id,
         &paths.device_key,
@@ -88,4 +104,16 @@ async fn main() {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+fn write_secret_file(path: &std::path::Path, secret: &str) {
+    if let Err(err) = std::fs::write(path, format!("{secret}\n")) {
+        eprintln!("warning: failed to write {}: {err}", path.display());
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
 }

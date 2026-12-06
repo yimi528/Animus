@@ -321,12 +321,12 @@ async fn agent_quickjs_reads_writes_edits_across_devices_via_optional_device_par
     .await
     .unwrap();
 
-    // Mutually pair Mac <-> PC with RpcTool scope and direct addresses.
+    // Mutually pair Mac <-> PC with RpcTool first, verifying elevated write/bash require RpcShell.
     peers_mac
         .upsert_peer_with_addr(
             node_pc.endpoint_id(),
             "pc",
-            [PeerScope::Capabilities, PeerScope::RpcTool],
+            [PeerScope::Capabilities, PeerScope::RpcTool, PeerScope::RpcShell],
             Some(node_pc.endpoint_addr()),
         )
         .unwrap();
@@ -335,6 +335,50 @@ async fn agent_quickjs_reads_writes_edits_across_devices_via_optional_device_par
             node_mac.endpoint_id(),
             "mac",
             [PeerScope::Capabilities, PeerScope::RpcTool],
+            Some(node_mac.endpoint_addr()),
+        )
+        .unwrap();
+
+    // Without RpcShell, remote `write` on PC must be rejected with `forbidden`.
+    let denied_write = node_mac
+        .call_peer(
+            node_pc.endpoint_addr(),
+            RpcRequest::InvokeTool {
+                tool_name: "write".into(),
+                arguments_json: r#"{"path":"nope.txt","content":"x"}"#.into(),
+                character_id: None,
+            },
+        )
+        .await
+        .expect("rpc roundtrip");
+    assert!(
+        matches!(denied_write, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "expected forbidden without RpcShell, got {denied_write:?}"
+    );
+
+    // Multi-hop forwarding (`device` inside inbound InvokeTool args) must also be rejected.
+    let denied_pivot = node_mac
+        .call_peer(
+            node_pc.endpoint_addr(),
+            RpcRequest::InvokeTool {
+                tool_name: "read".into(),
+                arguments_json: r#"{"path":"x.txt","device":"other-peer"}"#.into(),
+                character_id: None,
+            },
+        )
+        .await
+        .expect("rpc roundtrip");
+    assert!(
+        matches!(denied_pivot, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "expected forbidden for multi-hop pivot, got {denied_pivot:?}"
+    );
+
+    // Grant RpcShell to Mac on PC and verify full cross-device workflow succeeds.
+    peers_pc
+        .upsert_peer_with_addr(
+            node_mac.endpoint_id(),
+            "mac",
+            [PeerScope::Capabilities, PeerScope::RpcTool, PeerScope::RpcShell],
             Some(node_mac.endpoint_addr()),
         )
         .unwrap();
