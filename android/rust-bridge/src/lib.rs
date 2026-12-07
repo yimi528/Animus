@@ -6,7 +6,7 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use jni::JNIEnv;
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::jstring;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -22,6 +22,27 @@ struct BridgeState {
 }
 
 static BRIDGE: OnceLock<Arc<BridgeState>> = OnceLock::new();
+#[cfg(target_os = "android")]
+static ANDROID_APP_CTX: OnceLock<GlobalRef> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn ensure_android_dns_context(env: &JNIEnv, app_context: &JObject) {
+    if ANDROID_APP_CTX.get().is_some() {
+        return;
+    }
+    if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(app_context)) {
+        if ANDROID_APP_CTX.set(global_ctx).is_ok() {
+            if let Some(stored) = ANDROID_APP_CTX.get() {
+                unsafe {
+                    iroh::dns::install_android_jni_context(
+                        vm.get_java_vm_pointer() as *mut std::ffi::c_void,
+                        stored.as_raw() as *mut std::ffi::c_void,
+                    );
+                }
+            }
+        }
+    }
+}
 
 fn bridge() -> Result<Arc<BridgeState>, String> {
     if let Some(b) = BRIDGE.get() {
@@ -141,9 +162,15 @@ fn parse_endpoint_addr(raw: &str, direct_addr: &str) -> Result<EndpointAddr, Str
 pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeStart(
     mut env: JNIEnv,
     _class: JClass,
+    app_context: JObject,
     key_path: JString,
     relay_url: JString,
 ) -> jstring {
+    #[cfg(target_os = "android")]
+    ensure_android_dns_context(&env, &app_context);
+    #[cfg(not(target_os = "android"))]
+    let _ = app_context;
+
     let key_path = match jstr_to_rust(&mut env, key_path) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),

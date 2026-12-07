@@ -1,5 +1,6 @@
 package dev.animus.android
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -14,7 +15,11 @@ object IrohBridge {
     }
 
     @JvmStatic
-    private external fun nativeStart(keyPath: String, relayUrl: String): String
+    private external fun nativeStart(
+        appContext: Context,
+        keyPath: String,
+        relayUrl: String,
+    ): String
 
     @JvmStatic
     private external fun nativeClientCall(
@@ -36,10 +41,14 @@ object IrohBridge {
     @JvmStatic
     external fun nativeShutdown()
 
-    suspend fun start(keyPath: String, relayUrl: String = ""): Result<String> =
+    suspend fun start(
+        appContext: Context,
+        keyPath: String,
+        relayUrl: String = "",
+    ): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val resp = JSONObject(nativeStart(keyPath, relayUrl))
+                val resp = JSONObject(nativeStart(appContext.applicationContext, keyPath, relayUrl))
                 if (!resp.optBoolean("ok", false)) {
                     error(resp.optString("error", "Failed to start Iroh node"))
                 }
