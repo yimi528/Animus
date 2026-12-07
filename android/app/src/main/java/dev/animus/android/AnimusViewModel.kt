@@ -72,9 +72,10 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun startEmbeddedNode() {
         val relay = _ui.value.activeHost?.relayUrl.orEmpty()
+        val appCtx = getApplication<Application>().applicationContext
         viewModelScope.launch {
             try {
-                IrohBridge.withEndpoint(keyFile.absolutePath, relay) { epId ->
+                IrohBridge.withEndpoint(appCtx, keyFile.absolutePath, relay) { epId ->
                     _ui.update { it.copy(localEndpointId = epId, irohReady = true) }
                     if (_ui.value.activeHost != null) refreshHostAndCharacters()
                     awaitCancellation()

@@ -1,5 +1,7 @@
 package dev.animus.android
 
+import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -17,7 +19,11 @@ object IrohBridge {
     }
 
     @JvmStatic
-    private external fun nativeStart(keyPath: String, relayUrl: String): String
+    private external fun nativeStart(
+        appContext: Context,
+        keyPath: String,
+        relayUrl: String,
+    ): String
 
     @JvmStatic
     private external fun nativeClientCall(
@@ -44,12 +50,14 @@ object IrohBridge {
     private var users = 0
 
     // A foreground chat and a scheduled retry may share the same native endpoint.
-    suspend fun <T> withEndpoint(keyPath: String, relayUrl: String, block: suspend (String) -> T): T {
+    suspend fun <T> withEndpoint(context: Context, keyPath: String, relayUrl: String, block: suspend (String) -> T): T {
         var acquired = false
         try {
             val id = withContext(Dispatchers.IO) {
                 lifecycle.withLock {
-                    val resp = JSONObject(nativeStart(keyPath, relayUrl))
+                    val raw = nativeStart(context.applicationContext, keyPath, relayUrl)
+                    Log.i("AnimusIroh", "start -> $raw")
+                    val resp = JSONObject(raw)
                     check(resp.optBoolean("ok")) { resp.optString("error", "Failed to start Iroh node") }
                     val endpoint = resp.getJSONObject("data").getString("endpoint_id")
                     users++
@@ -75,6 +83,7 @@ object IrohBridge {
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         runCatching {
             val raw = nativeClientCall(peerEndpointId, directAddr, action, payload.toString())
+            Log.i("AnimusIroh", "call($action) -> ${raw.take(400)}")
             val resp = JSONObject(raw)
             if (!resp.optBoolean("ok", false)) {
                 error(resp.optString("error", "P2P request failed"))

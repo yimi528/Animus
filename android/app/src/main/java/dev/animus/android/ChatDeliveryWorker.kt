@@ -24,7 +24,7 @@ class ChatDeliveryWorker(context: Context, params: WorkerParameters) : Coroutine
         val host = prefs.loadHosts().find { it.endpointId == hostId } ?: return Result.success()
         val key = File(applicationContext.filesDir, "device.key")
         try {
-            return IrohBridge.withEndpoint(key.absolutePath, host.relayUrl) {
+            return IrohBridge.withEndpoint(applicationContext, key.absolutePath, host.relayUrl) {
                 if (prefs.pendingChat(hostId, character)?.id != id || prefs.accepted(id)) {
                     return@withEndpoint Result.success()
                 }
