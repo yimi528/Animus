@@ -1,8 +1,11 @@
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use iroh::dns::{BoxIter, DnsError, DnsResolver, NameserverConfig, Resolver, TxtRecordData};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl};
 use tokio::sync::mpsc;
@@ -32,6 +35,116 @@ use super::peers::{AuthResult, PeerScope, PeerStore};
 use super::protocol::{ANIMUS_RPC_ALPN, RpcRequest, RpcResponse};
 
 const MAX_RPC_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (fits base64-encoded 10 MiB images)
+
+/// DNS resolver that delegates A/AAAA lookups to the OS resolver (`getaddrinfo`
+/// via `tokio::net::lookup_host`) so VPN/TUN Fake-IP DNS and Private DNS work
+/// reliably on macOS, Linux, Windows, and Android, falling back to DoH/public
+/// nameservers for TXT records and error recovery.
+#[derive(Debug)]
+struct SystemDnsResolver {
+    txt_fallback: DnsResolver,
+}
+
+impl SystemDnsResolver {
+    fn new() -> Self {
+        let txt_fallback = DnsResolver::builder()
+            .add_nameserver_config(NameserverConfig::https(IpAddr::V4(Ipv4Addr::new(
+                1, 1, 1, 1,
+            ))))
+            .add_nameserver_config(NameserverConfig::https(IpAddr::V4(Ipv4Addr::new(
+                8, 8, 8, 8,
+            ))))
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(
+                223, 5, 5, 5,
+            ))))
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(
+                1, 1, 1, 1,
+            ))))
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(
+                8, 8, 8, 8,
+            ))))
+            .build();
+        Self { txt_fallback }
+    }
+}
+
+impl Resolver for SystemDnsResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv4Addr>, DnsError>> + Send + 'static>> {
+        let fallback = self.txt_fallback.clone();
+        Box::pin(async move {
+            let clean = host.trim_end_matches('.').to_string();
+            if let Ok(addrs) = tokio::net::lookup_host((clean.as_str(), 0u16)).await {
+                let v4s: Vec<Ipv4Addr> = addrs
+                    .filter_map(|sa| match sa {
+                        SocketAddr::V4(v4) => Some(*v4.ip()),
+                        SocketAddr::V6(_) => None,
+                    })
+                    .collect();
+                if !v4s.is_empty() {
+                    return Ok(Box::new(v4s.into_iter()) as BoxIter<Ipv4Addr>);
+                }
+            }
+            let iter = fallback.lookup_ipv4(host, Duration::from_secs(5)).await?;
+            let v4s: Vec<Ipv4Addr> = iter
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
+            Ok(Box::new(v4s.into_iter()) as BoxIter<Ipv4Addr>)
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv6Addr>, DnsError>> + Send + 'static>> {
+        let fallback = self.txt_fallback.clone();
+        Box::pin(async move {
+            let clean = host.trim_end_matches('.').to_string();
+            if let Ok(addrs) = tokio::net::lookup_host((clean.as_str(), 0u16)).await {
+                let v6s: Vec<Ipv6Addr> = addrs
+                    .filter_map(|sa| match sa {
+                        SocketAddr::V6(v6) => Some(*v6.ip()),
+                        SocketAddr::V4(_) => None,
+                    })
+                    .collect();
+                return Ok(Box::new(v6s.into_iter()) as BoxIter<Ipv6Addr>);
+            }
+            let iter = fallback.lookup_ipv6(host, Duration::from_secs(5)).await?;
+            let v6s: Vec<Ipv6Addr> = iter
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(v6) => Some(v6),
+                    IpAddr::V4(_) => None,
+                })
+                .collect();
+            Ok(Box::new(v6s.into_iter()) as BoxIter<Ipv6Addr>)
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<TxtRecordData>, DnsError>> + Send + 'static>> {
+        let fallback = self.txt_fallback.clone();
+        Box::pin(async move {
+            let iter = fallback.lookup_txt(host, Duration::from_secs(5)).await?;
+            let rows: Vec<TxtRecordData> = iter.collect();
+            Ok(Box::new(rows.into_iter()) as BoxIter<TxtRecordData>)
+        })
+    }
+
+    fn clear_cache(&self) {
+        self.txt_fallback.clear_cache();
+    }
+
+    fn reset(&self) -> Box<dyn Resolver> {
+        Box::new(SystemDnsResolver::new())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingNotification {
@@ -119,6 +232,7 @@ impl P2pNode {
         }
 
         let endpoint = builder
+            .dns_resolver(DnsResolver::custom(SystemDnsResolver::new()))
             .secret_key(secret_key)
             .alpns(vec![ANIMUS_RPC_ALPN.to_vec()])
             .bind()

@@ -1,8 +1,13 @@
+use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use iroh::dns::{BoxIter, DnsError, DnsResolver, NameserverConfig, Resolver, TxtRecordData};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use jni::JNIEnv;
@@ -19,6 +24,7 @@ const MAX_RPC_BYTES: usize = 8 * 1024 * 1024;
 struct BridgeState {
     rt: Runtime,
     endpoint: RwLock<Option<Endpoint>>,
+    cached_relays: RwLock<HashMap<EndpointId, RelayUrl>>,
 }
 
 static BRIDGE: OnceLock<Arc<BridgeState>> = OnceLock::new();
@@ -26,7 +32,87 @@ static BRIDGE: OnceLock<Arc<BridgeState>> = OnceLock::new();
 static ANDROID_APP_CTX: OnceLock<GlobalRef> = OnceLock::new();
 
 #[cfg(target_os = "android")]
+mod android_tracing {
+    use std::ffi::{CString, c_char, c_int};
+    use std::fmt;
+    use std::sync::Once;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    struct MsgVisitor(String);
+    impl Visit for MsgVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            if field.name() == "message" {
+                let _ = fmt::write(&mut self.0, format_args!("{value:?}"));
+            } else {
+                let _ = fmt::write(&mut self.0, format_args!("{}={value:?}", field.name()));
+            }
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            if field.name() == "message" {
+                self.0.push_str(value);
+            } else {
+                let _ = fmt::write(&mut self.0, format_args!("{}={value}", field.name()));
+            }
+        }
+    }
+
+    struct AndroidLogSubscriber;
+    impl Subscriber for AndroidLogSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            let lvl = *metadata.level();
+            lvl <= Level::WARN
+        }
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let meta = event.metadata();
+            let prio: c_int = match *meta.level() {
+                Level::ERROR => 6,
+                Level::WARN => 5,
+                Level::INFO => 4,
+                Level::DEBUG => 3,
+                Level::TRACE => 2,
+            };
+            let mut v = MsgVisitor(String::new());
+            event.record(&mut v);
+            let line = format!("[{}] {}", meta.target(), v.0);
+            if let (Ok(tag), Ok(msg)) = (CString::new("IrohRust"), CString::new(line.replace('\0', " "))) {
+                unsafe {
+                    __android_log_write(prio, tag.as_ptr(), msg.as_ptr());
+                }
+            }
+        }
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+    }
+
+    static INIT: Once = Once::new();
+    pub fn init() {
+        INIT.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(AndroidLogSubscriber);
+        });
+    }
+}
+
+#[cfg(target_os = "android")]
 fn ensure_android_dns_context(env: &JNIEnv, app_context: &JObject) {
+    android_tracing::init();
     if ANDROID_APP_CTX.get().is_some() {
         return;
     }
@@ -44,6 +130,102 @@ fn ensure_android_dns_context(env: &JNIEnv, app_context: &JObject) {
     }
 }
 
+#[derive(Debug)]
+struct AndroidSystemResolver {
+    txt_fallback: DnsResolver,
+}
+
+impl AndroidSystemResolver {
+    fn new() -> Self {
+        let txt_fallback = DnsResolver::builder()
+            .add_nameserver_config(NameserverConfig::https(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))))
+            .add_nameserver_config(NameserverConfig::https(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))))
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))))
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))))
+            .add_nameserver_config(NameserverConfig::udp(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))))
+            .build();
+        Self { txt_fallback }
+    }
+}
+
+impl Resolver for AndroidSystemResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv4Addr>, DnsError>> + Send + 'static>> {
+        let fallback = self.txt_fallback.clone();
+        Box::pin(async move {
+            let clean = host.trim_end_matches('.').to_string();
+            if let Ok(addrs) = tokio::net::lookup_host((clean.as_str(), 0u16)).await {
+                let v4s: Vec<Ipv4Addr> = addrs
+                    .filter_map(|sa| match sa {
+                        SocketAddr::V4(v4) => Some(*v4.ip()),
+                        SocketAddr::V6(_) => None,
+                    })
+                    .collect();
+                if !v4s.is_empty() {
+                    return Ok(Box::new(v4s.into_iter()) as BoxIter<Ipv4Addr>);
+                }
+            }
+            let iter = fallback.lookup_ipv4(host, Duration::from_secs(5)).await?;
+            let v4s: Vec<Ipv4Addr> = iter
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
+            Ok(Box::new(v4s.into_iter()) as BoxIter<Ipv4Addr>)
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv6Addr>, DnsError>> + Send + 'static>> {
+        let fallback = self.txt_fallback.clone();
+        Box::pin(async move {
+            let clean = host.trim_end_matches('.').to_string();
+            if let Ok(addrs) = tokio::net::lookup_host((clean.as_str(), 0u16)).await {
+                let v6s: Vec<Ipv6Addr> = addrs
+                    .filter_map(|sa| match sa {
+                        SocketAddr::V6(v6) => Some(*v6.ip()),
+                        SocketAddr::V4(_) => None,
+                    })
+                    .collect();
+                return Ok(Box::new(v6s.into_iter()) as BoxIter<Ipv6Addr>);
+            }
+            let iter = fallback.lookup_ipv6(host, Duration::from_secs(5)).await?;
+            let v6s: Vec<Ipv6Addr> = iter
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(v6) => Some(v6),
+                    IpAddr::V4(_) => None,
+                })
+                .collect();
+            Ok(Box::new(v6s.into_iter()) as BoxIter<Ipv6Addr>)
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<TxtRecordData>, DnsError>> + Send + 'static>> {
+        let fallback = self.txt_fallback.clone();
+        Box::pin(async move {
+            let iter = fallback.lookup_txt(host, Duration::from_secs(5)).await?;
+            let rows: Vec<TxtRecordData> = iter.collect();
+            Ok(Box::new(rows.into_iter()) as BoxIter<TxtRecordData>)
+        })
+    }
+
+    fn clear_cache(&self) {
+        self.txt_fallback.clear_cache();
+    }
+
+    fn reset(&self) -> Box<dyn Resolver> {
+        Box::new(AndroidSystemResolver::new())
+    }
+}
+
 fn bridge() -> Result<Arc<BridgeState>, String> {
     if let Some(b) = BRIDGE.get() {
         return Ok(Arc::clone(b));
@@ -56,6 +238,7 @@ fn bridge() -> Result<Arc<BridgeState>, String> {
     let state = Arc::new(BridgeState {
         rt,
         endpoint: RwLock::new(None),
+        cached_relays: RwLock::new(HashMap::new()),
     });
     let _ = BRIDGE.set(Arc::clone(&state));
     Ok(BRIDGE.get().cloned().unwrap_or(state))
@@ -177,14 +360,15 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeStart(
     };
     let relay_url = jstr_to_rust(&mut env, relay_url).unwrap_or_default();
 
-    let res = (|| -> Result<String, String> {
+    let res = (|| -> Result<(String, Value), String> {
         let state = bridge()?;
         let state_async = Arc::clone(&state);
         state.rt.block_on(async move {
             {
                 let guard = state_async.endpoint.read().await;
                 if let Some(ep) = guard.as_ref() {
-                    return Ok(ep.id().to_string());
+                    let local_addr = serde_json::to_value(ep.addr()).unwrap_or(Value::Null);
+                    return Ok((ep.id().to_string(), local_addr));
                 }
             }
             let secret = load_or_create_key(Path::new(&key_path))?;
@@ -198,24 +382,126 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeStart(
                 Endpoint::builder(presets::N0)
             };
             let ep = builder
+                .dns_resolver(DnsResolver::custom(AndroidSystemResolver::new()))
                 .secret_key(secret)
                 .alpns(vec![ANIMUS_RPC_ALPN.to_vec()])
                 .bind()
                 .await
                 .map_err(|e| format!("failed to bind Iroh endpoint: {e:#}"))?;
-            let _ = tokio::time::timeout(Duration::from_secs(3), ep.online()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), ep.online()).await;
             let id = ep.id().to_string();
+            let local_addr = serde_json::to_value(ep.addr()).unwrap_or(Value::Null);
             let mut guard = state_async.endpoint.write().await;
             *guard = Some(ep);
-            Ok(id)
+            Ok((id, local_addr))
         })
     })();
 
     let out = match res {
-        Ok(endpoint_id) => ok_json(json!({ "endpoint_id": endpoint_id })),
+        Ok((endpoint_id, local_addr)) => ok_json(json!({
+            "endpoint_id": endpoint_id,
+            "endpoint_addr": local_addr,
+        })),
         Err(e) => err_json(e),
     };
     rust_to_jstr(&mut env, &out)
+}
+
+const N0_PUBLIC_RELAYS: &[&str] = &[
+    "https://usw1-1.relay.n0.iroh.link./",
+    "https://use1-1.relay.n0.iroh.link./",
+    "https://aps1-1.relay.n0.iroh.link./",
+    "https://euc1-1.relay.n0.iroh.link./",
+];
+
+async fn connect_with_relay_fallback(
+    state: &Arc<BridgeState>,
+    ep: &Endpoint,
+    addr: EndpointAddr,
+) -> Result<iroh::endpoint::Connection, String> {
+    let peer_id = addr.id;
+    let cached_relay = state.cached_relays.read().await.get(&peer_id).cloned();
+
+    // Fast path: if the caller gave an explicit IP or relay (or we have a cached
+    // winning relay for this peer), try it first with a short timeout so LAN
+    // (~17ms) and cached relays (~300ms) connect without extra relay dials.
+    let mut primary = addr.clone();
+    if primary.relay_urls().next().is_none()
+        && let Some(ref r) = cached_relay
+    {
+        primary = primary.with_relay_url(r.clone());
+    }
+    let has_primary_hint =
+        primary.ip_addrs().next().is_some() || primary.relay_urls().next().is_some();
+
+    let mut last_err = String::new();
+    if has_primary_hint {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            ep.connect(primary.clone(), ANIMUS_RPC_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(e)) => last_err = format!("{e:#}"),
+            Err(_) => last_err = "primary connect timed out".to_string(),
+        }
+    }
+
+    // Fallback: race local home relay + all public n0 relays in parallel so
+    // switching Wi-Fi / 5G / VPN or missing pkarr never blocks cross-network reachability.
+    let mut candidates: Vec<RelayUrl> = Vec::new();
+    let mut push_unique = |url: RelayUrl| {
+        if !candidates.contains(&url) {
+            candidates.push(url);
+        }
+    };
+    for r in ep.addr().relay_urls() {
+        push_unique(r.clone());
+    }
+    for raw in N0_PUBLIC_RELAYS {
+        if let Ok(r) = raw.parse::<RelayUrl>() {
+            push_unique(r);
+        }
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for relay in candidates {
+        let ep_c = ep.clone();
+        let mut target = EndpointAddr::from(peer_id).with_relay_url(relay.clone());
+        for ip in addr.ip_addrs() {
+            target = target.with_ip_addr(*ip);
+        }
+        set.spawn(async move {
+            let res = ep_c.connect(target, ANIMUS_RPC_ALPN).await;
+            (relay, res)
+        });
+    }
+
+    let race_deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    while let Ok(Some(joined)) = tokio::time::timeout_at(race_deadline, set.join_next()).await {
+        match joined {
+            Ok((relay, Ok(conn))) => {
+                set.abort_all();
+                state.cached_relays.write().await.insert(peer_id, relay);
+                return Ok(conn);
+            }
+            Ok((_, Err(e))) => {
+                last_err = format!("{e:#}");
+            }
+            Err(_) => {}
+        }
+    }
+    set.abort_all();
+
+    let local_diag = serde_json::to_string(&ep.addr()).unwrap_or_default();
+    let target_diag = serde_json::to_string(&addr).unwrap_or_default();
+    if last_err.is_empty() {
+        last_err = "all relay candidates timed out".to_string();
+    }
+    Err(format!(
+        "connect peer failed: {last_err} | local={local_diag} | target={target_diag}"
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -258,10 +544,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
             let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
 
             tokio::time::timeout(Duration::from_secs(25), async {
-                let conn = ep
-                    .connect(addr, ANIMUS_RPC_ALPN)
-                    .await
-                    .map_err(|e| format!("connect peer failed: {e:#}"))?;
+                let conn = connect_with_relay_fallback(&state_async, &ep, addr).await?;
                 let (mut send, mut recv) = conn
                     .open_bi()
                     .await
@@ -354,14 +637,9 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
         });
         let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
 
+        let state_worker = Arc::clone(&state);
         let worker = state.rt.spawn(async move {
-            let conn = tokio::time::timeout(
-                Duration::from_secs(20),
-                ep.connect(addr, ANIMUS_RPC_ALPN),
-            )
-            .await
-            .map_err(|_| "connect peer timed out".to_string())?
-            .map_err(|e| format!("connect peer failed: {e:#}"))?;
+            let conn = connect_with_relay_fallback(&state_worker, &ep, addr).await?;
 
             let (mut send, recv) = conn
                 .open_bi()

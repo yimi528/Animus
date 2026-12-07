@@ -1,6 +1,7 @@
 package dev.animus.android
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -48,7 +49,9 @@ object IrohBridge {
     ): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val resp = JSONObject(nativeStart(appContext.applicationContext, keyPath, relayUrl))
+                val raw = nativeStart(appContext.applicationContext, keyPath, relayUrl)
+                Log.i("AnimusIroh", "start -> $raw")
+                val resp = JSONObject(raw)
                 if (!resp.optBoolean("ok", false)) {
                     error(resp.optString("error", "Failed to start Iroh node"))
                 }
@@ -64,6 +67,7 @@ object IrohBridge {
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         runCatching {
             val raw = nativeClientCall(peerEndpointId, directAddr, action, payload.toString())
+            Log.i("AnimusIroh", "call($action) -> ${raw.take(400)}")
             val resp = JSONObject(raw)
             if (!resp.optBoolean("ok", false)) {
                 error(resp.optString("error", "P2P request failed"))
