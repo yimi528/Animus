@@ -571,7 +571,24 @@ async fn mobile_disconnect_and_retry_runs_one_turn_and_recovers_reply() {
     let host = P2pNode::start("mac", &paths.device_key, state.peers.clone(), store, plugins, None, false).await.unwrap();
     host.set_client_handler(Arc::new(state.clone()));
     let phone = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+    // Capabilities alone is not enough to open ClientChatStream.
     state.peers.upsert_peer(&phone.id().to_string(), "phone", [PeerScope::Capabilities]).unwrap();
+    {
+        let conn = phone.connect(host.endpoint_addr(), ANIMUS_RPC_ALPN).await.unwrap();
+        let (mut tx, rx) = conn.open_bi().await.unwrap();
+        let frame = json!({"type": "client_chat_stream_v2", "character_id": "test", "content": "denied"});
+        tx.write_all(frame.to_string().as_bytes()).await.unwrap();
+        tx.finish().unwrap();
+        let mut reader = tokio::io::BufReader::new(rx);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let err: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(err["type"], "error");
+        assert!(err["message"].as_str().unwrap_or("").contains("forbidden"));
+        conn.close(0u32.into(), b"done");
+    }
+
+    state.peers.upsert_peer(&phone.id().to_string(), "phone", [PeerScope::ClientChat]).unwrap();
     let id = Uuid::new_v4();
     let payload = json!({"request_id": id, "character_id":"test", "content":"hello"});
     let conn = phone.connect(host.endpoint_addr(), ANIMUS_RPC_ALPN).await.unwrap();

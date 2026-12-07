@@ -13,7 +13,19 @@ interface ActivitySpaceModalProps {
   onRemovePeer: (peerId: string) => Promise<void>;
 }
 
-const ALL_SCOPES: PeerScope[] = ["capabilities", "experience_pull", "notify", "rpc_tool"];
+const ALL_SCOPES: PeerScope[] = [
+  "capabilities",
+  "client_chat",
+  "client_admin",
+  "experience_pull",
+  "notify",
+  "rpc_tool",
+  "rpc_shell",
+];
+
+const PRESET_WORK: PeerScope[] = [];
+const PRESET_MOBILE: PeerScope[] = ["capabilities", "client_chat", "client_admin"];
+const PRESET_OWN: PeerScope[] = [...ALL_SCOPES];
 
 export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   t,
@@ -27,12 +39,7 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   const [selectedPeerId, setSelectedPeerId] = useState<string | "local">("local");
   const [newPeerId, setNewPeerId] = useState("");
   const [newLabel, setNewLabel] = useState("");
-  const [selectedScopes, setSelectedScopes] = useState<PeerScope[]>([
-    "capabilities",
-    "experience_pull",
-    "notify",
-    "rpc_tool",
-  ]);
+  const [selectedScopes, setSelectedScopes] = useState<PeerScope[]>([]);
   const [busy, setBusy] = useState(false);
 
   const cx = 240;
@@ -237,14 +244,20 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
                   {activePeer.peer_id}
                 </div>
                 <div className="flex flex-wrap gap-1">
-                  {activePeer.scopes.map((s) => (
-                    <span
-                      key={s}
-                      className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[10px]"
-                    >
-                      {t.scopeLabels[s]}
+                  {activePeer.scopes.length === 0 ? (
+                    <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[10px] text-[var(--fg-muted)]">
+                      {t.noInboundScopes}
                     </span>
-                  ))}
+                  ) : (
+                    activePeer.scopes.map((s) => (
+                      <span
+                        key={s}
+                        className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[10px]"
+                      >
+                        {t.scopeLabels[s]}
+                      </span>
+                    ))
+                  )}
                 </div>
               </div>
             ) : null}
@@ -267,8 +280,33 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
               placeholder={t.deviceCodePlaceholder}
               className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
             />
-            <div className="space-y-1">
-              <div className="text-[10px] text-[var(--fg-muted)]">{t.permissionsLabel}</div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-[var(--fg-muted)]">{t.permissionsLabel}</span>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => setSelectedScopes([...PRESET_WORK])}
+                  className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-muted)] text-[10px] text-[var(--fg-muted)] hover:text-[var(--fg)] hover:border-[var(--border-strong)] cursor-pointer"
+                >
+                  {t.scopePresetWork}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedScopes([...PRESET_MOBILE])}
+                  className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-muted)] text-[10px] text-[var(--fg-muted)] hover:text-[var(--fg)] hover:border-[var(--border-strong)] cursor-pointer"
+                >
+                  {t.scopePresetMobile}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedScopes([...PRESET_OWN])}
+                  className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface-muted)] text-[10px] text-[var(--fg-muted)] hover:text-[var(--fg)] hover:border-[var(--border-strong)] cursor-pointer"
+                >
+                  {t.scopePresetOwn}
+                </button>
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 {ALL_SCOPES.map((scope) => {
                   const on = selectedScopes.includes(scope);

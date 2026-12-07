@@ -49,9 +49,23 @@ pub enum RpcRequest {
 impl RpcRequest {
     pub fn required_scope(&self) -> PeerScope {
         match self {
-            RpcRequest::GetCapabilities
-            | RpcRequest::ClientCall { .. }
-            | RpcRequest::ClientChatStream { .. } => PeerScope::Capabilities,
+            RpcRequest::GetCapabilities => PeerScope::Capabilities,
+            RpcRequest::ClientChatStream { .. } => PeerScope::ClientChat,
+            RpcRequest::ClientCall { action, .. } => match action.as_str() {
+                "get_node_info" => PeerScope::Capabilities,
+                "list_characters" | "get_active_stream" | "accept_mobile_chat" => {
+                    PeerScope::ClientChat
+                }
+                "get_memory"
+                | "put_memory"
+                | "create_character"
+                | "patch_character"
+                | "delete_character"
+                | "trigger_compact"
+                | "trigger_dream" => PeerScope::ClientAdmin,
+                // Fail closed: any unknown/future client action requires highest client scope.
+                _ => PeerScope::ClientAdmin,
+            },
             RpcRequest::PullExperienceTail { .. } => PeerScope::ExperiencePull,
             RpcRequest::Notify { .. } => PeerScope::Notify,
             RpcRequest::InvokeTool { .. } => PeerScope::RpcTool,

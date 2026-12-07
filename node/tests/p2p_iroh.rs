@@ -716,9 +716,47 @@ async fn p2p_client_rpc_lists_characters_updates_soul_and_enforces_pairing() {
         .unwrap();
     assert!(matches!(denied, RpcResponse::Error { ref code, .. } if code == "unauthorized"));
 
-    // Pair phone on host -> ClientCall works end-to-end over Iroh QUIC.
+    // Pair phone with only `Capabilities`: node metadata is allowed, but chat & admin are forbidden.
     peers_host
         .upsert_peer(node_phone.endpoint_id(), "android-phone", [PeerScope::Capabilities])
+        .unwrap();
+
+    let node_info = node_phone
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "get_node_info".into(),
+                payload_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(node_info, RpcResponse::ClientJson { .. }));
+
+    for forbidden_action in ["list_characters", "get_active_stream", "get_memory", "put_memory"] {
+        let resp = node_phone
+            .call_peer(
+                node_host.endpoint_addr(),
+                RpcRequest::ClientCall {
+                    action: forbidden_action.into(),
+                    payload_json: json!({ "character_id": "endra" }).to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+            "Capabilities-only peer must be forbidden from `{forbidden_action}`, got {resp:?}"
+        );
+    }
+
+    // Grant `ClientChat`: listing characters & reading active stream work, but memory/admin stay forbidden.
+    peers_host
+        .upsert_peer(
+            node_phone.endpoint_id(),
+            "android-phone",
+            [PeerScope::Capabilities, PeerScope::ClientChat],
+        )
         .unwrap();
 
     let listed = node_phone
@@ -736,6 +774,48 @@ async fn p2p_client_rpc_lists_characters_updates_soul_and_enforces_pairing() {
     };
     let parsed: Value = serde_json::from_str(&body_json).unwrap();
     assert_eq!(parsed["characters"][0]["character_id"], "endra");
+
+    let active_stream = node_phone
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "get_active_stream".into(),
+                payload_json: json!({ "character_id": "endra" }).to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(active_stream, RpcResponse::ClientJson { .. }));
+
+    for admin_action in ["get_memory", "put_memory", "delete_character", "trigger_dream"] {
+        let resp = node_phone
+            .call_peer(
+                node_host.endpoint_addr(),
+                RpcRequest::ClientCall {
+                    action: admin_action.into(),
+                    payload_json: json!({ "character_id": "endra" }).to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+            "ClientChat-only peer must be forbidden from `{admin_action}`, got {resp:?}"
+        );
+    }
+
+    // Grant `ClientAdmin`: memory read/write now succeeds end-to-end.
+    peers_host
+        .upsert_peer(
+            node_phone.endpoint_id(),
+            "android-phone",
+            [
+                PeerScope::Capabilities,
+                PeerScope::ClientChat,
+                PeerScope::ClientAdmin,
+            ],
+        )
+        .unwrap();
 
     let put_soul = node_phone
         .call_peer(
@@ -773,4 +853,122 @@ async fn p2p_client_rpc_lists_characters_updates_soul_and_enforces_pairing() {
 
     node_phone.shutdown().await;
     node_host.shutdown().await;
+}
+
+#[tokio::test]
+async fn work_device_one_way_control_blocks_all_inbound_chat_access() {
+    let dir_personal = TempDir::new("work-personal");
+    let dir_work = TempDir::new("work-exec");
+    let paths_personal = DataPaths::from_root(&dir_personal.path);
+    let paths_work = DataPaths::from_root(&dir_work.path);
+    paths_personal.ensure_dirs().unwrap();
+    paths_work.ensure_dirs().unwrap();
+
+    let store_personal = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_personal).unwrap());
+    let store_work = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths_work).unwrap());
+    let plugins_personal = PluginRegistry::new();
+    let plugins_work = PluginRegistry::new();
+    plugins_work
+        .register_plugin("work-tools", None, vec![Arc::new(EchoTool)])
+        .unwrap();
+
+    let peers_personal = PeerStore::load_or_empty(dir_personal.path.join("peers.json")).unwrap();
+    let peers_work = PeerStore::load_or_empty(dir_work.path.join("peers.json")).unwrap();
+
+    let node_personal = P2pNode::start(
+        "my-mac",
+        &paths_personal.device_key,
+        peers_personal.clone(),
+        store_personal.clone(),
+        plugins_personal.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_work = P2pNode::start(
+        "work-pc",
+        &paths_work.device_key,
+        peers_work.clone(),
+        store_work,
+        plugins_work,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let cfg_personal =
+        animus_node::runtime::NodeConfig::default_for_root(dir_personal.path.clone());
+    let api_personal = animus_node::network::ApiState::new(
+        paths_personal,
+        store_personal,
+        plugins_personal.clone(),
+        cfg_personal,
+    )
+    .with_p2p(node_personal.clone());
+    api_personal
+        .save_character(&animus_node::runtime::CharacterConfig::new(
+            "endra",
+            "Endra",
+            "Private persona.",
+            "deepseek-v4-pro",
+        ))
+        .unwrap();
+    animus_node::network::attach_p2p_routing(&plugins_personal, node_personal.clone()).unwrap();
+
+    // Personal node pairs work-pc with EMPTY inbound scopes (addressing only).
+    peers_personal
+        .upsert_peer_with_addr(
+            node_work.endpoint_id(),
+            "work-pc",
+            [],
+            Some(node_work.endpoint_addr()),
+        )
+        .unwrap();
+
+    // Work device grants personal node Capabilities + RpcTool.
+    peers_work
+        .upsert_peer(
+            node_personal.endpoint_id(),
+            "my-mac",
+            [PeerScope::Capabilities, PeerScope::RpcTool],
+        )
+        .unwrap();
+
+    // Personal node can invoke tools on work-pc one-way.
+    let out = plugins_personal
+        .invoke("remote.echo", json!({ "device": "work-pc", "text": "run job" }), None)
+        .await
+        .unwrap();
+    assert_eq!(out["echoed"], "mac:run job");
+
+    // Work device cannot access anything on personal node.
+    for req in [
+        RpcRequest::GetCapabilities,
+        RpcRequest::ClientCall {
+            action: "list_characters".into(),
+            payload_json: "{}".into(),
+        },
+        RpcRequest::ClientCall {
+            action: "get_active_stream".into(),
+            payload_json: json!({ "character_id": "endra" }).to_string(),
+        },
+        RpcRequest::ClientCall {
+            action: "get_memory".into(),
+            payload_json: json!({ "character_id": "endra" }).to_string(),
+        },
+    ] {
+        let resp = node_work
+            .call_peer(node_personal.endpoint_addr(), req)
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+            "work device with empty scopes must be forbidden, got {resp:?}"
+        );
+    }
+
+    node_work.shutdown().await;
+    node_personal.shutdown().await;
 }

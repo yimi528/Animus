@@ -15,6 +15,8 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 pub enum PeerScope {
     Capabilities,
+    ClientChat,
+    ClientAdmin,
     ExperiencePull,
     Notify,
     RpcTool,

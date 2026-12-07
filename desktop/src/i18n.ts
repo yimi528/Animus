@@ -93,6 +93,11 @@ export interface Messages {
   deviceAliasPlaceholder: string;
   deviceCodePlaceholder: string;
   permissionsLabel: string;
+  scopePresetsLabel: string;
+  scopePresetWork: string;
+  scopePresetMobile: string;
+  scopePresetOwn: string;
+  noInboundScopes: string;
   pairing: string;
   addDevice: string;
   scopeLabels: Record<PeerScope, string>;
@@ -202,11 +207,18 @@ export const MESSAGES: Record<Locale, Messages> = {
     pairNewDeviceHeading: "连接新设备",
     deviceAliasPlaceholder: "设备名称（如 VPS / 办公室电脑）",
     deviceCodePlaceholder: "粘贴对方的设备连接码",
-    permissionsLabel: "授权范围",
+    permissionsLabel: "授权范围（对方可对本机执行）",
+    scopePresetsLabel: "快捷预设",
+    scopePresetWork: "工作设备（无入站权限）",
+    scopePresetMobile: "手机轻量端",
+    scopePresetOwn: "我的完整设备",
+    noInboundScopes: "无入站权限（仅单向寻址）",
     pairing: "连接中…",
     addDevice: "添加设备",
     scopeLabels: {
       capabilities: "查看设备能力",
+      client_chat: "发消息与看聊天",
+      client_admin: "管理角色与记忆",
       experience_pull: "拉取近期经历",
       notify: "接收状态通知",
       rpc_tool: "远程只读工具",
@@ -321,11 +333,18 @@ export const MESSAGES: Record<Locale, Messages> = {
     pairNewDeviceHeading: "新しいデバイスを接続",
     deviceAliasPlaceholder: "デバイス名（例: VPS / 自宅PC）",
     deviceCodePlaceholder: "相手のデバイス接続コードを貼り付け",
-    permissionsLabel: "許可する操作",
+    permissionsLabel: "許可する操作（相手から本機へ）",
+    scopePresetsLabel: "プリセット",
+    scopePresetWork: "仕事用PC（受信権限なし）",
+    scopePresetMobile: "スマホ軽量端末",
+    scopePresetOwn: "自分のフル端末",
+    noInboundScopes: "受信権限なし（片方向アドレスのみ）",
     pairing: "接続中…",
     addDevice: "デバイスを追加",
     scopeLabels: {
       capabilities: "デバイス能力の参照",
+      client_chat: "チャット送受信",
+      client_admin: "キャラ・記憶の管理",
       experience_pull: "最近の履歴を取得",
       notify: "通知の受信",
       rpc_tool: "リモート参照ツール",
@@ -440,11 +459,18 @@ export const MESSAGES: Record<Locale, Messages> = {
     pairNewDeviceHeading: "Link new device",
     deviceAliasPlaceholder: "Device name (e.g. VPS / Office PC)",
     deviceCodePlaceholder: "Paste the other device's connection code",
-    permissionsLabel: "Allowed permissions",
+    permissionsLabel: "Inbound permissions (peer -> this device)",
+    scopePresetsLabel: "Presets",
+    scopePresetWork: "Work PC (no inbound)",
+    scopePresetMobile: "Phone client",
+    scopePresetOwn: "My full device",
+    noInboundScopes: "No inbound permissions (outbound only)",
     pairing: "Linking…",
     addDevice: "Link device",
     scopeLabels: {
       capabilities: "Inspect device capabilities",
+      client_chat: "Chat & read stream",
+      client_admin: "Manage characters & memory",
       experience_pull: "Pull recent history",
       notify: "Receive notifications",
       rpc_tool: "Run remote read tools",

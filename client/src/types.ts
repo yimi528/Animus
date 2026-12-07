@@ -188,7 +188,14 @@ export interface ExperienceSummary {
   latest_checkpoint_id: string | null;
 }
 
-export type PeerScope = "capabilities" | "experience_pull" | "notify" | "rpc_tool" | "rpc_shell";
+export type PeerScope =
+  | "capabilities"
+  | "client_chat"
+  | "client_admin"
+  | "experience_pull"
+  | "notify"
+  | "rpc_tool"
+  | "rpc_shell";
 
 export interface PeerRecord {
   peer_id: string;

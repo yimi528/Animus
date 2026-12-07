@@ -9,11 +9,14 @@
 - **持久身份（`device.key`）**：节点首次启动时生成 Ed25519 `iroh::SecretKey`，原子写入数据目录 `device.key`（类 Unix 下收紧文件权限为 `0600`）。对应的 `EndpointId` 即本机持久网络身份，不与设备名或 IP 绑定。
 - **配对与细粒度权限（`peers.json`）**：
   - 已配对设备存储在数据目录 `peers.json`，记录 `peer_id`、`label`、`scopes`、`added_at`。
-  - 四种最小权限域（`PeerScope`）：
-    - `capabilities`：查询对端设备名、角色列表与已加载工具摘要；
+  - 七种最小权限域（`PeerScope`）：
+    - `capabilities`：查询对端设备名、已加载工具/插件摘要与节点基础元信息（`GetCapabilities`、`get_node_info`）；
+    - `client_chat`：作为轻量客户端列角色、拉取当前对话流与发送聊天消息（`ClientChatStream`、`accept_mobile_chat`、`get_active_stream`、`list_characters`）；
+    - `client_admin`：作为轻量客户端读写 Memory、增删改角色、手动触发 compact / dream；
     - `experience_pull`：热拉取对端尚未同步至云端的近期经历（明确标为 `provisional: true`）；
     - `notify`：发送轻量跨设备通知（如目录更新提示）；
-    - `rpc_tool`：调用对端 `PluginRegistry` 中注册的工具（高危权限，需显式授予）。
+    - `rpc_tool`：调用对端 `PluginRegistry` 中注册的非高危工具（需显式授予）；
+    - `rpc_shell`：高危叠加权限，与 `rpc_tool` 同时授予时允许远程调用 `bash`、`write`、`edit`、`task_kill`。
   - 所有入站 QUIC 连接经 Iroh 双向 Ed25519 TLS 认证拿到不可伪造的 `remote_id()`，必须先通过 `PeerStore::is_authorized(peer_id, required_scope)` 校验才允许执行。
 
 ---

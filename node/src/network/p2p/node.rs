@@ -298,7 +298,7 @@ impl P2pNode {
                         request_id,
                     }) = &parsed_req
                     {
-                        match peers_c.check_auth(&remote_peer_id, PeerScope::Capabilities) {
+                        match peers_c.check_auth(&remote_peer_id, PeerScope::ClientChat) {
                             AuthResult::Allowed => {
                                 let mounted = handler_c.read().ok().and_then(|g| g.clone());
                                 if let Some(handler) = mounted {
@@ -343,10 +343,15 @@ impl P2pNode {
                                         let _ = send.write_all(line.as_bytes()).await;
                                     }
                                     let _ = send.finish();
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        conn.closed(),
+                                    )
+                                    .await;
                                     return;
                                 }
                             }
-                            AuthResult::UnauthorizedPeer | AuthResult::ForbiddenScope => {
+                            AuthResult::UnauthorizedPeer => {
                                 let err = RuntimeStreamEvent::Error {
                                     message: format!(
                                         "unauthorized peer `{remote_peer_id}`: pair this device on the host node first"
@@ -357,6 +362,29 @@ impl P2pNode {
                                     let _ = send.write_all(line.as_bytes()).await;
                                 }
                                 let _ = send.finish();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    conn.closed(),
+                                )
+                                .await;
+                                return;
+                            }
+                            AuthResult::ForbiddenScope => {
+                                let err = RuntimeStreamEvent::Error {
+                                    message: format!(
+                                        "forbidden: peer `{remote_peer_id}` lacks scope `ClientChat`"
+                                    ),
+                                };
+                                if let Ok(mut line) = serde_json::to_string(&err) {
+                                    line.push('\n');
+                                    let _ = send.write_all(line.as_bytes()).await;
+                                }
+                                let _ = send.finish();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    conn.closed(),
+                                )
+                                .await;
                                 return;
                             }
                         }
