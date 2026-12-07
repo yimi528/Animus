@@ -10,6 +10,11 @@ import dev.animus.android.ui.AnimusApp
 class MainActivity : ComponentActivity() {
     private val viewModel: AnimusViewModel by viewModels()
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.resumeChat()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

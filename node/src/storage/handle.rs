@@ -22,6 +22,10 @@ enum DbCommand {
         events: Vec<EventEnvelope>,
         reply: oneshot::Sender<Result<Vec<AppendOutcome>, StorageError>>,
     },
+    AcceptChatInput {
+        events: Vec<EventEnvelope>,
+        reply: oneshot::Sender<Result<Option<Uuid>, StorageError>>,
+    },
     ApplySyncBatch {
         batch: SyncBatch,
         reply: oneshot::Sender<Result<(), StorageError>>,
@@ -79,6 +83,9 @@ impl StoreHandle {
                         }
                         DbCommand::AppendLocalBatch { events, reply } => {
                             let _ = reply.send(store.append_local_batch(&events));
+                        }
+                        DbCommand::AcceptChatInput { events, reply } => {
+                            let _ = reply.send(store.accept_chat_input(&events));
                         }
                         DbCommand::ApplySyncBatch { batch, reply } => {
                             let _ = reply.send(store.apply_sync_batch(&batch));
@@ -142,6 +149,11 @@ impl StoreHandle {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::AppendLocalBatch { events, reply }, rx)
             .await
+    }
+
+    pub async fn accept_chat_input(&self, events: Vec<EventEnvelope>) -> Result<Option<Uuid>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::AcceptChatInput { events, reply }, rx).await
     }
 
     pub async fn apply_sync_batch(&self, batch: SyncBatch) -> Result<(), StorageError> {

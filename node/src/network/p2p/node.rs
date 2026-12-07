@@ -26,6 +26,7 @@ pub trait ClientRpcHandler: Send + Sync {
         &'a self,
         character_id: &'a str,
         content: &'a str,
+        request_id: Option<uuid::Uuid>,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> BoxFuture<'a, Result<(), String>>;
 }
@@ -294,6 +295,7 @@ impl P2pNode {
                     if let Ok(RpcRequest::ClientChatStream {
                         character_id,
                         content,
+                        request_id,
                     }) = &parsed_req
                     {
                         match peers_c.check_auth(&remote_peer_id, PeerScope::Capabilities) {
@@ -304,9 +306,10 @@ impl P2pNode {
                                         mpsc::channel::<RuntimeStreamEvent>(64);
                                     let cid = character_id.clone();
                                     let msg = content.clone();
+                                    let id = *request_id;
                                     let run_task = tokio::spawn(async move {
                                         if let Err(err) =
-                                            handler.handle_chat_stream(&cid, &msg, ev_tx.clone()).await
+                                            handler.handle_chat_stream(&cid, &msg, id, ev_tx.clone()).await
                                         {
                                             let _ = ev_tx
                                                 .send(RuntimeStreamEvent::Error { message: err })
@@ -321,6 +324,7 @@ impl P2pNode {
                                             }
                                         }
                                     }
+                                    drop(ev_rx);
                                     let _ = run_task.await;
                                     let _ = send.finish();
                                     let _ = tokio::time::timeout(

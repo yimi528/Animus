@@ -94,7 +94,7 @@ class ChatCache(context: Context) {
     fun saveStream(hostId: String, characterId: String, messages: List<ChatMessage>, hasMore: Boolean) {
         val file = File(dir, "stream_${safeKey(hostId)}_${safeKey(characterId)}.json")
         val persisted = messages
-            .filter { !it.isStreaming && !it.id.startsWith("local-") }
+            .filter { !it.isStreaming && !it.id.startsWith("local-") && !it.id.startsWith("reply-") }
             .takeLast(200)
         val arr = JSONArray()
         for (msg in persisted) {

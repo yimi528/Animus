@@ -242,6 +242,7 @@ export type StreamDeltaField =
   | "tool_arguments";
 
 export type RuntimeStreamEvent =
+  | { type: "input_already_recorded"; experience_id: string }
   | {
       type: "turn_started";
       character_id: string;

@@ -2,6 +2,9 @@ package dev.animus.android
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -36,28 +39,41 @@ object IrohBridge {
         directAddr: String,
         characterId: String,
         content: String,
+        requestId: String,
         callback: StreamCallback,
     ): String
 
     @JvmStatic
-    external fun nativeShutdown()
+    private external fun nativeShutdown()
 
-    suspend fun start(
-        appContext: Context,
-        keyPath: String,
-        relayUrl: String = "",
-    ): Result<String> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val raw = nativeStart(appContext.applicationContext, keyPath, relayUrl)
-                Log.i("AnimusIroh", "start -> $raw")
-                val resp = JSONObject(raw)
-                if (!resp.optBoolean("ok", false)) {
-                    error(resp.optString("error", "Failed to start Iroh node"))
+    private val lifecycle = Mutex()
+    private var users = 0
+
+    // A foreground chat and a scheduled retry may share the same native endpoint.
+    suspend fun <T> withEndpoint(context: Context, keyPath: String, relayUrl: String, block: suspend (String) -> T): T {
+        var acquired = false
+        try {
+            val id = withContext(Dispatchers.IO) {
+                lifecycle.withLock {
+                    val raw = nativeStart(context.applicationContext, keyPath, relayUrl)
+                    Log.i("AnimusIroh", "start -> $raw")
+                    val resp = JSONObject(raw)
+                    check(resp.optBoolean("ok")) { resp.optString("error", "Failed to start Iroh node") }
+                    val endpoint = resp.getJSONObject("data").getString("endpoint_id")
+                    users++
+                    acquired = true
+                    endpoint
                 }
-                resp.getJSONObject("data").getString("endpoint_id")
+            }
+            return block(id)
+        } finally {
+            if (acquired) withContext(NonCancellable + Dispatchers.IO) {
+                lifecycle.withLock {
+                    if (--users == 0) nativeShutdown()
+                }
             }
         }
+    }
 
     suspend fun clientCall(
         peerEndpointId: String,
@@ -81,10 +97,11 @@ object IrohBridge {
         characterId: String,
         content: String,
         directAddr: String = "",
+        requestId: String = "",
         onEvent: (JSONObject) -> Unit,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val raw = nativeChatStream(peerEndpointId, directAddr, characterId, content) { line ->
+            val raw = nativeChatStream(peerEndpointId, directAddr, characterId, content, requestId) { line ->
                 runCatching { JSONObject(line) }.getOrNull()?.let(onEvent)
             }
             val resp = JSONObject(raw)

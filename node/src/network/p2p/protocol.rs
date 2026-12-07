@@ -37,7 +37,10 @@ pub enum RpcRequest {
         payload_json: String,
     },
     /// Streaming chat turn over a single Iroh bidirectional QUIC stream (NDJSON lines).
+    #[serde(alias = "client_chat_stream_v2")]
     ClientChatStream {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<Uuid>,
         character_id: String,
         content: String,
     },
