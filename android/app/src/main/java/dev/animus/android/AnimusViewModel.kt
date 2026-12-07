@@ -29,6 +29,8 @@ data class AnimusUiState(
     val loading: Boolean = false,
     val characters: List<CharacterItem> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
+    val hasMoreMessages: Boolean = false,
+    val loadingOlder: Boolean = false,
     val isStreaming: Boolean = false,
     val memory: MemorySnapshot = MemorySnapshot(),
     val statusBanner: String? = null,
@@ -45,13 +47,22 @@ data class AnimusUiState(
 
 class AnimusViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = NodePrefs(application)
+    private val cache = ChatCache(application)
     private val keyFile = File(application.filesDir, "device.key")
+    private val memoryStreams = mutableMapOf<String, CachedStream>()
 
     private val _ui = MutableStateFlow(
-        AnimusUiState(
-            hosts = prefs.loadHosts(),
-            activeHostId = prefs.loadActiveHostId(),
-        )
+        run {
+            val hosts = prefs.loadHosts()
+            val activeId = prefs.loadActiveHostId()
+            val activeHost = hosts.firstOrNull { it.endpointId == activeId } ?: hosts.firstOrNull()
+            val cachedChars = activeHost?.let { cache.loadCharacters(it.endpointId) }.orEmpty()
+            AnimusUiState(
+                hosts = hosts,
+                activeHostId = activeId,
+                characters = cachedChars,
+            )
+        }
     )
     val ui: StateFlow<AnimusUiState> = _ui.asStateFlow()
 
@@ -187,6 +198,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         }
                     }
+                    cache.saveCharacters(host.endpointId, list)
                     _ui.update { it.copy(characters = list, loading = false) }
                 }
                 .onFailure { err ->
@@ -195,15 +207,46 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun streamCacheKey(hostId: String, characterId: String): String = "$hostId::$characterId"
+
+    private fun parseMessages(arr: org.json.JSONArray?): List<ChatMessage> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    ChatMessage(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        role = obj.optString("role", "assistant"),
+                        content = obj.optString("content", ""),
+                        reasoning = obj.optString("reasoning", ""),
+                        occurredAt = obj.optLong("occurred_at", 0L),
+                    )
+                )
+            }
+        }
+    }
+
     fun openCharacter(characterId: String) {
+        val host = _ui.value.activeHost
+        val cached = if (host != null) {
+            val key = streamCacheKey(host.endpointId, characterId)
+            memoryStreams[key] ?: cache.loadStream(host.endpointId, characterId)?.also {
+                memoryStreams[key] = it
+            }
+        } else {
+            null
+        }
         _ui.update {
             it.copy(
                 route = ScreenRoute.Chat(characterId),
-                messages = emptyList(),
+                messages = cached?.messages.orEmpty(),
+                hasMoreMessages = cached?.hasMore ?: false,
+                loadingOlder = false,
                 errorBanner = null,
             )
         }
-        loadActiveStream(characterId)
+        loadActiveStream(characterId, silent = cached != null && cached.messages.isNotEmpty())
     }
 
     fun openCharacterSettings(characterId: String) {
@@ -221,35 +264,101 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun loadActiveStream(characterId: String) {
+    fun loadActiveStream(characterId: String, silent: Boolean = false) {
         val host = _ui.value.activeHost ?: return
+        val key = streamCacheKey(host.endpointId, characterId)
+        val existing = memoryStreams[key]?.messages ?: _ui.value.messages
+        val lastServerId = existing.lastOrNull { !it.id.startsWith("local-") && !it.isStreaming }?.id
+
         viewModelScope.launch {
-            _ui.update { it.copy(loading = true) }
+            if (!silent) {
+                _ui.update { it.copy(loading = true) }
+            }
+            val payload = JSONObject()
+                .put("character_id", characterId)
+                .put("limit", 40)
+            if (lastServerId != null) {
+                payload.put("after_id", lastServerId)
+            }
             IrohBridge.clientCall(
                 host.endpointId,
                 "get_active_stream",
-                JSONObject().put("character_id", characterId),
+                payload,
                 directAddr = host.directAddr,
             ).onSuccess { data ->
-                val arr = data.optJSONArray("messages")
-                val list = mutableListOf<ChatMessage>()
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        list.add(
-                            ChatMessage(
-                                id = obj.optString("id", UUID.randomUUID().toString()),
-                                role = obj.optString("role", "assistant"),
-                                content = obj.optString("content", ""),
-                                reasoning = obj.optString("reasoning", ""),
-                                occurredAt = obj.optLong("occurred_at", 0L),
-                            )
-                        )
+                val incoming = parseMessages(data.optJSONArray("messages"))
+                val incremental = data.optBoolean("incremental", false)
+                val serverHasMore = data.optBoolean("has_more", false)
+
+                val currentState = _ui.value
+                val baseMessages = (memoryStreams[key]?.messages ?: currentState.messages)
+                    .filterNot { it.id.startsWith("local-") }
+                val merged: List<ChatMessage>
+                val nextHasMore: Boolean
+                if (incremental) {
+                    val seen = baseMessages.mapTo(HashSet()) { it.id }
+                    merged = baseMessages + incoming.filter { seen.add(it.id) }
+                    nextHasMore = memoryStreams[key]?.hasMore ?: currentState.hasMoreMessages
+                } else {
+                    merged = incoming
+                    nextHasMore = serverHasMore
+                }
+
+                val snap = CachedStream(merged, nextHasMore)
+                memoryStreams[key] = snap
+                cache.saveStream(host.endpointId, characterId, merged, nextHasMore)
+
+                _ui.update { state ->
+                    val onSameChat = (state.route as? ScreenRoute.Chat)?.characterId == characterId
+                    if (onSameChat && !state.isStreaming) {
+                        state.copy(messages = merged, hasMoreMessages = nextHasMore, loading = false)
+                    } else {
+                        state.copy(loading = false)
                     }
                 }
-                _ui.update { it.copy(messages = list, loading = false) }
             }.onFailure { err ->
-                _ui.update { it.copy(loading = false, errorBanner = err.message) }
+                _ui.update { it.copy(loading = false, errorBanner = if (silent) it.errorBanner else err.message) }
+            }
+        }
+    }
+
+    fun loadOlderMessages(characterId: String) {
+        val state = _ui.value
+        if (state.loadingOlder || !state.hasMoreMessages || state.isStreaming) return
+        val host = state.activeHost ?: return
+        val oldestId = state.messages.firstOrNull { !it.id.startsWith("local-") }?.id ?: return
+        val key = streamCacheKey(host.endpointId, characterId)
+
+        _ui.update { it.copy(loadingOlder = true) }
+        viewModelScope.launch {
+            val payload = JSONObject()
+                .put("character_id", characterId)
+                .put("limit", 40)
+                .put("before_id", oldestId)
+            IrohBridge.clientCall(
+                host.endpointId,
+                "get_active_stream",
+                payload,
+                directAddr = host.directAddr,
+            ).onSuccess { data ->
+                val older = parseMessages(data.optJSONArray("messages"))
+                val hasMore = data.optBoolean("has_more", false)
+                _ui.update { cur ->
+                    val onSameChat = (cur.route as? ScreenRoute.Chat)?.characterId == characterId
+                    if (!onSameChat) {
+                        cur.copy(loadingOlder = false)
+                    } else {
+                        val existingIds = cur.messages.mapTo(HashSet()) { it.id }
+                        val prefix = older.filter { existingIds.add(it.id) }
+                        val combined = prefix + cur.messages
+                        val snap = CachedStream(combined, hasMore)
+                        memoryStreams[key] = snap
+                        cache.saveStream(host.endpointId, characterId, combined, hasMore)
+                        cur.copy(messages = combined, hasMoreMessages = hasMore, loadingOlder = false)
+                    }
+                }
+            }.onFailure { err ->
+                _ui.update { it.copy(loadingOlder = false, errorBanner = err.message) }
             }
         }
     }
@@ -262,8 +371,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        val userMsgId = UUID.randomUUID().toString()
-        val assistantMsgId = UUID.randomUUID().toString()
+        val userMsgId = "local-${UUID.randomUUID()}"
+        val assistantMsgId = "local-${UUID.randomUUID()}"
         val now = System.currentTimeMillis()
         _ui.update {
             it.copy(
@@ -334,7 +443,11 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
-            result.onFailure { err ->
+            result.onSuccess {
+                _ui.update { it.copy(isStreaming = false) }
+                // Silently reconcile optimistic local-* IDs with authoritative server event IDs and persist cache.
+                loadActiveStream(characterId, silent = true)
+            }.onFailure { err ->
                 _ui.update { state ->
                     state.copy(
                         isStreaming = false,
@@ -345,7 +458,6 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
-            _ui.update { it.copy(isStreaming = false) }
         }
     }
 

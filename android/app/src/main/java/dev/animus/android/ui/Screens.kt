@@ -323,9 +323,16 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length) {
+    val lastMsg = state.messages.lastOrNull()
+    LaunchedEffect(characterId, lastMsg?.id, lastMsg?.content?.length) {
         if (state.messages.isNotEmpty()) {
             listState.animateScrollToItem(state.messages.lastIndex)
+        }
+    }
+
+    LaunchedEffect(listState.firstVisibleItemIndex, state.hasMoreMessages, state.loadingOlder) {
+        if (state.hasMoreMessages && !state.loadingOlder && state.messages.isNotEmpty() && listState.firstVisibleItemIndex == 0) {
+            vm.loadOlderMessages(characterId)
         }
     }
 
@@ -384,6 +391,32 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (state.hasMoreMessages || state.loadingOlder) {
+                    item(key = "__load_older__") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (state.loadingOlder) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = AnimusPalette.Accent,
+                                )
+                            } else {
+                                TextButton(onClick = { vm.loadOlderMessages(characterId) }) {
+                                    Text(
+                                        text = "Load earlier messages",
+                                        fontSize = 12.sp,
+                                        color = AnimusPalette.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 items(state.messages, key = { it.id }) { msg ->
                     ChatBubble(msg)
                 }

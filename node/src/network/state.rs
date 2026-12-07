@@ -1226,10 +1226,55 @@ impl ClientRpcHandler for ApiState {
                             }
                         }
                     }
+                    let limit = payload
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).clamp(1, 200));
+                    let before_id = payload
+                        .get("before_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty());
+                    let after_id = payload
+                        .get("after_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty());
+
+                    let total_count = messages.len();
+                    let (page, has_more, incremental) = if let Some(after) = after_id {
+                        if let Some(pos) = messages
+                            .iter()
+                            .rposition(|m| m.get("id").and_then(|v| v.as_str()) == Some(after))
+                        {
+                            let tail = messages[(pos + 1)..].to_vec();
+                            (tail, pos > 0, true)
+                        } else if let Some(lim) = limit {
+                            let start = total_count.saturating_sub(lim);
+                            (messages[start..].to_vec(), start > 0, false)
+                        } else {
+                            (messages, false, false)
+                        }
+                    } else if let Some(before) = before_id {
+                        let end = messages
+                            .iter()
+                            .position(|m| m.get("id").and_then(|v| v.as_str()) == Some(before))
+                            .unwrap_or(0);
+                        let lim = limit.unwrap_or(40);
+                        let start = end.saturating_sub(lim);
+                        (messages[start..end].to_vec(), start > 0, false)
+                    } else if let Some(lim) = limit {
+                        let start = total_count.saturating_sub(lim);
+                        (messages[start..].to_vec(), start > 0, false)
+                    } else {
+                        (messages, false, false)
+                    };
+
                     serde_json::json!({
                         "character_id": id,
                         "experience_id": exp_id,
-                        "messages": messages,
+                        "messages": page,
+                        "has_more": has_more,
+                        "incremental": incremental,
+                        "total_count": total_count,
                     })
                 }
                 "trigger_compact" => {
