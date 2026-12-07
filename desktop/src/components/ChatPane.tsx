@@ -3,6 +3,7 @@ import type { Messages } from "../i18n";
 import { PluginSlot } from "../plugins/PluginSlot";
 import type { UiPluginContext, UiPluginDefinition } from "../plugins/types";
 import { ChevronIcon, CloseIcon, PaperclipIcon, RevokeIcon, SendIcon, SidebarIcon, StopIcon } from "./Icons";
+import { MarkdownContent } from "./MarkdownContent";
 
 function basename(filePath: string): string {
   const parts = filePath.split(/[/\\]/).filter(Boolean);
@@ -272,7 +273,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                     </div>
                   )}
 
-                  <div>{item.text || (item.streaming ? "…" : "")}</div>
+                  {item.text ? (
+                    <MarkdownContent content={item.text} />
+                  ) : (
+                    <div>{item.streaming ? "…" : ""}</div>
+                  )}
                 </div>
 
                 {/* Hover Revoke Action */}

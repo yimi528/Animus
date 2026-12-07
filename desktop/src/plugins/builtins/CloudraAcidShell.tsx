@@ -12,6 +12,7 @@ import {
   StopIcon,
 } from "../../components/Icons";
 import type { Locale } from "../../i18n";
+import { MarkdownContent } from "../../components/MarkdownContent";
 import { saveAndApplyAppearance } from "../../theme";
 import type { AnimusShellProps } from "../types";
 
@@ -678,10 +679,14 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                     )}
 
                     <div
-                      className="text-[14.5px] leading-[1.82] whitespace-pre-wrap break-words"
+                      className="text-[14.5px] leading-[1.82] break-words"
                       style={{ color: ACID.fg }}
                     >
-                      {item.text || (item.streaming ? "…" : "")}
+                      {item.text ? (
+                        <MarkdownContent content={item.text} />
+                      ) : (
+                        <span>{item.streaming ? "…" : ""}</span>
+                      )}
                     </div>
                   </div>
 

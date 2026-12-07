@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import type { Locale } from "../../i18n";
 import { saveAndApplyAppearance } from "../../theme";
 import type { AnimusShellProps } from "../types";
+import { MarkdownContent } from "../../components/MarkdownContent";
 
 type CaffeineMode = "light" | "dark" | "mono";
 
@@ -626,7 +627,15 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                 <div>
                   <span style={{ color: nomColor, fontWeight: "bold" }}>{nom}</span>
                   <span style={{ color: p.comment }}>: </span>
-                  <span>{item.text || (item.streaming ? "..." : "")}</span>
+                  {item.text ? (
+                    isUser ? (
+                      <span>{item.text}</span>
+                    ) : (
+                      <MarkdownContent content={item.text} className="mt-0.5" />
+                    )
+                  ) : (
+                    <span>{item.streaming ? "..." : ""}</span>
+                  )}
                   {!item.streaming && item.eventIds.length > 0 && (
                     <button
                       type="button"

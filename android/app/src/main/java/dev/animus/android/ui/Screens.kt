@@ -524,13 +524,21 @@ private fun ChatBubble(message: ChatMessage) {
             border = BorderStroke(1.dp, if (isUser) AnimusPalette.Accent.copy(alpha = 0.35f) else AnimusPalette.Border),
             modifier = Modifier.widthIn(max = 320.dp),
         ) {
-            Text(
-                text = if (message.content.isEmpty() && message.isStreaming) "..." else message.content,
-                color = AnimusPalette.TextPrimary,
-                fontSize = 15.sp,
-                lineHeight = 21.sp,
-                modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-            )
+            if (message.content.isEmpty() && message.isStreaming) {
+                Text(
+                    text = "...",
+                    color = AnimusPalette.TextPrimary,
+                    fontSize = 15.sp,
+                    lineHeight = 21.sp,
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                )
+            } else {
+                MarkdownText(
+                    markdown = message.content,
+                    textColor = AnimusPalette.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                )
+            }
         }
     }
 }
