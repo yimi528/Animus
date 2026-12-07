@@ -260,11 +260,17 @@ export const App: React.FC = () => {
           for await (const ev of client.streamServerEvents(controller.signal)) {
             if (ev.type === "metered_prompt_pending") {
               void refreshGlobal();
+            } else if (ev.type === "state_changed") {
+              void refreshGlobal();
+              const activeId = selectedCharRef.current;
+              if (activeId && (!ev.character_id || ev.character_id === activeId)) {
+                void refreshCharacterView(activeId);
+              }
             } else if (
               ev.type === "character_stream" &&
               ev.character_id === selectedCharRef.current
             ) {
-              if (ev.event.type === "turn_completed") {
+              if (ev.event.type === "turn_started" || ev.event.type === "turn_completed") {
                 void refreshCharacterView(ev.character_id);
               }
             }

@@ -302,6 +302,10 @@ export type ServerPushEvent =
   | {
       type: "metered_prompt_pending";
       prompt: PendingMeteredPrompt;
+    }
+  | {
+      type: "state_changed";
+      character_id?: string | null;
     };
 
 export type PluginKind = "builtin" | "js" | "command" | "mcp";

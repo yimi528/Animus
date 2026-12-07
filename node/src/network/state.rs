@@ -49,6 +49,13 @@ pub enum ServerPushEvent {
     MeteredPromptPending {
         prompt: PendingMeteredPrompt,
     },
+    /// Broadcast whenever characters, memory layers, or streams change outside
+    /// the desktop's own active HTTP request (e.g. mobile P2P peer, cloud sync,
+    /// background wake/dreaming) so open desktop views refresh immediately.
+    StateChanged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        character_id: Option<String>,
+    },
 }
 
 /// Shared application state for the local HTTP/SSE API server.
@@ -1011,6 +1018,9 @@ impl ClientRpcHandler for ApiState {
                         .unwrap_or("Be direct, logical, and concise.");
                     let cfg = CharacterConfig::new(id, display_name, base_instructions, model);
                     self.save_character(&cfg)?;
+                    self.publish_event(ServerPushEvent::StateChanged {
+                        character_id: Some(id.to_string()),
+                    });
                     serde_json::to_value(&cfg).map_err(|e| e.to_string())?
                 }
                 "patch_character" => {
@@ -1034,6 +1044,9 @@ impl ClientRpcHandler for ApiState {
                     }
                     self.save_character(&cfg)?;
                     self.evict_runtime(id);
+                    self.publish_event(ServerPushEvent::StateChanged {
+                        character_id: Some(id.to_string()),
+                    });
                     serde_json::to_value(&cfg).map_err(|e| e.to_string())?
                 }
                 "delete_character" => {
@@ -1043,6 +1056,7 @@ impl ClientRpcHandler for ApiState {
                         .ok_or_else(|| "missing character_id".to_string())?;
                     let deleted = self.delete_character(id)?;
                     self.evict_runtime(id);
+                    self.publish_event(ServerPushEvent::StateChanged { character_id: None });
                     serde_json::json!({ "character_id": id, "deleted": deleted })
                 }
                 "get_memory" => {
@@ -1125,6 +1139,9 @@ impl ClientRpcHandler for ApiState {
                         .map_err(|e| e.to_string())?;
                     self.evict_runtime(id);
                     self.coordinator.notify_priority_change();
+                    self.publish_event(ServerPushEvent::StateChanged {
+                        character_id: Some(id.to_string()),
+                    });
                     serde_json::json!({ "layer": layer_str, "revision": base_revision + 1 })
                 }
                 "get_active_stream" => {
@@ -1223,6 +1240,9 @@ impl ClientRpcHandler for ApiState {
                     let rt_arc = self.get_or_load_runtime(id).await?;
                     let mut rt = rt_arc.lock().await;
                     let outcome = rt.compact_now(CompactTrigger::Manual, vec![]).await?;
+                    self.publish_event(ServerPushEvent::StateChanged {
+                        character_id: Some(id.to_string()),
+                    });
                     serde_json::json!({ "outcome": format!("{outcome:?}") })
                 }
                 "trigger_dream" => {
@@ -1238,6 +1258,9 @@ impl ClientRpcHandler for ApiState {
                             .await?;
                     self.evict_runtime(id);
                     self.coordinator.notify_priority_change();
+                    self.publish_event(ServerPushEvent::StateChanged {
+                        character_id: Some(id.to_string()),
+                    });
                     serde_json::json!({ "outcome": format!("{outcome:?}") })
                 }
                 other => return Err(format!("unknown client action `{other}`")),
@@ -1255,10 +1278,28 @@ impl ClientRpcHandler for ApiState {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let rt_arc = self.get_or_load_runtime(character_id).await?;
+            let (tee_tx, mut tee_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+            let forward_state = self.clone();
+            let forward_cid = character_id.to_string();
+            let forward_task = tokio::spawn(async move {
+                while let Some(ev) = tee_rx.recv().await {
+                    forward_state.publish_event(ServerPushEvent::CharacterStream {
+                        character_id: forward_cid.clone(),
+                        event: ev.clone(),
+                    });
+                    let _ = event_tx.send(ev).await;
+                }
+            });
+
             let mut rt = rt_arc.lock().await;
             let _ = rt.refresh_from_ledger().await;
-            rt.handle_user_input_stream(content, event_tx).await?;
-            Ok(())
+            let res = rt.handle_user_input_stream(content, tee_tx).await;
+            drop(rt);
+            let _ = forward_task.await;
+            self.publish_event(ServerPushEvent::StateChanged {
+                character_id: Some(character_id.to_string()),
+            });
+            res.map(|_| ())
         })
     }
 }
