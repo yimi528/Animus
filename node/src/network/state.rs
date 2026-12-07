@@ -957,6 +957,29 @@ impl ClientRpcHandler for ApiState {
             };
 
             let out = match action {
+                "accept_mobile_chat" => {
+                    #[derive(Deserialize)]
+                    struct Submission {
+                        character_id: String,
+                        request_id: Uuid,
+                        content: String,
+                    }
+                    let submission: Submission = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                    let (tx, mut rx) = mpsc::channel(1);
+                    let host = self.clone();
+                    tokio::spawn(async move {
+                        host.handle_chat_stream(&submission.character_id, &submission.content,
+                            Some(submission.request_id), tx).await
+                    });
+                    // Only wait for the durable input receipt. Dropping this receiver
+                    // detaches delivery; the host still runs and records the turn.
+                    match rx.recv().await {
+                        Some(RuntimeStreamEvent::TurnStarted { experience_id, .. })
+                        | Some(RuntimeStreamEvent::InputAlreadyRecorded { experience_id }) =>
+                            serde_json::json!({ "experience_id": experience_id }),
+                        _ => return Err("host did not acknowledge this input".into()),
+                    }
+                }
                 "get_node_info" => {
                     let cfg = self.config_snapshot();
                     let endpoint_id = self
@@ -970,6 +993,7 @@ impl ClientRpcHandler for ApiState {
                         "endpoint_id": endpoint_id,
                         "default_model": cfg.llm.default_model,
                         "peer_count": peers.len(),
+                        "recoverable_chat": true,
                     })
                 }
                 "list_characters" => {
@@ -1156,7 +1180,10 @@ impl ClientRpcHandler for ApiState {
                         .map_err(|e| e.to_string())?;
                     let core = CoreState::fold(id, &events);
                     let device_id = self.config_snapshot().device_id;
-                    let exp_id = core.resolve_active_experience_for_device(&device_id);
+                    let exp_id = match payload.get("experience_id").and_then(|v| v.as_str()) {
+                        Some(raw) => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
+                        None => core.resolve_active_experience_for_device(&device_id),
+                    };
                     let mut messages = Vec::new();
                     if let Some(eid) = exp_id {
                         let stream = self
@@ -1274,6 +1301,7 @@ impl ClientRpcHandler for ApiState {
         &'a self,
         character_id: &'a str,
         content: &'a str,
+        request_id: Option<Uuid>,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
@@ -1293,13 +1321,16 @@ impl ClientRpcHandler for ApiState {
 
             let mut rt = rt_arc.lock().await;
             let _ = rt.refresh_from_ledger().await;
-            let res = rt.handle_user_input_stream(content, tee_tx).await;
+            let res = match request_id {
+                Some(id) => rt.handle_mobile_input(content.to_owned(), tee_tx, id).await,
+                None => rt.handle_user_input_stream(content, tee_tx).await.map(|_| ()),
+            };
             drop(rt);
             let _ = forward_task.await;
             self.publish_event(ServerPushEvent::StateChanged {
                 character_id: Some(character_id.to_string()),
             });
-            res.map(|_| ())
+            res
         })
     }
 }

@@ -33,6 +33,9 @@ pub struct TurnOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeStreamEvent {
+    InputAlreadyRecorded {
+        experience_id: Uuid,
+    },
     TurnStarted {
         character_id: String,
         experience_id: Uuid,
@@ -402,7 +405,7 @@ impl CharacterRuntime {
         &mut self,
         text: impl Into<String>,
     ) -> Result<TurnOutcome, String> {
-        self.handle_user_input_inner(text.into(), None).await
+        self.handle_user_input_inner(text.into(), None, None).await
     }
 
     /// Processes a user message while streaming field-tagged events to `event_tx`.
@@ -411,14 +414,25 @@ impl CharacterRuntime {
         text: impl Into<String>,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> Result<TurnOutcome, String> {
-        self.handle_user_input_inner(text.into(), Some(event_tx))
+        self.handle_user_input_inner(text.into(), Some(event_tx), None)
             .await
+    }
+
+    pub async fn handle_mobile_input(
+        &mut self,
+        text: String,
+        tx: mpsc::Sender<RuntimeStreamEvent>,
+        request_id: Uuid,
+    ) -> Result<(), String> {
+        self.handle_user_input_inner(text, Some(tx), Some(request_id))
+            .await.map(|_| ())
     }
 
     async fn handle_user_input_inner(
         &mut self,
         text: String,
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+        request_id: Option<Uuid>,
     ) -> Result<TurnOutcome, String> {
         let mut initial_batch = Vec::new();
         let exp_id = match self.state.resolve_active_experience_for_device(&self.device_id) {
@@ -433,12 +447,28 @@ impl CharacterRuntime {
             }
         };
 
-        initial_batch.push(self.make_envelope(EventPayload::InputRecorded {
+        let mut input = self.make_envelope(EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
             content: text,
-        })?);
-        self.commit_events(initial_batch).await?;
+        })?;
+        if let Some(id) = request_id {
+            input.event_id = id;
+        }
+        initial_batch.push(input);
+        if request_id.is_some() {
+            let existing = self.store.accept_chat_input(initial_batch.clone())
+                .await.map_err(|e| e.to_string())?;
+            if let Some(experience_id) = existing {
+                if let Some(tx) = &event_tx {
+                    let _ = tx.send(RuntimeStreamEvent::InputAlreadyRecorded { experience_id }).await;
+                }
+                return Ok(TurnOutcome { experience_id, steps_executed: 0, final_message: None });
+            }
+            self.apply_committed(&initial_batch);
+        } else {
+            self.commit_events(initial_batch).await?;
+        }
 
         if let Some(tx) = &event_tx {
             let _ = tx
@@ -695,22 +725,24 @@ impl CharacterRuntime {
     /// Single atomic gateway: persists to SQLite first, then advances in-memory
     /// `CoreState` and `LocalContext` only after commit succeeds.
     async fn commit_events(&mut self, events: Vec<EventEnvelope>) -> Result<(), String> {
-        let has_priority = events
-            .iter()
-            .any(|e| e.payload.sync_channel() == crate::core::SyncChannel::Priority);
         self.store
             .append_local_batch(events.clone())
             .await
             .map_err(|e| format!("failed to persist event batch: {e}"))?;
 
-        for event in &events {
+        self.apply_committed(&events);
+        Ok(())
+    }
+
+    fn apply_committed(&mut self, events: &[EventEnvelope]) {
+        let has_priority = events.iter().any(|e| e.payload.sync_channel() == crate::core::SyncChannel::Priority);
+        for event in events {
             self.state.apply_in_place(event);
             self.context.append_event(event);
         }
         if has_priority && let Some(notifier) = &self.priority_notifier {
             notifier();
         }
-        Ok(())
     }
 
     fn make_envelope(&self, payload: EventPayload) -> Result<EventEnvelope, String> {

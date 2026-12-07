@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
@@ -31,6 +33,7 @@ data class AnimusUiState(
     val messages: List<ChatMessage> = emptyList(),
     val isStreaming: Boolean = false,
     val memory: MemorySnapshot = MemorySnapshot(),
+    val pendingRetry: Boolean = false,
     val statusBanner: String? = null,
     val errorBanner: String? = null,
     val showPairingSheet: Boolean = false,
@@ -45,6 +48,11 @@ data class AnimusUiState(
 
 class AnimusViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = NodePrefs(application)
+    private val activeSends = mutableSetOf<Pair<String, String>>()
+    private val legacyHosts = mutableSetOf<String>()
+    private fun showing(host: PairedHost, id: String) =
+        _ui.value.activeHost?.endpointId == host.endpointId && _ui.value.route == ScreenRoute.Chat(id)
+
     private val keyFile = File(application.filesDir, "device.key")
 
     private val _ui = MutableStateFlow(
@@ -56,22 +64,26 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     val ui: StateFlow<AnimusUiState> = _ui.asStateFlow()
 
     init {
+        for (id in prefs.pendingDestinations().keys) {
+            if (!prefs.accepted(id)) ChatDeliveryWorker.schedule(application, id)
+        }
         startEmbeddedNode()
     }
 
     private fun startEmbeddedNode() {
         val relay = _ui.value.activeHost?.relayUrl.orEmpty()
         viewModelScope.launch {
-            IrohBridge.start(keyFile.absolutePath, relay)
-                .onSuccess { epId ->
+            try {
+                IrohBridge.withEndpoint(keyFile.absolutePath, relay) { epId ->
                     _ui.update { it.copy(localEndpointId = epId, irohReady = true) }
-                    if (_ui.value.activeHost != null) {
-                        refreshHostAndCharacters()
-                    }
+                    if (_ui.value.activeHost != null) refreshHostAndCharacters()
+                    awaitCancellation()
                 }
-                .onFailure { err ->
-                    _ui.update { it.copy(errorBanner = "Iroh start failed: ${err.message}") }
-                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Exception) {
+                _ui.update { it.copy(errorBanner = "Iroh start failed: ${err.message}") }
+            }
         }
     }
 
@@ -151,6 +163,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             _ui.update { it.copy(loading = true, errorBanner = null) }
             val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info", directAddr = host.directAddr)
             infoRes.onSuccess { info ->
+                if (info.optBoolean("recoverable_chat")) legacyHosts.remove(host.endpointId)
+                else legacyHosts.add(host.endpointId)
                 _ui.update {
                     it.copy(
                         hostOnline = true,
@@ -198,11 +212,39 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         _ui.update {
             it.copy(
                 route = ScreenRoute.Chat(characterId),
+                pendingRetry = false,
+                isStreaming = false,
                 messages = emptyList(),
                 errorBanner = null,
             )
         }
-        loadActiveStream(characterId)
+        resumeChat()
+    }
+
+    fun resumeChat() {
+        val state = _ui.value
+        val id = (state.route as? ScreenRoute.Chat)?.characterId ?: return
+        val host = state.activeHost ?: return
+        if ((host.endpointId to id) in activeSends) {
+            _ui.update { it.copy(isStreaming = true) }
+            return
+        }
+        val pending = prefs.pendingChat(host.endpointId, id)
+        if (pending == null) {
+            loadActiveStream(id)
+        } else {
+            deliver(host, id, pending, true)
+        }
+    }
+
+    fun forgetPending() {
+        val state = _ui.value
+        val id = (state.route as? ScreenRoute.Chat)?.characterId ?: return
+        val host = state.activeHost ?: return
+        if ((host.endpointId to id) in activeSends) return
+        prefs.pendingChat(host.endpointId, id)?.let { prefs.clearPending(host.endpointId, id, it.id) }
+        _ui.update { it.copy(pendingRetry = false) }
+        loadActiveStream(id)
     }
 
     fun openCharacterSettings(characterId: String) {
@@ -220,14 +262,14 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun loadActiveStream(characterId: String) {
+    fun loadActiveStream(characterId: String, experienceId: String? = null, recoveredId: String? = null) {
         val host = _ui.value.activeHost ?: return
         viewModelScope.launch {
             _ui.update { it.copy(loading = true) }
             IrohBridge.clientCall(
                 host.endpointId,
                 "get_active_stream",
-                JSONObject().put("character_id", characterId),
+                JSONObject().put("character_id", characterId).put("experience_id", experienceId),
                 directAddr = host.directAddr,
             ).onSuccess { data ->
                 val arr = data.optJSONArray("messages")
@@ -246,29 +288,48 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
-                _ui.update { it.copy(messages = list, loading = false) }
+                if (recoveredId != null) prefs.clearPending(host.endpointId, characterId, recoveredId)
+                if (showing(host, characterId) && (host.endpointId to characterId) !in activeSends)
+                    _ui.update { it.copy(messages = list, loading = false, pendingRetry = false) }
             }.onFailure { err ->
-                _ui.update { it.copy(loading = false, errorBanner = err.message) }
+                if (showing(host, characterId)) _ui.update { it.copy(loading = false, errorBanner = err.message, pendingRetry = recoveredId != null) }
             }
         }
     }
 
-    fun sendMessage(characterId: String, rawText: String) {
+    fun sendMessage(characterId: String, rawText: String): Boolean {
         val text = rawText.trim()
-        if (text.isEmpty() || _ui.value.isStreaming) return
-        val host = _ui.value.activeHost ?: run {
-            _ui.update { it.copy(errorBanner = "No host node connected") }
-            return
+        val host = _ui.value.activeHost ?: return false
+        if (text.isEmpty() || (host.endpointId to characterId) in activeSends) return false
+        if (prefs.pendingChat(host.endpointId, characterId) != null) {
+            _ui.update { it.copy(pendingRetry = true) }
+            return false
         }
+        val pending = PendingChat(UUID.randomUUID().toString(), text)
+        val durable = host.endpointId !in legacyHosts
+        if (durable && !prefs.savePending(host.endpointId, characterId, pending)) {
+            _ui.update { it.copy(errorBanner = "Could not save outgoing message") }
+            return false
+        }
+        if (durable) ChatDeliveryWorker.schedule(getApplication(), pending.id)
+        deliver(host, characterId, pending, durable)
+        return true
+    }
 
-        val userMsgId = UUID.randomUUID().toString()
-        val assistantMsgId = UUID.randomUUID().toString()
+    private fun deliver(host: PairedHost, characterId: String, pending: PendingChat, durable: Boolean) {
+        val scope = host.endpointId to characterId
+        if (!activeSends.add(scope)) return
+        val userMsgId = pending.id
+        val text = pending.text
+        val assistantMsgId = "reply-$userMsgId"
         val now = System.currentTimeMillis()
         _ui.update {
             it.copy(
                 isStreaming = true,
+                statusBanner = if (durable && !prefs.accepted(userMsgId)) "Saved on phone · sending to host" else null,
                 errorBanner = null,
-                messages = it.messages +
+                pendingRetry = false,
+                messages = it.messages.filterNot { m -> m.id == userMsgId || m.id == assistantMsgId } +
                     ChatMessage(id = userMsgId, role = "user", content = text, occurredAt = now) +
                     ChatMessage(
                         id = assistantMsgId,
@@ -282,8 +343,24 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         viewModelScope.launch {
-            val result = IrohBridge.chatStream(host.endpointId, characterId, text, directAddr = host.directAddr) { ev ->
+            var completed = false
+            var accepted = false
+            var failed = false
+            var replay: String? = null
+            val result = IrohBridge.chatStream(host.endpointId, characterId, text,
+                directAddr = host.directAddr, requestId = if (durable) pending.id else "") { ev ->
                 when (ev.optString("type")) {
+                    "input_already_recorded" -> replay = ev.getString("experience_id")
+                    "turn_started" -> {
+                        accepted = true
+                        if (durable) prefs.markAccepted(pending.id)
+                    }
+                    "turn_completed" -> completed = true
+                    "error" -> failed = true
+                }
+                if (!showing(host, characterId)) return@chatStream
+                when (ev.optString("type")) {
+                    "turn_started" -> _ui.update { it.copy(statusBanner = "Received by host") }
                     "delta" -> {
                         val field = ev.optString("field")
                         val delta = ev.optString("delta")
@@ -333,18 +410,24 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
-            result.onFailure { err ->
-                _ui.update { state ->
-                    state.copy(
-                        isStreaming = false,
-                        errorBanner = err.message,
-                        messages = state.messages.map {
-                            if (it.id == assistantMsgId) it.copy(isStreaming = false) else it
-                        },
-                    )
-                }
+            activeSends.remove(scope)
+            if (durable && (completed || (accepted && failed))) {
+                prefs.clearPending(host.endpointId, characterId, pending.id)
             }
-            _ui.update { it.copy(isStreaming = false) }
+            if (!showing(host, characterId)) return@launch
+            val retry = durable && !completed && !(accepted && failed)
+            _ui.update { state -> state.copy(
+                isStreaming = false, pendingRetry = retry,
+                errorBanner = result.exceptionOrNull()?.message ?: state.errorBanner,
+                messages = state.messages.map {
+                    if (it.id == assistantMsgId) it.copy(isStreaming = false) else it
+                },
+            ) }
+            if (replay != null) {
+                loadActiveStream(characterId, replay, pending.id)
+            } else if (completed && _ui.value.messages.none { it.id == assistantMsgId }) {
+                loadActiveStream(characterId)
+            }
         }
     }
 
@@ -504,8 +587,4 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    override fun onCleared() {
-        super.onCleared()
-        IrohBridge.nativeShutdown()
-    }
 }

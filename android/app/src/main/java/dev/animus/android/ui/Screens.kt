@@ -389,6 +389,12 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                 }
             }
 
+            if (state.pendingRetry) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { vm.resumeChat() }) { Text("Retry sync") }
+                    TextButton(onClick = { vm.forgetPending() }) { Text("Stop retrying") }
+                }
+            }
             HorizontalDivider(color = AnimusPalette.Border, thickness = 1.dp)
             Row(
                 modifier = Modifier
@@ -417,24 +423,23 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                 IconButton(
                     onClick = {
                         val toSend = input.trim()
-                        if (toSend.isNotEmpty()) {
+                        if (toSend.isNotEmpty() && vm.sendMessage(characterId, toSend)) {
                             input = ""
-                            vm.sendMessage(characterId, toSend)
                         }
                     },
-                    enabled = !state.isStreaming && input.isNotBlank(),
+                    enabled = !state.isStreaming && !state.pendingRetry && input.isNotBlank(),
                     modifier = Modifier
                         .size(46.dp)
                         .clip(CircleShape)
                         .background(
-                            if (!state.isStreaming && input.isNotBlank()) AnimusPalette.Accent
+                            if (!state.isStreaming && !state.pendingRetry && input.isNotBlank()) AnimusPalette.Accent
                             else AnimusPalette.SurfaceElevated
                         ),
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.Send,
                         contentDescription = "Send",
-                        tint = if (!state.isStreaming && input.isNotBlank()) AnimusPalette.Bg else AnimusPalette.TextSecondary,
+                        tint = if (!state.isStreaming && !state.pendingRetry && input.isNotBlank()) AnimusPalette.Bg else AnimusPalette.TextSecondary,
                     )
                 }
             }

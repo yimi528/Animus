@@ -295,6 +295,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
     direct_addr: JString,
     character_id: JString,
     content: JString,
+    request_id: JString,
     callback: JObject,
 ) -> jstring {
     let peer_id = match jstr_to_rust(&mut env, peer_id) {
@@ -311,6 +312,10 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
 
+    let request_id = match jstr_to_rust(&mut env, request_id) {
+        Ok(id) => id,
+        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
+    };
     let res = (|| -> Result<(), String> {
         let addr = parse_endpoint_addr(&peer_id, &direct_addr)?;
         let state = bridge()?;
@@ -320,11 +325,16 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
             .ok_or_else(|| "Iroh node is not started yet".to_string())?;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-        let req = json!({
+        let mut req = json!({
             "type": "client_chat_stream",
             "character_id": character_id,
             "content": content,
         });
+        if !request_id.is_empty() {
+            // Older hosts reject the versioned type instead of silently ignoring the ID.
+            req["type"] = json!("client_chat_stream_v2");
+            req["request_id"] = json!(request_id);
+        }
         let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
 
         let worker = state.rt.spawn(async move {

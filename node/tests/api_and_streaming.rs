@@ -522,3 +522,83 @@ async fn cached_runtime_eviction_and_background_bash_proactive_wakeup_stream() {
     worker.abort();
     server.abort();
 }
+
+#[tokio::test]
+async fn mobile_disconnect_and_retry_runs_one_turn_and_recovers_reply() {
+    use animus_node::network::p2p::ClientRpcHandler;
+    use animus_node::network::{ANIMUS_RPC_ALPN, P2pNode, PeerScope};
+    use iroh::{Endpoint, RelayMode, endpoint::presets};
+    use std::time::Duration;
+    use tokio::io::AsyncBufReadExt;
+
+    struct LongReply {
+        disconnected: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+
+    impl LlmProvider for LongReply {
+        fn complete<'a>(&'a self, _: ModelRequest<'a>) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            unreachable!("mobile chat requests streaming")
+        }
+
+        fn complete_stream<'a>(&'a self, _: ModelRequest<'a>, tx: mpsc::Sender<StreamDelta>)
+            -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.disconnected.notified().await;
+                // More than the combined forwarding buffers: a stranded receiver
+                // would prevent the engine from ever committing the final step.
+                for _ in 0..512 {
+                    tx.send(StreamDelta {
+                        field: StreamDeltaField::Message, item_id: None, call_id: None,
+                        delta: "x".into(),
+                    }).await.unwrap();
+                }
+                Ok(vec![ModelOutputItem::Message { text: "saved reply".into() }])
+            })
+        }
+    }
+
+    let dir = TempDir::new("mobile-recovery");
+    let paths = DataPaths::from_root(&dir.path);
+    let cfg = NodeConfig::default_for_root(dir.path.clone());
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    let model = Arc::new(LongReply { disconnected: tokio::sync::Notify::new(), calls: AtomicUsize::new(0) });
+    let state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), cfg)
+        .with_llm_override(model.clone());
+    state.save_character(&CharacterConfig::new("test", "Test", "Say hello", "mock")).unwrap();
+    let host = P2pNode::start("mac", &paths.device_key, state.peers.clone(), store, plugins, None, false).await.unwrap();
+    host.set_client_handler(Arc::new(state.clone()));
+    let phone = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+    state.peers.upsert_peer(&phone.id().to_string(), "phone", [PeerScope::Capabilities]).unwrap();
+    let id = Uuid::new_v4();
+    let payload = json!({"request_id": id, "character_id":"test", "content":"hello"});
+    let conn = phone.connect(host.endpoint_addr(), ANIMUS_RPC_ALPN).await.unwrap();
+    let (mut tx, rx) = conn.open_bi().await.unwrap();
+    let mut frame = payload.clone();
+    frame["type"] = json!("client_chat_stream_v2");
+    tx.write_all(frame.to_string().as_bytes()).await.unwrap();
+    tx.finish().unwrap();
+    let mut reader = tokio::io::BufReader::new(rx);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let receipt: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(receipt["type"], "turn_started");
+    conn.close(0u32.into(), b"app killed");
+    drop(reader);
+    model.disconnected.notify_one();
+
+    // An independent scheduled delivery can race the dying foreground stream.
+    let recovered = tokio::time::timeout(Duration::from_secs(10),
+        state.handle_call("accept_mobile_chat", &payload.to_string())).await.unwrap().unwrap();
+    let recovered: Value = serde_json::from_str(&recovered).unwrap();
+    assert_eq!(recovered["experience_id"], receipt["experience_id"]);
+    let history = json!({"character_id":"test", "experience_id":receipt["experience_id"]});
+    let history: Value = serde_json::from_str(&state.handle_call("get_active_stream", &history.to_string()).await.unwrap()).unwrap();
+    let messages = history["messages"].as_array().unwrap();
+    assert_eq!(messages.iter().filter(|item| item["role"] == "user").count(), 1);
+    assert_eq!(messages[0]["id"], id.to_string());
+    assert_eq!(messages.last().unwrap()["content"], "saved reply");
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+}

@@ -90,6 +90,42 @@ impl SqliteStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcomes = Self::insert_batch(&tx, events)?;
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
+    /// Claim a client-generated input ID in the same transaction as the input
+    /// and any new experience. A retry returns its original experience ID.
+    pub fn accept_chat_input(&mut self, events: &[EventEnvelope]) -> Result<Option<Uuid>, StorageError> {
+        for event in events {
+            event.validate()?;
+        }
+        let Some(input) = events.last() else {
+            return Err(StorageError::CorruptData("missing chat input".into()));
+        };
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior: Option<(String, String, String)> = tx.query_row(
+            "SELECT character_id, source_device_id, payload_json FROM events WHERE event_id = ?1",
+            [input.event_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).optional()?;
+        if let Some((character, device, payload)) = prior {
+            if let (
+                EventPayload::InputRecorded { experience_id, origin, content },
+                EventPayload::InputRecorded { origin: new_origin, content: new_text, .. }
+            ) = (serde_json::from_str(&payload)?, &input.payload)
+                && character == input.character_id && device == input.source_device_id
+                && &origin == new_origin && &content == new_text {
+                return Ok(Some(experience_id));
+            }
+            return Err(StorageError::CorruptData("chat request ID reused for a different input".into()));
+        }
+        Self::insert_batch(&tx, events)?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    fn insert_batch(tx: &rusqlite::Transaction<'_>, events: &[EventEnvelope]) -> Result<Vec<AppendOutcome>, StorageError> {
         let mut outcomes = Vec::with_capacity(events.len());
 
         for event in events {
@@ -123,7 +159,6 @@ impl SqliteStore {
             }
         }
 
-        tx.commit()?;
         Ok(outcomes)
     }
 
