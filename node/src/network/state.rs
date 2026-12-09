@@ -79,6 +79,7 @@ pub struct ApiState {
     pub llm_override: Option<Arc<dyn LlmProvider>>,
     /// Optional Bearer token required for local HTTP API requests (except `/health`).
     api_token: Option<String>,
+    personal_node: bool,
     /// Ephemeral per-rule wake scheduler & cooldown state (in-memory only).
     wake_state: Arc<Mutex<HashMap<Uuid, WakeEphemeralState>>>,
     /// Startup timestamp used to avoid retroactively firing stale `Once` timers.
@@ -92,6 +93,21 @@ impl ApiState {
         plugins: PluginRegistry,
         config: NodeConfig,
     ) -> Self {
+        Self::with_runtime_profile(paths, store, plugins, config, true)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn shared_user(paths: DataPaths, store: StoreHandle, config: NodeConfig) -> Self {
+        Self::with_runtime_profile(paths, store, PluginRegistry::new(), config, false)
+    }
+
+    fn with_runtime_profile(
+        paths: DataPaths,
+        store: StoreHandle,
+        plugins: PluginRegistry,
+        config: NodeConfig,
+        personal_node: bool,
+    ) -> Self {
         let peers = PeerStore::load_or_empty(paths.root().join("peers.json"))
             .expect("load or initialize peers.json");
         let guardrails = SecurityGuardrails::default_for_data_dir(
@@ -101,7 +117,9 @@ impl ApiState {
             config.bash.sandbox_enabled,
         );
         let plugin_manager = PluginManager::new(paths.root(), plugins.clone(), guardrails);
-        let _ = register_plugin_reload_tool(&plugins, plugin_manager.clone());
+        if personal_node {
+            let _ = register_plugin_reload_tool(&plugins, plugin_manager.clone());
+        }
         let config = Arc::new(RwLock::new(config));
         let coordinator = BackgroundCoordinator::new(paths.clone(), store.clone(), Arc::clone(&config));
         let (events_tx, _) = broadcast::channel(256);
@@ -123,6 +141,7 @@ impl ApiState {
             events_tx,
             llm_override: None,
             api_token: None,
+            personal_node,
             wake_state: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms,
         }
@@ -917,14 +936,16 @@ impl ApiState {
             self.p2p.clone(),
             self.coordinator.cloud_client(),
         )?;
-        let wake_coord = self.coordinator.clone();
-        register_wake_tools(
-            &plugins,
-            character_id,
-            &node_cfg.device_id,
-            self.store.clone(),
-            Some(Arc::new(move || wake_coord.notify_priority_change())),
-        )?;
+        if self.personal_node {
+            let wake_coord = self.coordinator.clone();
+            register_wake_tools(
+                &plugins,
+                character_id,
+                &node_cfg.device_id,
+                self.store.clone(),
+                Some(Arc::new(move || wake_coord.notify_priority_change())),
+            )?;
+        }
 
         let coordinator = self.coordinator.clone();
         let rt = CharacterRuntime::load(
