@@ -139,6 +139,16 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 
 > 工作电脑若不希望接触个人聊天记录，请勿在工作电脑上填写 `cloud.sync_url` 与 `cloud.sync_token`。
 
+### 多人共用一个云端同步地址
+
+在同一个 Worker 上为每人绑定独立的 D1 数据库，节点可以继续使用现有的 `cloud.sync_url` 和 `cloud.sync_token`。同步读写、按需读取经历和后台任务租约都使用该令牌对应的账本。
+
+1. 为每人生成独立的随机令牌（例如在本地运行 `openssl rand -hex 32`），通过私密渠道交给本人。对令牌的 UTF-8 文本计算 SHA-256，输入不包含换行。将小写十六进制摘要拼在 `USER_DB_` 后作为 D1 binding 名称。配置里只填摘要，令牌原文只交给需要同步的节点。
+2. 在 `cloud/wrangler.toml` 的 `[vars]` 中设置 `SYNC_MODE = "per_user"`。为每人添加一项 `[[d1_databases]]`，填入上一步的 binding、数据库名称和唯一的 `database_id`。对每个库应用 `cloud/migrations/` 后再发布。撤销令牌时移除对应 binding；轮换时把该库重新绑定到新令牌的摘要。
+3. 每人使用独立的本地节点数据目录（`ANIMUS_DATA_DIR`）。只在同一人的设备间共享令牌。在已有数据目录中更换为其他人的令牌，会把本地待上传事件带入对方账本并复用旧游标。
+
+已有单用户部署可继续使用 `DB` 和 `SYNC_TOKEN`。迁移到多人模式时，仅将原 D1 绑定给已确认的数据所有者，给其他人建空库。多人模式忽略旧的全局令牌。隔离范围限于云端同步接口；本地 SQLite、设备配对和 P2P 聊天仍沿用各自原有的访问规则。
+
 ---
 
 如果你关心底层事件模型、同步协议与整体设计原则，请参阅 [AGENTS.md](AGENTS.md) 与 `docs/superpowers/specs/` 目录下的设计文档。

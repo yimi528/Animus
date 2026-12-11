@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import worker, { type Env } from "../src/index.ts";
 import { handleSync } from "../src/ledger.ts";
 import type { EventEnvelope } from "../src/types.ts";
 
@@ -398,4 +400,60 @@ test("P1-4: unknown or client-forged event types are rejected", async () => {
   assert.equal(res.acked.length, 0);
   assert.deepEqual(res.rejected_event_ids, ["ev-forged-conflict", "ev-unknown-type"]);
   assert.equal(harness.listCloudEvents().length, 0);
+});
+
+function callWorker(env: Env, token: string, route: string, body?: unknown) {
+  return worker.fetch(new Request("https://sync.example/api/v1/" + route, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }), env);
+}
+
+test("per-user credentials isolate sync, stream reads and leases with identical resource IDs", async () => {
+  const env: Env = { SYNC_MODE: "per_user" };
+  const alice = "a".repeat(64);
+  const bob = "b".repeat(64);
+  for (const token of [alice, bob]) {
+    const digest = createHash("sha256").update(token).digest("hex");
+    env[`USER_DB_${digest}`] = new SqliteD1Harness().asD1();
+  }
+
+  for (const [token, content] of [[alice, "Alice's entry"], [bob, "Bob's entry"]]) {
+    const ev = {
+      event_id: "shared-id", character_id: "char", occurred_at: 1, source_device_id: "dev",
+      payload: { type: "input_recorded", experience_id: "exp", content },
+    };
+    const response = await callWorker(env, token, "sync", {
+      device_id: "dev", channel: "stream", since_cloud_seq: 0, pending_events: [ev],
+    });
+    assert.equal(response.status, 200);
+    const sync = await response.json();
+    assert.deepEqual(sync.remote_events.map(row => row.event), [ev]);
+  }
+
+  for (const [token, owner] of [[alice, "Alice"], [bob, "Bob"]]) {
+    const response = await callWorker(env, token, "characters/char/experiences/exp/stream");
+    const stream = await response.json();
+    assert.deepEqual(stream.events.map(row => row.event.payload.content), [owner + "'s entry"]);
+
+    const lease = await callWorker(env, token, "leases/acquire", {
+      device_id: owner, lease_key: "dream", ttl_ms: 60000,
+    });
+    assert.equal((await lease.json()).acquired, true);
+  }
+});
+
+test("per-user mode never falls back to the shared ledger", async () => {
+  const token = "c".repeat(64);
+  const env: Env = { DB: new SqliteD1Harness().asD1(), SYNC_TOKEN: token };
+  const route = "characters/char/experiences/exp/stream";
+  assert.equal((await callWorker(env, token, route)).status, 200);
+  assert.equal((await callWorker(env, "wrong", route)).status, 401);
+  env.SYNC_MODE = "per_user";
+  for (const denied of [token, "", "malformed"]) {
+    assert.equal((await callWorker(env, denied, route)).status, 401);
+  }
+  env.SYNC_MODE = "unknown";
+  assert.equal((await callWorker(env, token, route)).status, 503);
 });
