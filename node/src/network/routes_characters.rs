@@ -20,6 +20,17 @@ use crate::runtime::{CharacterConfig, DreamingEngine, RuntimeStreamEvent};
 
 use super::state::ApiState;
 
+/// Character operations available to authenticated shared-workstation sessions.
+#[cfg(unix)]
+pub(super) fn shared_router() -> Router<ApiState> {
+    Router::new()
+        .route("/api/v1/characters", get(list_characters))
+        .route("/api/v1/characters/{id}/memory", get(get_memory))
+        .route("/api/v1/characters/{id}/memory/{layer}", put(put_memory_layer))
+        .route("/api/v1/characters/{id}/active-stream", get(get_active_stream))
+        .route("/api/v1/characters/{id}/messages", post(send_message))
+}
+
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route(
