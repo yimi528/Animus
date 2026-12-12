@@ -89,6 +89,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   projects,
   onPickFiles,
   onAddAttachedFiles,
+  capture,
   onRemoveAttachedFile,
   skills,
   onSaveCharacter,
@@ -736,7 +737,8 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               border: `1px solid ${ACID.borderStrong}`,
             }}
           >
-            {attachedFiles.length > 0 && (
+            {capture}
+          {attachedFiles.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {attachedFiles.map((filePath) => (
                   <span
