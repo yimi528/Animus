@@ -72,6 +72,7 @@ pub trait RemoteToolRouter: Send + Sync {
 /// and cleans up all capabilities owned by that plugin.
 #[derive(Clone, Default)]
 pub struct PluginRegistry {
+    approvals: Arc<std::sync::OnceLock<super::approvals::ApprovalCenter>>,
     inner: Arc<RwLock<BTreeMap<(String, Option<String>), RegisteredCapability>>>,
     remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
 }
@@ -79,6 +80,14 @@ pub struct PluginRegistry {
 impl PluginRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn enable_approvals(&self, store: crate::storage::StoreHandle, config: Arc<RwLock<super::NodeConfig>>) {
+        self.approvals.get_or_init(|| super::approvals::ApprovalCenter::new(store, config));
+    }
+
+    pub fn approvals(&self) -> Result<&super::approvals::ApprovalCenter, &'static str> {
+        self.approvals.get().ok_or("Approvals not enabled")
     }
 
     pub fn set_remote_router(&self, router: Arc<dyn RemoteToolRouter>) {
@@ -302,8 +311,22 @@ impl PluginRegistry {
     pub async fn invoke(
         &self,
         tool_name: &str,
-        mut args: Value,
+        args: Value,
         cid_from_runtime: Option<String>,
+    ) -> Result<Value, String> {
+        self.invoke_inner(tool_name, args, cid_from_runtime, None).await
+    }
+
+    pub(crate) async fn invoke_from_peer(
+        &self, tool: &str, args: Value, character: Option<String>,
+        peer: &str, peers: &crate::network::PeerStore,
+    ) -> Result<Value, String> {
+        self.invoke_inner(tool, args, character, Some((peer, peers))).await
+    }
+
+    async fn invoke_inner(
+        &self, tool_name: &str, mut args: Value, cid_from_runtime: Option<String>,
+        peer: Option<(&str, &crate::network::PeerStore)>,
     ) -> Result<Value, String> {
         let target_device = args
             .as_object_mut()
@@ -364,9 +387,24 @@ impl PluginRegistry {
                 .map(|entry| Arc::clone(&entry.capability))
                 .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))?
         };
-        capability
-            .invoke_with_scope(args, cid_from_runtime.as_deref())
-            .await
+        let ticket = if let Some(center) = self.approvals.get() {
+            center.authorize(tool_name, &args, cid_from_runtime.as_deref(), peer.map(|x| x.0)).await?
+        } else { None };
+
+        if let Some((sender, peers)) = peer {
+            use crate::network::{AuthResult, PeerScope};
+            if peers.check_auth(sender, PeerScope::RpcTool) != AuthResult::Allowed
+                || (super::approvals::mutating(tool_name)
+                    && peers.check_auth(sender, PeerScope::RpcShell) != AuthResult::Allowed)
+            {
+                return Err("Peer permission revoked".into());
+            }
+        }
+        let result = capability.invoke_with_scope(args, cid_from_runtime.as_deref()).await;
+        if let Some((center, request)) = ticket {
+            center.finished(&request, result.is_ok()).await;
+        }
+        result
     }
 }
 

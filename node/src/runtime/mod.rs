@@ -2,6 +2,7 @@
 //! capability registry, restricted QuickJS sandbox, stateless Responses API
 //! client, and event-centric character execution loop.
 
+pub mod approvals;
 pub mod character;
 pub mod compact;
 pub mod config;

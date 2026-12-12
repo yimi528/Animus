@@ -52,6 +52,7 @@ impl RpcRequest {
             RpcRequest::GetCapabilities => PeerScope::Capabilities,
             RpcRequest::ClientChatStream { .. } => PeerScope::ClientChat,
             RpcRequest::ClientCall { action, .. } => match action.as_str() {
+                "list_approvals" | "decide_approval" => PeerScope::ApproveOperations,
                 "get_node_info" => PeerScope::Capabilities,
                 "list_characters" | "get_active_stream" | "accept_mobile_chat" => {
                     PeerScope::ClientChat

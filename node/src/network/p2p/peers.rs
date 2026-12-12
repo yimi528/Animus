@@ -17,6 +17,7 @@ pub enum PeerScope {
     Capabilities,
     ClientChat,
     ClientAdmin,
+    ApproveOperations,
     ExperiencePull,
     Notify,
     RpcTool,

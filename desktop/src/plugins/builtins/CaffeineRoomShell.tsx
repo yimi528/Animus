@@ -26,6 +26,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onChangeSections,
   nodeOnline,
   nodeConfig,
+  approvals,
   identity,
   peers,
   syncStatus,
@@ -353,6 +354,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
           </button>
         </div>
 
+        {approvals}
         {/* Character list box */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden" style={boxStyle}>
           {creating && (

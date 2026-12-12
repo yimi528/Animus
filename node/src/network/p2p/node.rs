@@ -632,7 +632,7 @@ async fn dispatch_request(
                 };
             }
 
-            if matches!(tool_name.as_str(), "bash" | "write" | "edit" | "task_kill")
+            if matches!(tool_name.as_str(), "bash" | "write" | "edit" | "task_kill" | "task.kill")
                 && peers.check_auth(remote_peer_id, PeerScope::RpcShell) != AuthResult::Allowed
             {
                 return RpcResponse::Error {
@@ -657,7 +657,7 @@ async fn dispatch_request(
                         };
                     }
 
-                    match plugins.invoke(&tool_name, args, character_id).await {
+                    match plugins.invoke_from_peer(&tool_name, args, character_id, remote_peer_id, peers).await {
                         Ok(val) => RpcResponse::ToolOutput {
                             output_json: val.to_string(),
                         },
@@ -677,6 +677,21 @@ async fn dispatch_request(
             action,
             payload_json,
         } => {
+            if matches!(action.as_str(), "list_approvals" | "decide_approval") {
+                let result = plugins.approvals().and_then(|center| {
+                    if action == "list_approvals" {
+                        Ok(serde_json::json!({ "requests": center.pending() }))
+                    } else {
+                        let choice = serde_json::from_str(&payload_json).map_err(|_| "invalid decision")?;
+                        center.decide(choice, remote_peer_id)?;
+                        Ok(serde_json::json!({ "ok": true }))
+                    }
+                });
+                return match result {
+                    Ok(body) => RpcResponse::ClientJson { body_json: body.to_string() },
+                    Err(e) => RpcResponse::Error { code: "approval".into(), message: e.into() },
+                };
+            }
             let Some(handler) = client_handler else {
                 return RpcResponse::Error {
                     code: "unavailable".to_string(),

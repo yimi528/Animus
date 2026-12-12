@@ -218,6 +218,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopeLabels: {
       capabilities: "查看设备能力",
       client_chat: "发消息与看聊天",
+      approve_operations: "查看并审批敏感操作",
       client_admin: "管理角色与记忆",
       experience_pull: "拉取近期经历",
       notify: "接收状态通知",
@@ -344,6 +345,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopeLabels: {
       capabilities: "デバイス能力の参照",
       client_chat: "チャット送受信",
+      approve_operations: "操作の確認と承認",
       client_admin: "キャラ・記憶の管理",
       experience_pull: "最近の履歴を取得",
       notify: "通知の受信",
@@ -470,6 +472,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopeLabels: {
       capabilities: "Inspect device capabilities",
       client_chat: "Chat & read stream",
+      approve_operations: "Review and approve operations",
       client_admin: "Manage characters & memory",
       experience_pull: "Pull recent history",
       notify: "Receive notifications",

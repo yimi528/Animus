@@ -44,6 +44,13 @@ enum DbCommand {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
     },
+    LogApproval {
+        entry: serde_json::Value,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    RecentApprovals {
+        reply: oneshot::Sender<Result<Vec<serde_json::Value>, StorageError>>,
+    },
     ListPendingExperiences {
         reply: oneshot::Sender<Result<Vec<PendingExperienceSummary>, StorageError>>,
     },
@@ -110,6 +117,12 @@ impl StoreHandle {
                             reply,
                         } => {
                             let _ = reply.send(store.list_pending(channel, limit));
+                        }
+                        DbCommand::LogApproval { entry, reply } => {
+                            let _ = reply.send(store.log_approval(entry));
+                        }
+                        DbCommand::RecentApprovals { reply } => {
+                            let _ = reply.send(store.recent_approvals());
                         }
                         DbCommand::ListPendingExperiences { reply } => {
                             let _ = reply.send(store.list_pending_experiences());
@@ -209,6 +222,16 @@ impl StoreHandle {
             rx,
         )
         .await
+    }
+
+    pub(crate) async fn log_approval(&self, entry: serde_json::Value) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::LogApproval { entry, reply }, rx).await
+    }
+
+    pub async fn recent_approvals(&self) -> Result<Vec<serde_json::Value>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::RecentApprovals { reply }, rx).await
     }
 
     pub async fn list_pending_experiences(

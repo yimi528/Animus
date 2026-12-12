@@ -121,6 +121,9 @@ impl ApiState {
             let _ = register_plugin_reload_tool(&plugins, plugin_manager.clone());
         }
         let config = Arc::new(RwLock::new(config));
+        if personal_node {
+            plugins.enable_approvals(store.clone(), config.clone());
+        }
         let coordinator = BackgroundCoordinator::new(paths.clone(), store.clone(), Arc::clone(&config));
         let (events_tx, _) = broadcast::channel(256);
         let started_at_ms = SystemTime::now()

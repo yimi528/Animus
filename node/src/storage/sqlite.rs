@@ -374,6 +374,21 @@ impl SqliteStore {
         Ok(out)
     }
 
+    pub(super) fn log_approval(&self, entry: serde_json::Value) -> Result<(), StorageError> {
+        self.conn.execute("INSERT INTO approval_log(entry) VALUES (?1)", [entry.to_string()])?;
+        Ok(())
+    }
+
+    pub(super) fn recent_approvals(&self) -> Result<Vec<serde_json::Value>, StorageError> {
+        let mut stmt = self.conn.prepare("SELECT entry FROM approval_log ORDER BY seq DESC LIMIT 100")?;
+        let mut rows = stmt.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(result)
+    }
+
     fn lookup_experience_title(
         &self,
         character_id: &str,

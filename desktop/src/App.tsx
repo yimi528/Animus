@@ -17,6 +17,7 @@ import {
 } from "@animus/client";
 import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
+import { Approvals } from "./components/Approvals";
 import { BackupModal } from "./components/BackupModal";
 import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
@@ -462,6 +463,7 @@ export const App: React.FC = () => {
     onChangeSections: handleChangeSections,
     nodeOnline,
     nodeConfig,
+    approvals: <Approvals client={client} locale={appearance.locale} online={nodeOnline} />,
     identity,
     peers,
     syncStatus,
@@ -549,6 +551,7 @@ export const App: React.FC = () => {
             selectedId={selectedCharId}
             onSelect={setSelectedCharId}
             onCreateCharacter={handleCreateCharacter}
+            approvals={shellProps.approvals}
             identity={identity}
             syncStatus={syncStatus}
             nodeOnline={nodeOnline}

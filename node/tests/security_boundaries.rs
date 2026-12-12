@@ -493,3 +493,58 @@ async fn bash_llm_guard_enforces_clean_context_approve_tool_and_fail_closed() {
     assert!(!*mock_llm.saw_poison.lock().unwrap());
     assert!(*mock_llm.saw_approve_tool_schema.lock().unwrap());
 }
+
+#[tokio::test]
+async fn approval_binds_to_character_and_exact_arguments_and_survives_as_audit_only() {
+    use animus_node::runtime::approvals::{Choice, Decision};
+    let tmp = TempDir::new("approval");
+    let paths = DataPaths::from_root(&tmp.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    let mut config = NodeConfig::default_for_root(tmp.path.clone());
+    config.bash.review_all_mutations = true;
+    register_coding_tools_with_guardrails(
+        &plugins, tmp.path.clone(), paths.blobs_dir.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(paths.root()), &[], None, true), None,
+    ).unwrap();
+    let state = ApiState::new(paths.clone(), store, plugins.clone(), config);
+    let gate = plugins.approvals().unwrap();
+    let request = |name: &str, text: &str| {
+        let args = json!({"path":"approved.txt","content":text});
+        let registry = plugins.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { registry.invoke("write", args, Some(name)).await })
+    };
+    let pending_id = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(row) = gate.pending().first() { return row.id; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap()
+    };
+    let task = request("one", "private text");
+    let id = pending_id().await;
+    let path = tmp.path.join("approved.txt");
+    assert!(!path.exists());
+    gate.decide(Decision { id, choice: Choice::FiveMinutes }, "desktop").unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "private text");
+    tokio::time::timeout(std::time::Duration::from_secs(2), request("one", "private text"))
+        .await.unwrap().unwrap().unwrap();
+    for (actor, text) in [("two", "private text"), ("one", "changed")] {
+        let task = request(actor, text);
+        gate.decide(Decision { id: pending_id().await, choice: Choice::Deny }, "desktop").unwrap();
+        assert!(task.await.unwrap().is_err());
+    }
+    gate.clear_grants();
+    let cancelled = request("one", "private text");
+    let id = pending_id().await;
+    cancelled.abort();
+    let _ = cancelled.await;
+    assert!(gate.decide(Decision { id, choice: Choice::Once }, "desktop").is_err());
+    let log = state.store.recent_approvals().await.unwrap();
+    assert!(log.iter().any(|x| x["action"] == "temporary"));
+    assert!(!serde_json::to_string(&log).unwrap().contains("private text"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "private text");
+}

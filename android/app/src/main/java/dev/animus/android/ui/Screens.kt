@@ -150,6 +150,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                     }
                 },
                 actions = {
+                    state.activeHost?.let { ApprovalButton(it) }
                     IconButton(onClick = { vm.refreshHostAndCharacters() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = AnimusPalette.TextSecondary)
                     }
@@ -367,6 +368,7 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                     }
                 },
                 actions = {
+                    state.activeHost?.let { ApprovalButton(it) }
                     IconButton(onClick = { vm.openCharacterSettings(characterId) }) {
                         Icon(Icons.Default.Settings, contentDescription = "Settings", tint = AnimusPalette.TextPrimary)
                     }

@@ -65,6 +65,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onChangeSections,
   nodeOnline,
   nodeConfig,
+  approvals,
   identity,
   peers,
   syncStatus,
@@ -318,6 +319,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
           </span>
         </div>
 
+        {approvals}
         {/* Acid signature quiet create toggle */}
         <div className="px-3.5 pt-1 pb-3">
           <button

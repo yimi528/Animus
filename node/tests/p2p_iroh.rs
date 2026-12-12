@@ -851,6 +851,38 @@ async fn p2p_client_rpc_lists_characters_updates_soul_and_enforces_pairing() {
     assert_eq!(mem_val["soul"]["content"], "Mobile peer touched my soul.");
     assert_eq!(mem_val["soul"]["revision"], 1);
 
+    let list = RpcRequest::ClientCall {
+        action: "list_approvals".into(), payload_json: "{}".into(),
+    };
+    let denied = node_phone.call_peer(node_host.endpoint_addr(), list.clone()).await.unwrap();
+    assert!(matches!(denied, RpcResponse::Error { code, .. } if code == "forbidden"));
+
+    peers_host.upsert_peer(node_phone.endpoint_id(), "phone", [PeerScope::ApproveOperations]).unwrap();
+    api_host.config.write().unwrap().bash.review_all_mutations = true;
+    let registry = api_host.plugins.clone();
+    let waiting = tokio::spawn(async move {
+        registry.approvals().unwrap().authorize(
+            "write", &json!({"path":"sample.txt","content":"hello"}), Some("endra"), None,
+        ).await.is_ok()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while api_host.plugins.approvals().unwrap().pending().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let RpcResponse::ClientJson { body_json } = node_phone.call_peer(node_host.endpoint_addr(), list).await.unwrap()
+        else { panic!("expected approval list") };
+    let data: Value = serde_json::from_str(&body_json).unwrap();
+    let decide = RpcRequest::ClientCall {
+        action: "decide_approval".into(),
+        payload_json: json!({"id": data["requests"][0]["id"],"choice":"once"}).to_string(),
+    };
+    assert!(matches!(node_phone.call_peer(node_host.endpoint_addr(), decide.clone()).await.unwrap(),
+        RpcResponse::ClientJson { .. }));
+    assert!(waiting.await.unwrap());
+    assert!(matches!(node_phone.call_peer(node_host.endpoint_addr(), decide).await.unwrap(),
+        RpcResponse::Error { .. }));
+
     node_phone.shutdown().await;
     node_host.shutdown().await;
 }

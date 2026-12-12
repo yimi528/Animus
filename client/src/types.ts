@@ -11,6 +11,7 @@ export interface SandboxSettings {
 }
 
 export interface BashSettings {
+  review_all_mutations: boolean;
   default_wait_ms: number;
 }
 
@@ -56,6 +57,7 @@ export interface NodeConfigPatch {
     max_timeout_ms?: number | null;
   };
   bash?: {
+    review_all_mutations?: boolean;
     default_wait_ms?: number;
   };
   p2p?: {
@@ -191,6 +193,7 @@ export interface ExperienceSummary {
 export type PeerScope =
   | "capabilities"
   | "client_chat"
+  | "approve_operations"
   | "client_admin"
   | "experience_pull"
   | "notify"

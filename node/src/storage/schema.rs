@@ -14,7 +14,12 @@ pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS events (
+        "CREATE TABLE IF NOT EXISTS approval_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            entry TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS events (
             local_seq        INTEGER PRIMARY KEY AUTOINCREMENT,
             event_id         TEXT    NOT NULL UNIQUE,
             character_id     TEXT    NOT NULL,
