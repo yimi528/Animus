@@ -659,6 +659,8 @@ export const App: React.FC = () => {
 
       {backupModalOpen && (
         <BackupModal
+          client={client}
+          locale={appearance.locale}
           t={t}
           status={syncStatus}
           onClose={() => setBackupModalOpen(false)}
