@@ -47,6 +47,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   search,
   onRevoke,
   attachedFiles,
+  projects,
   onPickFiles,
   onAddAttachedFiles,
   onRemoveAttachedFile,
@@ -716,6 +717,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             />
             <div className="flex flex-col gap-1 shrink-0">
               <div className="flex items-center gap-1">
+                {projects}
                 <button
                   type="button"
                   onClick={() => void onPickFiles()}

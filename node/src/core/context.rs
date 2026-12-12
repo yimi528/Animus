@@ -355,6 +355,7 @@ fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
         | EventPayload::SkillSaved { .. }
         | EventPayload::SkillRetired { .. }
         | EventPayload::CompactCheckpoint { .. }
+        | EventPayload::Project { .. }
         | EventPayload::EventRevoked { .. }
         | EventPayload::InboxReceipt { .. }
         | EventPayload::WakeRuleUpserted { .. }

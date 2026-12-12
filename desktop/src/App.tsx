@@ -45,6 +45,8 @@ import {
   type AppearanceSettings,
 } from "./theme";
 
+import { ProjectSpaces } from "./components/ProjectSpaces";
+
 function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
   const revoked = new Set(res.revoked_event_ids);
   const items: ChatTurnItem[] = [];
@@ -495,6 +497,8 @@ export const App: React.FC = () => {
       selected={selectedCharId} />,
     onRevoke: (ids: string[]) => void handleRevoke(ids),
     attachedFiles,
+    projects: selectedCharId && <ProjectSpaces client={client} id={selectedCharId} key={selectedCharId}
+      locale={appearance.locale} disabled={isStreaming || attachedFiles.length > 0} send={text => void handleSend(text)} />,
     onPickFiles: handlePickFiles,
     onAddAttachedFiles: handleAddAttachedFiles,
     onRemoveAttachedFile: handleRemoveAttachedFile,
@@ -598,6 +602,7 @@ export const App: React.FC = () => {
             search={shellProps.search}
             onRevoke={(ids) => void handleRevoke(ids)}
             attachedFiles={attachedFiles}
+            projects={shellProps.projects}
             onPickFiles={handlePickFiles}
             onAddAttachedFiles={handleAddAttachedFiles}
             onRemoveAttachedFile={handleRemoveAttachedFile}

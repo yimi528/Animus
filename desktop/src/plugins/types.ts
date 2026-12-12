@@ -66,6 +66,7 @@ export interface AnimusShellProps {
   search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
   attachedFiles: string[];
+  projects: React.ReactNode;
   onPickFiles: () => Promise<void>;
   onAddAttachedFiles: (paths: string[]) => void;
   onRemoveAttachedFile: (filePath: string) => void;

@@ -8,6 +8,7 @@ pub mod routes_config;
 mod routes_files;
 pub mod routes_p2p;
 pub mod routes_plugins;
+mod projects;
 pub mod routes_sync;
 mod routes_tasks;
 pub mod jobs;

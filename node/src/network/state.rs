@@ -972,6 +972,9 @@ impl ApiState {
             )?;
         }
 
+        if self.personal_node {
+            super::projects::register(self, &plugins, character_id)?;
+        }
         let coordinator = self.coordinator.clone();
         let rt = CharacterRuntime::load(
             char_cfg,

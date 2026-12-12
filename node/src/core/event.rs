@@ -392,6 +392,7 @@ pub enum EventPayload {
         origin: InputOrigin,
         content: String,
     },
+    Project { change: super::projects::Change },
     AgentStepCompleted {
         experience_id: Uuid,
         model: String,
@@ -548,6 +549,7 @@ impl EventPayload {
                 }
                 Ok(())
             }
+            EventPayload::Project { change } => change.validate(),
             _ => Ok(()),
         }
     }
@@ -568,6 +570,7 @@ impl EventPayload {
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
             | EventPayload::EventRevoked { .. } => SyncChannel::Stream,
+            EventPayload::Project { .. } => SyncChannel::Priority,
         }
     }
 
@@ -578,6 +581,7 @@ impl EventPayload {
             | EventPayload::ConflictRecorded { .. }
             | EventPayload::InboxReceipt { .. }
             | EventPayload::WakeRuleUpserted { .. }
+            | EventPayload::Project { .. }
             | EventPayload::WakeRuleDeleted { .. } => None,
             EventPayload::SkillSaved { .. } | EventPayload::SkillRetired { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
