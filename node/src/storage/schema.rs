@@ -27,6 +27,13 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             sync_state       TEXT    NOT NULL CHECK (sync_state IN ('pending', 'synced', 'rejected'))
         );
 
+        CREATE TABLE IF NOT EXISTS inbox (
+            event_id TEXT PRIMARY KEY REFERENCES events(event_id),
+            is_read INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_revocations ON events(character_id, experience_id)
+            WHERE json_extract(payload_json, '$.type') = 'event_revoked';
+
         CREATE INDEX IF NOT EXISTS idx_events_character_experience_seq
             ON events (character_id, experience_id, cloud_seq, local_seq);
 

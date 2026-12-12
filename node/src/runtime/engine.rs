@@ -384,7 +384,7 @@ impl CharacterRuntime {
                     })
                     .await;
             }
-            let outcome = self.run_step_loop(exp_id, event_tx.clone()).await?;
+            let outcome = self.run_step_loop(exp_id, event_tx.clone(), true).await?;
             if let Some(tx) = &event_tx {
                 let _ = tx
                     .send(RuntimeStreamEvent::TurnCompleted {
@@ -479,7 +479,7 @@ impl CharacterRuntime {
                 .await;
         }
 
-        let outcome = self.run_step_loop(exp_id, event_tx.clone()).await?;
+        let outcome = self.run_step_loop(exp_id, event_tx.clone(), false).await?;
         if let Some(tx) = &event_tx {
             let _ = tx
                 .send(RuntimeStreamEvent::TurnCompleted {
@@ -496,6 +496,7 @@ impl CharacterRuntime {
         &mut self,
         exp_id: Uuid,
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+        proactive: bool,
     ) -> Result<TurnOutcome, String> {
         let cache_key = format!("{}:{}", self.device_id, self.config.character_id);
         let mut steps_executed = 0;
@@ -590,7 +591,15 @@ impl CharacterRuntime {
 
             let step_event = self.make_envelope(step_payload)?;
             let step_event_id = step_event.event_id;
-            self.commit_events(vec![step_event]).await?;
+            let has_tool_calls = outputs.iter().any(|item| matches!(item, ModelOutputItem::ToolCall { .. }));
+            if proactive && !has_tool_calls && outputs.iter().any(|item| {
+                matches!(item, ModelOutputItem::Message { text } if !text.trim().is_empty())
+            }) {
+                self.store.append_reply(step_event.clone()).await.map_err(|e| e.to_string())?;
+                self.apply_committed(&[step_event]);
+            } else {
+                self.commit_events(vec![step_event]).await?;
+            }
             steps_executed += 1;
 
             if let Some(tx) = &event_tx {
@@ -601,10 +610,6 @@ impl CharacterRuntime {
                     })
                     .await;
             }
-
-            let has_tool_calls = outputs
-                .iter()
-                .any(|item| matches!(item, ModelOutputItem::ToolCall { .. }));
 
             if !has_tool_calls {
                 final_message = outputs.into_iter().rev().find_map(|item| match item {
@@ -722,7 +727,7 @@ impl CharacterRuntime {
         }
     }
 
-    /// Single atomic gateway: persists to SQLite first, then advances in-memory
+    /// Ordinary event batches: persists to SQLite first, then advances in-memory
     /// `CoreState` and `LocalContext` only after commit succeeds.
     async fn commit_events(&mut self, events: Vec<EventEnvelope>) -> Result<(), String> {
         self.store
