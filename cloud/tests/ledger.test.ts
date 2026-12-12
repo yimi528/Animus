@@ -143,6 +143,25 @@ function makeMemoryEvent(opts: {
   };
 }
 
+test("a shared job revision admits one successor, not stale siblings or late results", async () => {
+  const db = new SqliteD1Harness().asD1();
+  const change = (id: string, previous: string | null) => handleSync(db, {
+    device_id: id, channel: "priority", since_cloud_seq: 0,
+    pending_events: [{
+      event_id: id, source_device_id: id, occurred_at: 1, character_id: "a",
+      payload: {type: "job_changed", previous, job: {id: "plan-1"}},
+    }],
+  });
+  await change("ready", null);
+  const [a,b] = await Promise.all([change("claim-a", "ready"), change("claim-b", "ready")]);
+  assert.equal(a.acked.length + b.acked.length, 1);
+  const winner = (a.acked[0] ?? b.acked[0])!.event_id;
+  assert.equal((await change(winner, "ready")).acked.length, 1);
+  assert.equal((await change("cancel", winner)).acked.length, 1);
+  assert.deepEqual((await change("late", winner)).rejected_event_ids, ["late"]);
+  assert.deepEqual((await change("recreate", null)).rejected_event_ids, ["recreate"]);
+});
+
 test("P0-1: failed cloud_events insert must not advance memory_revisions (atomic commit)", async () => {
   const harness = new SqliteD1Harness();
   const db = harness.asD1();
