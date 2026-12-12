@@ -8,7 +8,7 @@ use iroh::EndpointAddr;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::p2p::{PeerScope, RpcRequest};
+use super::p2p::{PeerScope, RpcRequest, RpcResponse};
 use super::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -17,6 +17,10 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/network/peers", get(list_peers).post(upsert_peer))
         .route("/api/v1/network/peers/{peer_id}", delete(remove_peer))
         .route("/api/v1/network/rpc", post(send_rpc))
+        .route("/api/v1/network/invite", post(invite))
+        .route("/api/v1/network/candidate", post(candidate))
+        .route("/api/v1/network/confirm", post(confirm))
+        .route("/api/v1/network/peers/{peer_id}/probe", post(probe))
 }
 
 async fn get_identity(State(state): State<ApiState>) -> Json<Value> {
@@ -93,4 +97,57 @@ async fn send_rpc(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))))?;
     Ok(Json(json!(resp)))
+}
+
+async fn invite(State(state): State<ApiState>) -> Result<Json<Value>, StatusCode> {
+    let p2p = state.p2p.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({
+        "animus": 1, "token": state.peers.invite(),
+        "endpoint_id": p2p.endpoint_id(), "endpoint_addr": p2p.endpoint_addr()
+    })))
+}
+
+#[derive(Deserialize)]
+struct Invitation {
+    token: uuid::Uuid,
+    accept: Option<String>,
+}
+
+async fn candidate(
+    State(state): State<ApiState>, Json(invite): Json<Invitation>,
+) -> Result<Json<Value>, StatusCode> {
+    let peer = state.peers.candidate(invite.token).ok_or(StatusCode::GONE)?;
+    Ok(Json(json!({ "candidate": peer })))
+}
+
+async fn confirm(
+    State(state): State<ApiState>, Json(invite): Json<Invitation>,
+) -> Result<Json<bool>, StatusCode> {
+    state.peers.finish_invite(invite.token, invite.accept.as_deref())
+        .map_err(|_| StatusCode::CONFLICT)?;
+    Ok(Json(true))
+}
+
+async fn probe(
+    State(state): State<ApiState>, Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let node = state.p2p.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let peer = state.peers.resolve(&id).filter(|peer| peer.peer_id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let endpoint: iroh::EndpointId = id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let target = peer.endpoint_addr.unwrap_or_else(|| EndpointAddr::from(endpoint));
+    if target.id != endpoint { return Err(StatusCode::BAD_REQUEST); }
+    let start = std::time::Instant::now();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(8), node.call_peer(target, RpcRequest::GetCapabilities),
+    ).await;
+    let ms = start.elapsed().as_millis() as u64;
+    Ok(Json(match response {
+        Ok(Ok(RpcResponse::Capabilities { device_id, endpoint_id, tools, .. })) if endpoint_id == id =>
+            json!({"status":"online", "device":device_id, "tools":tools, "latency_ms":ms}),
+        Ok(Ok(RpcResponse::Error { code, .. })) =>
+            json!({"status":"restricted", "reason":code, "latency_ms":ms}),
+        Err(_) => json!({"status":"timeout"}),
+        _ => json!({"status":"unreachable"}),
+    }))
 }

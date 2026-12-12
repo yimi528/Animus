@@ -93,7 +93,15 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 
 构建产物位于 `android/app/build/outputs/apk/debug/app-debug.apk`，传到手机直接安装即可。
 
-### 固定主机端口并配对连接
+### 扫码配对与连接诊断
+
+1. 在桌面「活动空间 → 扫码与连接诊断」生成二维码。二维码内含设备地址和一次性邀请，仅向要配对的手机展示，有效期两分钟。
+2. 在 Android 的「Nodes & Pairing」中点击「Scan desktop QR code」，核对桌面节点 ID，点击「Request pairing」。
+3. 在桌面核对手机显示的 ID，确认后只授予 `capabilities` 与 `client_chat`。若需管理角色与记忆，须另外手动配置权限。取消、生成新的二维码或重启主机均会使原邀请失效。
+
+诊断面板会定期重新查询已配对节点的工具和延迟，区分权限不足、超时和无法连接。仅作为客户端的手机可能不会响应入站探测。Android 在前台时会自动重试离线主机。
+
+### 手动固定主机端口并配对连接
 
 在电脑或 VPS 节点上运行端口固定脚本（默认固定 UDP 端口 `54259`，也可自行指定端口号），脚本会自动写入 `config.json` 并打印可供手机直接粘贴的 `Endpoint ID` 与 `Direct IP:Port`：
 
@@ -108,7 +116,7 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 1. 打开手机上的 Animus，复制手机自己的 **Endpoint ID**，在桌面端右侧「活动空间 / 连接新设备」中粘贴手机连接码，选择 **「手机轻量端」** 预设（自动勾选 `capabilities`、`client_chat`、`client_admin`；若只希望手机聊天不修改记忆，可取消 `client_admin`）并添加。
 2. 在手机右上角打开「节点配对」面板，填入上一步脚本输出的 **Host Endpoint ID** 与 **Direct IP:Port**（同局域网 Wi-Fi 或 ZeroTier 下均可毫秒级 QUIC 直连；若节点已配置公网自托管 Relay，也可填写自定义 Relay URL），点击 **Pair & Connect** 即可进入角色列表并开始流式对话。
 
-> **过渡说明**：目前手动固定端口并复制 `Endpoint ID` / `IP:Port` 为早期过渡方案，后续会在桌面端与安卓端加入扫码一键配对。
+> 如果二维码中的地址不再适用，仍可手动填写新的地址。
 
 ### 发完消息后锁屏与断线补发
 
