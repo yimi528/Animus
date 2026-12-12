@@ -25,12 +25,13 @@ const ALL_SCOPES: PeerScope[] = [
   "notify",
   "rpc_tool",
   "rpc_shell",
+  "file_collect",
   "file_receive",
 ];
 
 const PRESET_WORK: PeerScope[] = [];
 const PRESET_MOBILE: PeerScope[] = ["capabilities", "client_chat", "client_admin"];
-const PRESET_OWN: PeerScope[] = ALL_SCOPES.filter(scope => scope !== "file_receive");
+const PRESET_OWN: PeerScope[] = ALL_SCOPES.filter(scope => scope !== "file_receive" && scope !== "file_collect");
 
 export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   t,

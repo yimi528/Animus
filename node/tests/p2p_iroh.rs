@@ -990,3 +990,61 @@ async fn work_device_one_way_control_blocks_all_inbound_chat_access() {
     node_work.shutdown().await;
     node_personal.shutdown().await;
 }
+
+#[tokio::test]
+async fn partial_transfers_resume_after_restart_and_hide_bytes_until_verified() {
+    use animus_node::storage::sqlite::FileChunk;
+    use sha2::{Digest, Sha256};
+    let dir = TempDir::new("chunks");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let bytes = vec![73; 1048576 + 324];
+    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let part = |offset: usize| FileChunk {
+        sender: "out:phone".into(), name: "output.pdf".into(), digest: digest.clone(),
+        size: bytes.len() as i64, offset: offset as i64, bytes: bytes[offset..(offset+1048576).min(bytes.len())].to_vec(),
+    };
+    assert_eq!(store.append_file(part(0)).await.unwrap(), 1048576);
+    assert!(store.files().await.unwrap().is_empty());
+    assert!(store.file_part(1,0,Some("phone".into())).await.unwrap().is_none());
+    drop(store);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    assert_eq!(store.append_file(part(0)).await.unwrap(), 1048576);
+    assert_eq!(store.append_file(part(1048576)).await.unwrap(), bytes.len() as i64);
+    let id = store.files().await.unwrap()[0].id;
+    assert!(store.file_part(id,0,Some("other".into())).await.unwrap().is_none());
+    assert_eq!(store.file_part(id,1048576,Some("phone".into())).await.unwrap().unwrap(), bytes[1048576..]);
+    assert!(store.delete_file(id).await.unwrap());
+    assert_eq!(store.append_file(part(0)).await.unwrap(), 1048576);
+    let mut altered = part(1048576);
+    altered.bytes[0] ^= 1;
+    assert!(store.append_file(altered).await.is_err());
+    assert!(store.files().await.unwrap().is_empty());
+    assert_eq!(store.append_file(part(0)).await.unwrap(), 1048576);
+}
+
+#[tokio::test]
+async fn artifact_publish_requires_an_allowed_recipient_and_a_workspace_path() {
+    use animus_node::network::ApiState;
+    use animus_node::runtime::{CharacterConfig, NodeConfig};
+    let dir = TempDir::new("publish");
+    let paths = DataPaths::from_root(dir.path.join("node"));
+    let ws = dir.path.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("report.txt"), "delivered").unwrap();
+    fs::write(dir.path.join("outside"), "private").unwrap();
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let state = ApiState::new(paths, store.clone(), PluginRegistry::new(), NodeConfig::default_for_root(ws));
+    state.save_character(&CharacterConfig::new("a", "A", "Hi", "model")).unwrap();
+    let _runtime = state.get_or_load_runtime("a").await.unwrap();
+    let publish = |path: &str| state.plugins.invoke("artifact.publish",
+        json!({"path": path, "recipient":"Phone"}), Some("a".into()));
+    state.peers.upsert_peer("android", "Phone", [PeerScope::ClientChat]).unwrap();
+    assert!(publish("report.txt").await.is_err());
+    state.peers.upsert_peer("android", "Phone", [PeerScope::FileCollect]).unwrap();
+    assert!(publish("../outside").await.is_err());
+    publish("report.txt").await.unwrap();
+    let files = store.files().await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(store.file_part(files[0].id, 0, Some("android".into())).await.unwrap().unwrap(), b"delivered");
+}

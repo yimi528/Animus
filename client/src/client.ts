@@ -88,6 +88,12 @@ export class AnimusClient {
     return this.jsonRequest("POST", "/api/v1/files/send", { peer_id, name, data });
   }
 
+  async sendFileChunk(peer_id: string, offer: boolean, part: {
+    name: string; offset: number; size: number; digest: string; data: string;
+  }) {
+    return this.jsonRequest<{ next: number }>("POST", "/api/v1/files/chunk", {peer_id, offer, part});
+  }
+
   async receivedFiles() {
     return this.jsonRequest<Array<{
       id: number;
@@ -98,8 +104,8 @@ export class AnimusClient {
     }>>("GET", "/api/v1/files");
   }
 
-  async downloadFile(id: number): Promise<string> {
-    return this.jsonRequest("GET", `/api/v1/files/${id}`);
+  async downloadFile(id: number, offset = 0): Promise<string> {
+    return this.jsonRequest("GET", `/api/v1/files/${id}?offset=${offset}`);
   }
 
   async deleteFile(id: number): Promise<boolean> {

@@ -578,6 +578,16 @@ async fn dispatch_request(
                 },
             }
         }
+        RpcRequest::ClientCall { action, payload_json }
+            if matches!(action.as_str(), "file_upload" | "file_offers" | "file_download") =>
+        {
+            match crate::network::routes_files::remote(
+                store, remote_peer_id, &action, &payload_json,
+            ).await {
+                Ok(data) => RpcResponse::ClientJson { body_json: data.to_string() },
+                Err(message) => RpcResponse::Error { code: "transfer".into(), message },
+            }
+        }
         RpcRequest::GetCapabilities => {
             let tools = plugins.list_specs(None).into_iter().map(|s| s.name).collect();
             let plugin_infos = plugins.list_registered_plugins();
@@ -641,6 +651,9 @@ async fn dispatch_request(
             arguments_json,
             character_id,
         } => {
+            if tool_name == "artifact.publish" {
+                return RpcResponse::Error { code: "forbidden".into(), message: "Local publication only".into() };
+            }
             if matches!(
                 tool_name.as_str(),
                 "memory.update_recent" | "experience.create" | "experience.update"

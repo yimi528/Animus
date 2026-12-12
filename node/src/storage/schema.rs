@@ -42,6 +42,12 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             UNIQUE(sender, name, digest)
         );
 
+        CREATE TABLE IF NOT EXISTS file_progress (
+            file_id INTEGER PRIMARY KEY REFERENCES peer_files(id) ON DELETE CASCADE,
+            received INTEGER NOT NULL,
+            touched INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+
         CREATE INDEX IF NOT EXISTS idx_events_sync_state
             ON events (sync_state, channel, local_seq);
 

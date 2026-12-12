@@ -407,29 +407,92 @@ impl SqliteStore {
         Ok(None)
     }
 
-    pub(super) fn receive_file(&self, sender: &str, name: &str, content: &[u8]) -> Result<bool, StorageError> {
+    pub(super) fn append_file(&mut self, part: FileChunk) -> Result<i64, StorageError> {
+        use std::io::Read;
+        use sha2::{Digest, Sha256};
+        let FileChunk { sender, name, digest, size, offset, bytes } = part;
+        let invalid = || StorageError::CorruptData("Invalid transfer offset, size or digest".into());
+        if !(0..=134217728).contains(&size) || !(0..=size).contains(&offset)
+            || bytes.len() > 1048576 || (bytes.is_empty() && size != 0)
+            || offset + bytes.len() as i64 > size
+            || digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM peer_files WHERE id IN
+            (SELECT file_id FROM file_progress WHERE touched < unixepoch()-86400)", [])?;
+        let prior = tx.query_row(
+            "SELECT f.id, length(f.content), p.received FROM peer_files f
+             LEFT JOIN file_progress p ON p.file_id=f.id
+             WHERE f.sender=?1 AND f.name=?2 AND f.digest=?3",
+            params![sender, name, digest],
+            |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,Option<i64>>(2)?)),
+        ).optional()?;
+        let id = match prior {
+            Some((_, total, _)) if total != size => return Err(invalid()),
+            Some((_, _, None)) => return Ok(size),
+            Some((_, _, Some(received))) if received != offset => return Ok(received),
+            Some((id, _, _)) => id,
+            None if offset != 0 => return Ok(0),
+            None => {
+                let inserted = tx.execute(
+                    "INSERT INTO peer_files(sender,name,digest,content)
+                     SELECT ?1,?2,?3,zeroblob(?4) WHERE (SELECT count(*) FROM peer_files)<128
+                     AND (SELECT coalesce(sum(length(content)),0) FROM peer_files)+?4<=536870912",
+                    params![sender,name,digest,size],
+                )?;
+                if inserted == 0 { return Err(StorageError::CorruptData("File storage full".into())); }
+                let id = tx.last_insert_rowid();
+                tx.execute("INSERT INTO file_progress(file_id,received) VALUES (?1,0)", [id])?;
+                id
+            }
+        };
+        let next = offset + bytes.len() as i64;
+        if !bytes.is_empty() {
+            let mut blob = tx.blob_open("main", "peer_files", "content", id, false)?;
+            blob.write_at(&bytes, offset as usize)?;
+        }
+        if next == size {
+            let mut hash = Sha256::new();
+            if size != 0 {
+                let mut blob = tx.blob_open("main", "peer_files", "content", id, true)?;
+                let mut buffer = vec![0; 65536];
+                loop {
+                    let n = blob.read(&mut buffer)?;
+                    if n == 0 { break; }
+                    hash.update(&buffer[..n]);
+                }
+            }
+            let computed: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if computed != digest {
+                tx.execute("DELETE FROM peer_files WHERE id=?1", [id])?;
+                tx.commit()?;
+                return Err(invalid());
+            }
+            tx.execute("DELETE FROM file_progress WHERE file_id=?1", [id])?;
+        } else {
+            tx.execute("UPDATE file_progress SET received=?2,touched=unixepoch() WHERE file_id=?1",
+                params![id,next])?;
+        }
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub(super) fn receive_file(&mut self, sender: &str, name: &str, content: &[u8]) -> Result<bool, StorageError> {
         use sha2::{Digest, Sha256};
         let digest: String = Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect();
-        // A retry after a lost acknowledgement must also succeed at capacity.
-        let key = params![sender, name, digest];
-        if self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_files WHERE sender=?1 AND name=?2 AND digest=?3)",
-            key, |row| row.get::<_, bool>(0),
-        )? {
-            return Ok(true);
-        }
-        let inserted = self.conn.execute(
-            "INSERT INTO peer_files(sender,name,digest,content)
-             SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM peer_files) < 64
-             AND (SELECT coalesce(sum(length(content)),0) FROM peer_files) + length(?4) <= 33554432",
-            params![sender, name, digest, content],
-        )?;
-        Ok(inserted == 1)
+        let size = content.len() as i64;
+        self.append_file(FileChunk {
+            sender: sender.into(), name: name.into(), size, offset: 0,
+            digest, bytes: content.to_vec(),
+        }).map(|n| n == size)
     }
 
     pub(super) fn files(&self) -> Result<Vec<PeerFile>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,sender,name,digest,length(content) FROM peer_files ORDER BY id DESC",
+            "SELECT id,sender,name,digest,length(content) FROM peer_files
+             WHERE id NOT IN (SELECT file_id FROM file_progress) ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([], |row| Ok(PeerFile {
             id: row.get(0)?, sender: row.get(1)?, name: row.get(2)?,
@@ -438,9 +501,13 @@ impl SqliteStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub(super) fn file_content(&self, id: i64) -> Result<Option<Vec<u8>>, StorageError> {
+    pub(super) fn file_content(&self, id: i64, offset: i64, recipient: Option<String>) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(self.conn.query_row(
-            "SELECT content FROM peer_files WHERE id=?1", [id], |row| row.get(0),
+            "SELECT CASE WHEN length(content)=0 THEN zeroblob(0) ELSE substr(content,?2+1,1048576) END
+             FROM peer_files WHERE id=?1 AND ?2 BETWEEN 0 AND length(content)
+             AND (?3 IS NULL OR sender='out:'||?3)
+             AND id NOT IN (SELECT file_id FROM file_progress)",
+            params![id, offset, recipient], |row| row.get(0),
         ).optional()?)
     }
 
@@ -472,6 +539,15 @@ impl SqliteStore {
 
 fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {
     i64::try_from(seq).map_err(|_| StorageError::CorruptData(format!("cloud_seq overflow: {seq}")))
+}
+
+pub struct FileChunk {
+    pub sender: String,
+    pub name: String,
+    pub digest: String,
+    pub size: i64,
+    pub offset: i64,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Debug, serde::Serialize)]
