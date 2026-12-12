@@ -1,9 +1,13 @@
 import React, { useState } from "react";
-import type { NetworkIdentity, PeerRecord, PeerScope } from "@animus/client";
+import { PeerFiles } from "./PeerFiles";
+import type { Locale } from "../i18n";
+import type { AnimusClient, NetworkIdentity, PeerRecord, PeerScope } from "@animus/client";
 import type { Messages } from "../i18n";
 import { CloseIcon, TrashIcon } from "./Icons";
 
 interface ActivitySpaceModalProps {
+  client: AnimusClient;
+  locale: Locale;
   t: Messages;
   characterName: string;
   identity: NetworkIdentity | null;
@@ -21,14 +25,17 @@ const ALL_SCOPES: PeerScope[] = [
   "notify",
   "rpc_tool",
   "rpc_shell",
+  "file_receive",
 ];
 
 const PRESET_WORK: PeerScope[] = [];
 const PRESET_MOBILE: PeerScope[] = ["capabilities", "client_chat", "client_admin"];
-const PRESET_OWN: PeerScope[] = [...ALL_SCOPES];
+const PRESET_OWN: PeerScope[] = ALL_SCOPES.filter(scope => scope !== "file_receive");
 
 export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   t,
+  client,
+  locale,
   characterName,
   identity,
   peers,
@@ -79,7 +86,7 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
-      <div className="w-full max-w-[680px] rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+      <div className="w-full max-w-[680px] max-h-[92vh] rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-y-auto">
         {/* Header */}
         <div className="h-10 px-4 border-b border-[var(--border)] flex items-center justify-between">
           <span className="text-xs font-semibold text-[var(--fg)]">
@@ -205,6 +212,8 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
             )}
           </svg>
         </div>
+
+        <PeerFiles key={selectedPeerId} client={client} locale={locale} peer={activePeer} identity={identity} />
 
         {/* Bottom split: Selected Node Details + Add Peer Form */}
         <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">

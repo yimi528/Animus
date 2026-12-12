@@ -12,6 +12,7 @@ pub const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/1";
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcRequest {
     GetCapabilities,
+    SendFile { name: String, data: String },
     PullExperienceTail {
         character_id: String,
         experience_id: Uuid,
@@ -67,6 +68,7 @@ impl RpcRequest {
                 _ => PeerScope::ClientAdmin,
             },
             RpcRequest::PullExperienceTail { .. } => PeerScope::ExperiencePull,
+            RpcRequest::SendFile { .. } => PeerScope::FileReceive,
             RpcRequest::Notify { .. } => PeerScope::Notify,
             RpcRequest::InvokeTool { .. } => PeerScope::RpcTool,
         }

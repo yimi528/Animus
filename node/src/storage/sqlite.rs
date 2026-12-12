@@ -407,6 +407,47 @@ impl SqliteStore {
         Ok(None)
     }
 
+    pub(super) fn receive_file(&self, sender: &str, name: &str, content: &[u8]) -> Result<bool, StorageError> {
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect();
+        // A retry after a lost acknowledgement must also succeed at capacity.
+        let key = params![sender, name, digest];
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_files WHERE sender=?1 AND name=?2 AND digest=?3)",
+            key, |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+        let inserted = self.conn.execute(
+            "INSERT INTO peer_files(sender,name,digest,content)
+             SELECT ?1,?2,?3,?4 WHERE (SELECT count(*) FROM peer_files) < 64
+             AND (SELECT coalesce(sum(length(content)),0) FROM peer_files) + length(?4) <= 33554432",
+            params![sender, name, digest, content],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    pub(super) fn files(&self) -> Result<Vec<PeerFile>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,sender,name,digest,length(content) FROM peer_files ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok(PeerFile {
+            id: row.get(0)?, sender: row.get(1)?, name: row.get(2)?,
+            digest: row.get(3)?, size: row.get(4)?,
+        }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(super) fn file_content(&self, id: i64) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT content FROM peer_files WHERE id=?1", [id], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(super) fn delete_file(&self, id: i64) -> Result<bool, StorageError> {
+        Ok(self.conn.execute("DELETE FROM peer_files WHERE id=?1", [id])? > 0)
+    }
+
     pub fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {
         let raw: Option<i64> = self
             .conn
@@ -431,6 +472,15 @@ impl SqliteStore {
 
 fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {
     i64::try_from(seq).map_err(|_| StorageError::CorruptData(format!("cloud_seq overflow: {seq}")))
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PeerFile {
+    pub id: i64,
+    pub sender: String,
+    pub name: String,
+    pub digest: String,
+    pub size: i64,
 }
 
 fn map_stored_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredEvent, StorageError>> {

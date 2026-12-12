@@ -33,6 +33,15 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS idx_events_character_sync_state
             ON events (character_id, sync_state, channel, local_seq);
 
+        CREATE TABLE IF NOT EXISTS peer_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender TEXT NOT NULL,
+            name TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            content BLOB NOT NULL,
+            UNIQUE(sender, name, digest)
+        );
+
         CREATE INDEX IF NOT EXISTS idx_events_sync_state
             ON events (sync_state, channel, local_seq);
 

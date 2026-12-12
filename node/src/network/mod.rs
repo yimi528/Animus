@@ -3,6 +3,7 @@
 pub mod p2p;
 pub mod routes_characters;
 pub mod routes_config;
+mod routes_files;
 pub mod routes_p2p;
 pub mod routes_plugins;
 pub mod routes_sync;
@@ -45,6 +46,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_config::router())
         .merge(routes_plugins::router())
         .merge(routes_characters::router())
+        .merge(routes_files::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())
         .layer(middleware::from_fn_with_state(

@@ -34,6 +34,23 @@ enum DbCommand {
         character_id: String,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
     },
+    ReceiveFile {
+        sender: String,
+        name: String,
+        content: Vec<u8>,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    Files {
+        reply: oneshot::Sender<Result<Vec<super::sqlite::PeerFile>, StorageError>>,
+    },
+    FileContent {
+        id: i64,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, StorageError>>,
+    },
+    DeleteFile {
+        id: i64,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
     LoadExperienceStream {
         character_id: String,
         experience_id: Uuid,
@@ -95,6 +112,18 @@ impl StoreHandle {
                             reply,
                         } => {
                             let _ = reply.send(store.load_for_fold(&character_id));
+                        }
+                        DbCommand::ReceiveFile { sender, name, content, reply } => {
+                            let _ = reply.send(store.receive_file(&sender, &name, &content));
+                        }
+                        DbCommand::Files { reply } => {
+                            let _ = reply.send(store.files());
+                        }
+                        DbCommand::FileContent { id, reply } => {
+                            let _ = reply.send(store.file_content(id));
+                        }
+                        DbCommand::DeleteFile { id, reply } => {
+                            let _ = reply.send(store.delete_file(id));
                         }
                         DbCommand::LoadExperienceStream {
                             character_id,
@@ -175,6 +204,26 @@ impl StoreHandle {
             rx,
         )
         .await
+    }
+
+    pub(crate) async fn receive_file(&self, sender: String, name: String, content: Vec<u8>) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::ReceiveFile { sender, name, content, reply }, rx).await
+    }
+
+    pub async fn files(&self) -> Result<Vec<super::sqlite::PeerFile>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Files { reply }, rx).await
+    }
+
+    pub async fn file_content(&self, id: i64) -> Result<Option<Vec<u8>>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::FileContent { id, reply }, rx).await
+    }
+
+    pub async fn delete_file(&self, id: i64) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::DeleteFile { id, reply }, rx).await
     }
 
     pub async fn load_experience_stream(

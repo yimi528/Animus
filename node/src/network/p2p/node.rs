@@ -559,6 +559,25 @@ async fn dispatch_request(
     }
 
     match request {
+        RpcRequest::SendFile { name, data } => {
+            let Some(content) = crate::network::routes_files::decode_file(&name, &data) else {
+                return RpcResponse::Error {
+                    code: "invalid_file".into(),
+                    message: "Invalid name or file larger than 1 MiB".into(),
+                };
+            };
+            match store.receive_file(remote_peer_id.to_owned(), name, content).await {
+                Ok(true) => RpcResponse::Ack { ok: true },
+                Ok(false) => RpcResponse::Error {
+                    code: "full".into(),
+                    message: "File inbox full".into(),
+                },
+                Err(_) => RpcResponse::Error {
+                    code: "storage".into(),
+                    message: "Unable to store file".into(),
+                },
+            }
+        }
         RpcRequest::GetCapabilities => {
             let tools = plugins.list_specs(None).into_iter().map(|s| s.name).collect();
             let plugin_infos = plugins.list_registered_plugins();
