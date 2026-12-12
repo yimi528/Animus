@@ -55,6 +55,8 @@ impl RpcRequest {
             RpcRequest::ClientCall { action, .. } => match action.as_str() {
                 "list_approvals" | "decide_approval" => PeerScope::ApproveOperations,
                 "get_node_info" => PeerScope::Capabilities,
+                "file_upload" => PeerScope::FileReceive,
+                "file_offers" | "file_download" => PeerScope::FileCollect,
                 "list_characters" | "get_active_stream" | "accept_mobile_chat" => {
                     PeerScope::ClientChat
                 }

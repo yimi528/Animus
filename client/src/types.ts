@@ -209,6 +209,7 @@ export type PeerScope =
   | "experience_pull"
   | "notify"
   | "rpc_tool"
+  | "file_collect"
   | "file_receive"
   | "rpc_shell";
 

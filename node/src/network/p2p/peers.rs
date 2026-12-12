@@ -22,6 +22,7 @@ pub enum PeerScope {
     ExperiencePull,
     Notify,
     FileReceive,
+    FileCollect,
     RpcTool,
     /// Explicit elevated scope required for remote shell/write/edit mutations.
     RpcShell,
