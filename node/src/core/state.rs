@@ -10,6 +10,7 @@ use super::event::{
 pub struct MemoryDoc {
     pub content: String,
     pub revision: u64,
+    pub locked: bool,
     pub digested_event_ids: BTreeSet<Uuid>,
 }
 
@@ -113,11 +114,19 @@ impl CoreState {
                 base_revision,
                 digested_event_ids,
                 resolves_conflict_id,
-                ..
+                source,
+                locked,
             } => {
                 let doc = self.memories.entry(*layer).or_default();
                 if doc.revision == *base_revision {
-                    doc.content = content.clone();
+                    // Follow the authoritative revision even if a legacy node
+                    // attempted an automatic change while protection was enabled.
+                    if *source == super::event::MemoryUpdateSource::Manual {
+                        doc.locked = locked.unwrap_or(doc.locked);
+                        doc.content = content.clone();
+                    } else if !doc.locked {
+                        doc.content = content.clone();
+                    }
                     doc.revision = base_revision + 1;
                     doc.digested_event_ids
                         .extend(digested_event_ids.iter().copied());
@@ -320,10 +329,10 @@ impl CoreState {
         covered
     }
 
-    /// Returns all event IDs already digested across `UserLongTerm` and `UserRecent`.
+    /// Returns all event IDs already digested across unlocked layers, including prior passes.
     pub fn all_digested_event_ids(&self) -> BTreeSet<Uuid> {
         let mut set = BTreeSet::new();
-        for layer in [MemoryLayer::UserLongTerm, MemoryLayer::UserRecent] {
+        for layer in MemoryLayer::ALL {
             set.extend(self.memory(layer).digested_event_ids.iter().copied());
         }
         set

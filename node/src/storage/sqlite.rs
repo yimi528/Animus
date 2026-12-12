@@ -77,6 +77,44 @@ impl SqliteStore {
         Ok(outcome)
     }
 
+    /// Check revisions under the same write lock as the append. Waiting for a
+    /// model or a desktop editor never holds a transaction open.
+    pub(super) fn commit_memory(&mut self, events: &[EventEnvelope]) -> Result<bool, StorageError> {
+        let Some(first) = events.first() else { return Ok(false) };
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut state = crate::core::CoreState::new(&first.character_id);
+        {
+            let mut stmt = tx.prepare(
+                "SELECT local_seq,event_id,character_id,occurred_at,source_device_id,
+                        payload_json,cloud_seq,sync_state
+                 FROM events WHERE character_id=?1 AND channel='priority'
+                   AND sync_state!='rejected' AND json_extract(payload_json,'$.type')='memory_updated'
+                 ORDER BY (sync_state!='synced'),cloud_seq,local_seq",
+            )?;
+            for row in stmt.query_map([&first.character_id], map_stored_event)? {
+                state.apply_in_place(&row??.envelope);
+            }
+        }
+        for event in events {
+            event.validate()?;
+            let EventPayload::MemoryUpdated { layer, source, base_revision, .. } = &event.payload
+                else { return Ok(false) };
+            let doc = state.memory(*layer);
+            if event.character_id != first.character_id || doc.revision != *base_revision
+                || (doc.locked && *source != crate::core::MemoryUpdateSource::Manual)
+            {
+                return Ok(false);
+            }
+            state.apply_in_place(event);
+        }
+        let inserted = Self::insert_batch(&tx, events)?;
+        if inserted.contains(&AppendOutcome::AlreadyExists) {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Validates and atomically appends multiple local pending events in one
     /// `BEGIN IMMEDIATE` transaction. Either all commit or all roll back.
     pub fn append_local_batch(

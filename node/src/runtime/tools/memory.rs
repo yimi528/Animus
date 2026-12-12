@@ -496,13 +496,13 @@ impl HostCapability for MemoryUpdateSoulTool {
                 content,
                 base_revision,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             })?;
 
-            ctx.store
-                .append_local(envelope)
-                .await
-                .map_err(|e| format!("failed to update soul memory: {e}"))?;
+            if !ctx.store.commit_memory(vec![envelope]).await.map_err(|e| e.to_string())? {
+                return Err("Memory locked by user or changed since last read".into());
+            }
 
             Ok(json!({ "layer": "soul", "updated": true }))
         })
@@ -537,13 +537,13 @@ impl HostCapability for MemoryUpdateRecentTool {
                 content,
                 base_revision,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             })?;
 
-            ctx.store
-                .append_local(envelope)
-                .await
-                .map_err(|e| format!("failed to update user_recent memory: {e}"))?;
+            if !ctx.store.commit_memory(vec![envelope]).await.map_err(|e| e.to_string())? {
+                return Err("Memory locked by user or changed since last read".into());
+            }
 
             Ok(json!({ "layer": "user_recent", "updated": true }))
         })

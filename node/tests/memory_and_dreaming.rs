@@ -46,6 +46,7 @@ fn memory_write_permissions_allow_soul_evolution_and_restrict_long_term_from_age
         content: "I now see this world differently.".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
     assert!(dreaming_soul.validate().is_ok());
@@ -56,6 +57,7 @@ fn memory_write_permissions_allow_soul_evolution_and_restrict_long_term_from_age
         content: "I keep my own taste and judgment.".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
     assert!(agent_soul.validate().is_ok());
@@ -66,6 +68,7 @@ fn memory_write_permissions_allow_soul_evolution_and_restrict_long_term_from_age
         content: "should fail".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
     assert_eq!(
@@ -82,6 +85,7 @@ fn memory_write_permissions_allow_soul_evolution_and_restrict_long_term_from_age
         content: "User asked to keep files small.".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
     assert!(agent_recent.validate().is_ok());
@@ -285,6 +289,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
                     content: "Initial Soul.".into(),
                     base_revision: 0,
                     digested_event_ids: vec![],
+                    locked: None,
                     resolves_conflict_id: None,
                 },
             ),
@@ -435,4 +440,41 @@ async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution
         }
         other => panic!("expected system message, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn locked_layers_reject_model_writes_and_concurrent_stale_edits_atomically() {
+    let tmp = TempDir::new("locks");
+    let paths = DataPaths::from_root(&tmp.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let change = |layer, base_revision, source, locked, content: &str| {
+        env("a", 1, "mac", EventPayload::MemoryUpdated {
+            layer, base_revision, source, locked, content: content.into(),
+            digested_event_ids: vec![], resolves_conflict_id: None,
+        })
+    };
+    let soul = MemoryLayer::Soul;
+    let manual = MemoryUpdateSource::Manual;
+    let dreaming = MemoryUpdateSource::Dreaming;
+    assert!(store.commit_memory(vec![change(soul, 0, manual, Some(true), "original")]).await.unwrap());
+    assert!(!store.commit_memory(vec![
+        change(MemoryLayer::UserRecent, 0, dreaming, None, "partial"),
+        change(soul, 1, dreaming, None, "override"),
+    ]).await.unwrap());
+    let plugins = PluginRegistry::new();
+    register_memory_tools(&plugins, "a", "mac", store.clone(), None, None).unwrap();
+    assert!(plugins.invoke("memory.update_soul", json!({"content":"override"}), Some("a".to_owned())).await.is_err());
+    let state = CoreState::fold("a", &store.load_for_fold("a").await.unwrap());
+    assert_eq!(state.memory(MemoryLayer::UserRecent).revision, 0);
+    assert_eq!(state.memory(soul).content, "original");
+    let (a,b) = tokio::join!(
+        store.commit_memory(vec![change(soul, 1, manual, Some(false), "A")]),
+        store.commit_memory(vec![change(soul, 1, manual, Some(false), "B")])
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert!(store.commit_memory(vec![change(soul, 2, manual, Some(true), "")]).await.unwrap());
+    let after = CoreState::fold("a", &store.load_for_fold("a").await.unwrap());
+    assert!(after.memory(soul).locked);
+    assert!(after.memory(soul).content.is_empty());
+    assert_eq!(after.memory(soul).revision, 3);
 }

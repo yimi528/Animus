@@ -48,6 +48,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onSaveCharacter,
   onDeleteCharacter,
   onSaveConfig,
+  memoryStudio,
   onTriggerCompact,
   onTriggerDream,
   onOpenActivitySpace,
@@ -944,7 +945,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                       }}
                     >
                       <div className="flex justify-between" style={{ color: p.comment }}>
-                        <span>{t.memoryLayersLabel}</span>
+                        {memoryStudio}
                         <span>
                           r{memory?.soul.revision ?? 0}/r
                           {memory?.user_long_term.revision ?? 0}/r

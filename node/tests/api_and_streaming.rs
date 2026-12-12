@@ -181,6 +181,16 @@ async fn api_config_characters_memory_and_field_tagged_sse_stream_work_end_to_en
         .unwrap();
     assert_eq!(mem_put["revision"], json!(1));
 
+    let memory = format!("{base}/api/v1/characters/cloudra/memory");
+    let edit = json!({"content":"Revised", "locked":true, "expected_revision":1});
+    http.put(format!("{memory}/soul")).json(&edit).send().await.unwrap().error_for_status().unwrap();
+    let stale = http.put(format!("{memory}/soul")).json(&edit).send().await.unwrap();
+    assert_eq!(stale.status().as_u16(), 409);
+    let history: Value = http.get(format!("{memory}/history")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(history[0]["locked"], true);
+    assert_eq!(history[1]["content"], "A green dragon wandering across devices.");
+    assert_eq!(history.as_array().unwrap().len(), 2);
+
     // 3. List tools.
     let tools_res: Value = http
         .get(format!("{base}/api/v1/tools"))

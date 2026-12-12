@@ -44,6 +44,7 @@ pub fn router() -> Router<ApiState> {
                 .delete(delete_character),
         )
         .route("/api/v1/characters/{id}/memory", get(get_memory))
+        .route("/api/v1/characters/{id}/memory/history", get(memory_history))
         .route(
             "/api/v1/characters/{id}/memory/{layer}",
             put(put_memory_layer),
@@ -170,9 +171,72 @@ async fn get_memory(
     })))
 }
 
+/// Reconstruct only effective versions, in fold order. Digested IDs describe
+/// input to a consolidation pass, not a claim that each fact came from it.
+async fn memory_history(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    use crate::core::{InputOrigin, ModelOutputItem};
+    use std::collections::HashMap;
+
+    let events = state.store.load_for_fold(&id).await.map_err(|e| internal_err(e.to_string()))?;
+    let mut core = CoreState::new(&id);
+    let mut versions = Vec::new();
+    let mut inputs = HashMap::new();
+    for event in &events {
+        if let EventPayload::MemoryUpdated { layer, base_revision, .. } = &event.payload {
+            if core.memory(*layer).revision == *base_revision {
+                core.apply_in_place(event);
+                versions.push((event, core.memory(*layer).locked, core.memory(*layer).content.clone()));
+            }
+        } else {
+            core.apply_in_place(event);
+            if event.payload.sync_channel() == crate::core::SyncChannel::Stream {
+                inputs.insert(event.event_id, event);
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for (event, locked, content) in versions.into_iter().rev() {
+        let EventPayload::MemoryUpdated { layer, base_revision, source, digested_event_ids, .. } =
+            &event.payload else { continue };
+        let mut evidence = Vec::new();
+        for key in digested_event_ids {
+            if core.revoked_event_ids.contains(key) { continue; }
+            let Some(input) = inputs.get(key) else { continue };
+            let text = match &input.payload {
+                EventPayload::InputRecorded { origin: InputOrigin::UserClient, content, .. } => content,
+                EventPayload::AgentStepCompleted { outputs, .. } => {
+                    let Some(text) = outputs.iter().rev().find_map(|item| match item {
+                        ModelOutputItem::Message { text } => Some(text),
+                        _ => None,
+                    }) else { continue };
+                    text
+                }
+                _ => continue,
+            };
+            let Some(exp) = input.payload.experience_id() else { continue };
+            evidence.push(json!({
+                "event_id": key, "experience_id": exp, "time": input.occurred_at,
+                "title": core.experiences.get(&exp).and_then(|x| x.title.as_deref()),
+                "text": text.chars().take(500).collect::<String>()
+            }));
+        }
+        rows.push(json!({
+            "id": event.event_id, "layer": layer, "revision": base_revision + 1,
+            "content": content, "locked": locked, "time": event.occurred_at,
+            "device": event.source_device_id, "source": source, "evidence": evidence,
+        }));
+    }
+    Ok(Json(json!(rows)))
+}
+
 #[derive(Debug, Deserialize)]
 struct PutMemoryBody {
     content: String,
+    expected_revision: Option<u64>,
+    locked: Option<bool>,
 }
 
 async fn put_memory_layer(
@@ -194,6 +258,9 @@ async fn put_memory_layer(
         .map_err(|e| internal_err(e.to_string()))?;
     let core = CoreState::fold(&id, &events);
     let base_revision = core.memory(layer).revision;
+    if body.expected_revision.is_some_and(|revision| revision != base_revision) {
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "Memory changed, reload first"}))));
+    }
     let device_id = state.config_snapshot().device_id;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -211,17 +278,17 @@ async fn put_memory_layer(
             content: body.content,
             base_revision,
             digested_event_ids: vec![],
+            locked: body.locked,
             resolves_conflict_id: None,
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;
 
-    state
-        .store
-        .append_local(envelope)
-        .await
-        .map_err(|e| internal_err(e.to_string()))?;
+    if !state.store.commit_memory(vec![envelope]).await.map_err(|e| internal_err(e.to_string()))? {
+        return Err((StatusCode::CONFLICT, Json(json!({"error": "Memory changed, reload first"}))));
+    }
     state.evict_runtime(&id);
+    state.publish_event(super::ServerPushEvent::StateChanged { character_id: Some(id.clone()) });
     state.coordinator.notify_priority_change();
 
     Ok(Json(json!({

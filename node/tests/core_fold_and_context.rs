@@ -127,6 +127,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
             content: "I am Animus.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -139,6 +140,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
             content: "Learning Rust.".into(),
             base_revision: 0,
             digested_event_ids: vec![Uuid::now_v7()],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -163,6 +165,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
             content: "stale attempt".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: Some(e_conflict.event_id),
         },
     );
@@ -175,6 +178,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
             content: "Learning Rust and building Animus core.".into(),
             base_revision: 1,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: Some(e_conflict.event_id),
         },
     );
@@ -224,6 +228,7 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
             content: "Computational chemistry researcher.".into(),
             base_revision: 0,
             digested_event_ids: vec![e1.event_id],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -265,6 +270,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
             content: "Calm, direct personal agent.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -277,6 +283,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
             content: "Prefers minimal, principled systems.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -289,6 +296,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
             content: "Implementing Animus core in Rust.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -451,6 +459,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
             content: "I am Alpha.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -464,6 +473,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
             content: "I am Beta.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );

@@ -1174,14 +1174,14 @@ impl ClientRpcHandler for ApiState {
                             content,
                             base_revision,
                             digested_event_ids: vec![],
+                            locked: None,
                             resolves_conflict_id: None,
                         },
                     )
                     .map_err(|e| e.to_string())?;
-                    self.store
-                        .append_local(env)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    if !self.store.commit_memory(vec![env]).await.map_err(|e| e.to_string())? {
+                        return Err("Memory changed, reload before editing".into());
+                    }
                     self.evict_runtime(id);
                     self.coordinator.notify_priority_change();
                     self.publish_event(ServerPushEvent::StateChanged {

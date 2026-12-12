@@ -51,6 +51,9 @@ impl ConflictFixEngine {
 
         for conflict in &conflicts {
             let current_doc = working_state.memory(conflict.layer);
+            if current_doc.locked {
+                continue;
+            }
             let prompt = build_fix_prompt(conflict, &current_doc.content);
 
             let outputs = llm
@@ -92,16 +95,17 @@ impl ConflictFixEngine {
                     base_revision: current_doc.revision,
                     source: MemoryUpdateSource::ConflictFix,
                     digested_event_ids: Vec::new(),
+                    locked: None,
                     resolves_conflict_id: Some(conflict.conflict_event_id),
                 },
             )
             .map_err(|e| format!("invalid fix event: {e}"))?;
 
             let event_id = fix_event.event_id;
-            store
-                .append_local(fix_event.clone())
-                .await
-                .map_err(|e| format!("fix engine failed to persist resolution event: {e}"))?;
+            if !store.commit_memory(vec![fix_event.clone()]).await.map_err(|e| e.to_string())? {
+                // Another writer won. Retry from the updated ledger on the next pass.
+                break;
+            }
             working_state.apply_in_place(&fix_event);
 
             resolved_conflict_ids.push(conflict.conflict_event_id);

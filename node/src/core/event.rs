@@ -352,6 +352,9 @@ pub enum EventPayload {
         content: String,
         base_revision: u64,
         digested_event_ids: Vec<Uuid>,
+        /// Only a deliberate user edit may change auto-update protection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locked: Option<bool>,
         resolves_conflict_id: Option<Uuid>,
     },
     ConflictRecorded {
@@ -425,7 +428,10 @@ impl EventPayload {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         match self {
-            EventPayload::MemoryUpdated { layer, source, .. } => {
+            EventPayload::MemoryUpdated { layer, source, locked, .. } => {
+                if locked.is_some() && *source != MemoryUpdateSource::Manual {
+                    return Err(CoreError::ForbiddenMemoryWrite { layer: *layer, source: *source });
+                }
                 // Live agent tool calls may update Layer 1 (Soul) and Layer 3 (UserRecent),
                 // while Layer 2 (UserLongTerm) is reserved for Dreaming, Manual, or ConflictFix.
                 if *source == MemoryUpdateSource::AgentTool
