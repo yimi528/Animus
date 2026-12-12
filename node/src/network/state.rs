@@ -87,6 +87,7 @@ pub struct ApiState {
     wake_state: Arc<Mutex<HashMap<Uuid, WakeEphemeralState>>>,
     /// Startup timestamp used to avoid retroactively firing stale `Once` timers.
     started_at_ms: i64,
+    pub(super) vault_lock: Arc<AsyncMutex<()>>,
 }
 
 impl ApiState {
@@ -153,6 +154,7 @@ impl ApiState {
             personal_node,
             wake_state: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms,
+            vault_lock: Arc::default(),
         }
     }
 

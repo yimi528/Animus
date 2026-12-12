@@ -22,6 +22,7 @@ import { DevicePanel } from "./components/DevicePanel";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { Approvals } from "./components/Approvals";
 import { BackupModal } from "./components/BackupModal";
+import { Vault } from "./components/Vault";
 import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
@@ -666,6 +667,7 @@ export const App: React.FC = () => {
           locale={appearance.locale}
           t={t}
           status={syncStatus}
+          vault={<Vault client={client} locale={appearance.locale} />}
           onClose={() => setBackupModalOpen(false)}
           onUploadExperiences={async (ids) => {
             await runWithErrorSurface(async () => {

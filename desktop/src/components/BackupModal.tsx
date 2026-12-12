@@ -13,6 +13,7 @@ interface BackupModalProps {
   status: BackupSyncStatus | null;
   onClose: () => void;
   onUploadExperiences: (ids: string[]) => Promise<void>;
+  vault: React.ReactNode;
   onFullBackup: (localOnly: boolean) => Promise<void>;
   onRespondMetered: (decision: MeteredDecision, remember: boolean) => Promise<void>;
 }
@@ -24,6 +25,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   status,
   onClose,
   onUploadExperiences,
+  vault,
   onFullBackup,
   onRespondMetered,
 }) => {
@@ -144,6 +146,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             )}
           </div>
 
+          {vault}
           {/* Action buttons */}
           <div className="flex gap-2">
             <button

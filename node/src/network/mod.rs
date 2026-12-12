@@ -11,6 +11,7 @@ pub mod routes_sync;
 mod routes_tasks;
 pub mod jobs;
 pub mod routes_webhooks;
+mod routes_vault;
 pub mod state;
 #[cfg(unix)]
 pub mod shared;
@@ -49,6 +50,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_inbox::router())
         .merge(routes_config::router())
         .merge(routes_plugins::router())
+        .merge(routes_vault::router())
         .merge(routes_characters::router())
         .merge(routes_files::router())
         .merge(routes_p2p::router())
