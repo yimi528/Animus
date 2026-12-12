@@ -1035,3 +1035,84 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     let _ = std::fs::remove_dir_all(dir_vps);
     let _ = std::fs::remove_dir_all(dir_mac);
 }
+
+#[tokio::test]
+async fn shared_jobs_require_cloud_confirmation_and_resume_at_next_checkpoint() {
+    use animus_node::core::jobs::Phase;
+    use animus_node::network::{ApiState, jobs::{NewJob, Command}};
+    use animus_node::runtime::{CharacterConfig, NodeConfig, PluginRegistry};
+    use animus_node::storage::DataPaths;
+
+    let (url, cloud) = spawn_test_cloud().await;
+    let a = open_temp_store();
+    let b = open_temp_store();
+    let node = |device: &str, store: &TempStore| {
+        let mut config = NodeConfig::default_for_root(store.dir.clone());
+        config.device_id = device.into();
+        config.cloud.sync_url = Some(url.clone());
+        let state = ApiState::new(DataPaths::from_root(&store.dir), store.handle.clone(), PluginRegistry::new(), config)
+            .with_cloud_http_client(reqwest::Client::builder().no_proxy().build().unwrap())
+            .with_llm_override(Arc::new(MockMergerLlm { merged_text: device.into() }));
+        state.save_character(&CharacterConfig::new("c","C","test","mock")).unwrap();
+        state
+    };
+    let mac = node("mac", &a);
+    let pc = node("pc", &b);
+    let id = mac.create_job("c", NewJob {
+        title: "two steps".into(), steps: vec!["first".into(),"second".into()],
+        depends_on: None, allow_tools: false,
+    }).await.unwrap();
+    cloud.fail_with_503.store(true, Ordering::SeqCst);
+    assert!(mac.run_next_job("c").await.is_err());
+    assert_eq!(a.jobs("c".into()).await.unwrap()[0].job.phase, Phase::Ready);
+    cloud.fail_with_503.store(false, Ordering::SeqCst);
+    mac.coordinator.sync_priority_once().await.unwrap();
+    assert!(mac.run_next_job("c").await.unwrap());
+    let first = a.jobs("c".into()).await.unwrap().remove(0);
+    assert_eq!(first.job.results, ["mac"]);
+    mac.control_job("c", id, Command {
+        revision: first.revision, action:"handoff".into(), destination:Some("pc".into()),
+    }).await.unwrap();
+    mac.coordinator.sync_priority_once().await.unwrap();
+    pc.coordinator.sync_priority_once().await.unwrap();
+    let paused = b.jobs("c".into()).await.unwrap().remove(0);
+    assert_eq!(paused.job.phase, Phase::Paused);
+    pc.control_job("c", id, Command {
+        revision: paused.revision, action: "resume".into(), destination: None,
+    }).await.unwrap();
+    pc.coordinator.sync_priority_once().await.unwrap();
+    assert!(pc.run_next_job("c").await.unwrap());
+    pc.coordinator.sync_priority_once().await.unwrap();
+    mac.coordinator.sync_priority_once().await.unwrap();
+    let done = a.jobs("c".into()).await.unwrap().remove(0);
+    assert_eq!(done.job.phase, Phase::Done);
+    assert_eq!(done.job.results, ["mac", "pc"]);
+    assert!(!mac.run_next_job("c").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_stalled_renewal_does_not_extend_the_authority_to_work() {
+    use std::time::Duration;
+    let first = Arc::new(AtomicBool::new(true));
+    let app = Router::new().route("/api/v1/leases/acquire", post(move || {
+        let first = first.clone();
+        async move {
+            if !first.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Json(serde_json::json!({
+                "acquired":true,"lease_key":"job","holder_device_id":"mac","expires_at":123
+            }))
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let client = loopback_sync_client(&url);
+    let mut lease = client.acquire_lease_with_watchdog(
+        "job", "mac", Duration::from_secs(1), Duration::from_millis(100),
+    ).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), lease.cancelled()).await.unwrap();
+    assert!(lease.is_cancelled());
+    server.abort();
+}

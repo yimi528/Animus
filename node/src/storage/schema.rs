@@ -36,6 +36,11 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS idx_events_sync_state
             ON events (sync_state, channel, local_seq);
 
+        CREATE TABLE IF NOT EXISTS local_tool_grants (
+            event_id TEXT PRIMARY KEY REFERENCES events(event_id)
+        );
+        CREATE INDEX IF NOT EXISTS job_changes ON events(character_id,json_extract(payload_json,'$.job.id'))
+            WHERE json_extract(payload_json,'$.type')='job_changed';
         CREATE TABLE IF NOT EXISTS task_starts (
             id TEXT PRIMARY KEY,
             character TEXT,

@@ -307,3 +307,81 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
     assert!(saw_reply, "expected character wakeup stream after webhook");
     assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn timer_failure_is_durable_and_stale_commands_cannot_replay_a_step() {
+    use animus_node::core::jobs::Phase;
+    use animus_node::network::jobs::{Command, NewJob};
+    struct Offline;
+    impl LlmProvider for Offline {
+        fn complete<'a>(&'a self, _: ModelRequest<'a>) -> BoxFuture<'a,Result<Vec<ModelOutputItem>,String>> {
+            Box::pin(async { Err("offline".into()) })
+        }
+    }
+    let dir = TempDir::new("wake-failure");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let mut cfg = NodeConfig::default_for_root(dir.path.clone());
+    cfg.device_id = "mac".into();
+    let state = ApiState::new(paths.clone(), store.clone(), PluginRegistry::new(), cfg.clone())
+        .with_llm_override(Arc::new(Offline));
+    state.save_character(&CharacterConfig::new("a","A","hi","mock")).unwrap();
+    register_wake_tools(&state.plugins, "a", "mac", store.clone(), None).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    state.plugins.invoke("wake.create", json!({
+        "name":"test", "prompt":"wake up", "kind":"once", "fire_at_ms":now+1000
+    }), Some("a".to_string())).await.unwrap();
+    assert_eq!(state.evaluate_wake_rules_at(now+1500).await.unwrap(), 1);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let head = store.jobs("a".into()).await.unwrap().remove(0);
+            if head.job.error.is_some() { break head; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(row.job.phase, Phase::Ready);
+    assert_eq!(row.job.attempts, 1);
+    assert_eq!(state.evaluate_wake_rules_at(now+1501).await.unwrap(), 0);
+    let action = |revision, text: &str| Command {revision,action:text.into(),destination:None};
+    state.control_job("a", row.job.id, action(row.revision, "pause")).await.unwrap();
+    assert!(state.control_job("a", row.job.id, action(row.revision, "resume")).await.is_err());
+    let recovered = ApiState::new(paths, store.clone(), PluginRegistry::new(), cfg)
+        .with_llm_override(Arc::new(CountingWakeLlm {calls:AtomicUsize::new(0)}));
+    let paused = store.jobs("a".into()).await.unwrap().remove(0);
+    let dep = recovered.create_job("a", NewJob {title:"after".into(), steps:vec!["then".into()],
+        depends_on:Some(row.job.id), allow_tools:false}).await.unwrap();
+    assert!(!recovered.run_next_job("a").await.unwrap());
+    recovered.control_job("a", row.job.id, action(paused.revision,"resume")).await.unwrap();
+    assert!(recovered.run_next_job("a").await.unwrap());
+    assert!(recovered.run_next_job("a").await.unwrap());
+    let heads = store.jobs("a".into()).await.unwrap();
+    assert_eq!(heads.len(), 2);
+    assert!(heads.iter().all(|h| h.job.phase == Phase::Done));
+    assert_eq!(heads.iter().find(|h| h.job.id == dep).unwrap().job.results, ["Awake #2"]);
+}
+
+#[tokio::test]
+async fn interrupted_tool_step_requires_explicit_review_instead_of_automatic_replay() {
+    use animus_node::core::{EventEnvelope, EventPayload, jobs::Phase};
+    use animus_node::network::jobs::NewJob;
+    let dir = TempDir::new("interrupted-job");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let mut cfg = NodeConfig::default_for_root(dir.path.clone());
+    cfg.device_id = "mac".into();
+    let llm = Arc::new(CountingWakeLlm { calls: AtomicUsize::new(0) });
+    let state = ApiState::new(paths, store.clone(), PluginRegistry::new(), cfg)
+        .with_llm_override(llm.clone());
+    state.save_character(&CharacterConfig::new("a","A","hi","mock")).unwrap();
+    state.create_job("a", NewJob { title:"Job".into(), steps:vec!["write report".into()],
+        depends_on:None, allow_tools:true }).await.unwrap();
+    let mut ready = store.jobs("a".into()).await.unwrap().remove(0);
+    ready.job.start("mac", Uuid::new_v4());
+    let running = EventEnvelope::new(Uuid::now_v7(), "a", 1, "mac",
+        EventPayload::JobChanged { previous:Some(ready.revision), job:Box::new(ready.job) }).unwrap();
+    assert!(store.change_job(running).await.unwrap());
+    assert!(state.run_next_job("a").await.unwrap());
+    assert!(!state.run_next_job("a").await.unwrap());
+    assert_eq!(store.jobs("a".into()).await.unwrap()[0].job.phase, Phase::Review);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 0);
+}

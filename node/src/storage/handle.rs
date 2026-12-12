@@ -56,6 +56,14 @@ enum DbCommand {
         channel: SyncChannel,
         reply: oneshot::Sender<Result<u64, StorageError>>,
     },
+    Jobs {
+        character: String,
+        reply: oneshot::Sender<Result<Vec<super::sqlite::JobHead>, StorageError>>,
+    },
+    ChangeJob {
+        event: EventEnvelope,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
     TaskStart {
         id: String,
         character: Option<String>,
@@ -140,6 +148,12 @@ impl StoreHandle {
                         }
                         DbCommand::GetCursor { channel, reply } => {
                             let _ = reply.send(store.get_cursor(channel));
+                        }
+                        DbCommand::Jobs { character, reply } => {
+                            let _ = reply.send(store.jobs(&character));
+                        }
+                        DbCommand::ChangeJob { event, reply } => {
+                            let _ = reply.send(store.change_job(&event));
                         }
                         DbCommand::TaskStart { id, character, command, reply } => {
                             let _ = reply.send(store.task_start(id, character, command));
@@ -263,6 +277,16 @@ impl StoreHandle {
     pub async fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::GetCursor { channel, reply }, rx).await
+    }
+
+    pub async fn jobs(&self, character: String) -> Result<Vec<super::sqlite::JobHead>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Jobs { character, reply }, rx).await
+    }
+
+    pub async fn change_job(&self, event: EventEnvelope) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::ChangeJob { event, reply }, rx).await
     }
 
     pub(crate) async fn task_start(&self, id: String, character: Option<String>, command: String) -> Result<(), StorageError> {

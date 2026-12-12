@@ -127,6 +127,13 @@ impl CoreState {
                 }
             }
 
+            EventPayload::JobChanged { job, previous } => {
+                // Transfer a due one-shot timer to the durable job queue in one event.
+                if previous.is_none() && job.from_timer {
+                    self.wake_rules.remove(&job.id);
+                }
+            }
+
             EventPayload::ConflictRecorded {
                 layer,
                 rejected_event_id,

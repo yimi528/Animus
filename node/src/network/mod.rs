@@ -7,6 +7,7 @@ pub mod routes_p2p;
 pub mod routes_plugins;
 pub mod routes_sync;
 mod routes_tasks;
+pub mod jobs;
 pub mod routes_webhooks;
 pub mod state;
 #[cfg(unix)]

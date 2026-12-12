@@ -10,6 +10,7 @@ import type {
 } from "./types.js";
 
 const PRIORITY_TYPES = new Set([
+  "job_changed",
   "memory_updated",
   "conflict_recorded",
   "experience_created",
@@ -19,6 +20,7 @@ const PRIORITY_TYPES = new Set([
 ]);
 
 const ALLOWED_CLIENT_EVENT_TYPES = new Set([
+  "job_changed",
   "memory_updated",
   "experience_created",
   "experience_updated",
@@ -129,6 +131,36 @@ export async function handleSync(db: D1Database, req: SyncRequest): Promise<Sync
         conflictedLayers.add(layerKey);
         rejected_event_ids.push(ev.event_id);
       }
+      continue;
+    }
+
+    if (ev.payload.type === "job_changed") {
+      // A successor must name the authoritative predecessor. One SQL statement
+      // arbitrates concurrent claims, stale pause requests and late completions.
+      const job = ev.payload.job as { id?: unknown } | undefined;
+      const prev = ev.payload.previous;
+      if (typeof job?.id !== "string" || !job.id ||
+          (prev != null && typeof prev !== "string") || req.channel !== "priority") {
+        rejected_event_ids.push(ev.event_id);
+        continue;
+      }
+      const claim = await db.prepare(
+        `INSERT OR IGNORE INTO cloud_events
+          (event_id,character_id,channel,occurred_at,source_device_id,payload_json)
+         SELECT ?1, ?2, 'priority', ?3, ?4, ?5
+         WHERE ?6 IS (
+           SELECT event_id FROM cloud_events WHERE character_id=?2
+             AND json_extract(payload_json,'$.type')='job_changed'
+             AND json_extract(payload_json,'$.job.id')=?7
+           ORDER BY cloud_seq DESC LIMIT 1
+         ) RETURNING cloud_seq`,
+      ).bind(ev.event_id, ev.character_id, ev.occurred_at, ev.source_device_id,
+        payloadJson, prev ?? null, job.id).first<{ cloud_seq: number }>();
+      const ack = claim ?? await db.prepare(
+        "SELECT cloud_seq FROM cloud_events WHERE event_id=?1",
+      ).bind(ev.event_id).first<{ cloud_seq: number }>();
+      if (ack) acked.push({ event_id: ev.event_id, cloud_seq: ack.cloud_seq });
+      else rejected_event_ids.push(ev.event_id);
       continue;
     }
 

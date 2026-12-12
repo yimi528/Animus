@@ -20,6 +20,21 @@ pub struct SqliteStore {
     conn: Connection,
 }
 
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct JobHead {
+    pub revision: Uuid,
+    pub synced: bool,
+    pub local_grant: bool,
+    pub job: crate::core::jobs::Job,
+}
+
+const JOB_EVENTS: &str =
+    "SELECT event_id, sync_state, payload_json,
+       EXISTS(SELECT 1 FROM local_tool_grants g WHERE g.event_id=events.event_id)
+     FROM events
+     WHERE character_id=?1 AND sync_state!='rejected'
+       AND json_extract(payload_json,'$.type')='job_changed'";
+
 /// Node-local process metadata. Never enqueue commands for cloud sync or replay.
 #[derive(serde::Serialize, Debug)]
 pub struct TaskSummary {
@@ -33,6 +48,48 @@ pub struct TaskSummary {
 }
 
 impl SqliteStore {
+    pub(super) fn jobs(&self, character: &str) -> Result<Vec<JobHead>, StorageError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{JOB_EVENTS} ORDER BY (sync_state='pending') DESC,cloud_seq DESC,local_seq DESC"
+        ))?;
+        let mut rows = stmt.query([character])?;
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            let payload = serde_json::from_str::<EventPayload>(&row.get::<_,String>(2)?)?;
+            if let EventPayload::JobChanged { job, .. } = payload && seen.insert(job.id) {
+                let revision = Uuid::parse_str(&row.get::<_,String>(0)?)
+                    .map_err(|e| StorageError::CorruptData(e.to_string()))?;
+                result.push(JobHead {
+                    revision, synced: row.get::<_,String>(1)? == "synced",
+                    local_grant: row.get(3)?, job: *job,
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn change_job(&mut self, event: &EventEnvelope) -> Result<bool, StorageError> {
+        event.validate()?;
+        let EventPayload::JobChanged { job, previous } = &event.payload else { return Ok(false) };
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!(
+            "{JOB_EVENTS} AND json_extract(payload_json,'$.job.id')=?2
+             ORDER BY (sync_state='pending') DESC,cloud_seq DESC,local_seq DESC LIMIT 1"
+        );
+        let current = tx.query_row(&sql, params![event.character_id, job.id.to_string()],
+            |row| row.get::<_, String>(0)).optional()?;
+        if current != previous.map(|id| id.to_string()) { return Ok(false); }
+        let result = Self::insert_batch(&tx, std::slice::from_ref(event))?;
+        if result.contains(&AppendOutcome::AlreadyExists) { return Ok(false); }
+        // A cloud event alone never authorizes tool execution on this device.
+        if job.allow_tools && job.phase == crate::core::jobs::Phase::Ready {
+            tx.execute("INSERT INTO local_tool_grants(event_id) VALUES (?1)", [event.event_id.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(super) fn task_start(&self, id: String, character: Option<String>, command: String) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO task_starts(id,character,command) VALUES (?1,?2,?3)",

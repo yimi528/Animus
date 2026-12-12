@@ -361,6 +361,10 @@ pub enum EventPayload {
         cloud_revision: u64,
         local_content: String,
     },
+    JobChanged {
+        previous: Option<Uuid>,
+        job: Box<super::jobs::Job>,
+    },
     ExperienceCreated {
         experience_id: Uuid,
         title: Option<String>,
@@ -449,6 +453,7 @@ impl EventPayload {
                 }
                 validate_tool_call_pairing(outputs, tool_results)
             }
+            EventPayload::JobChanged { job, .. } => job.validate().map_err(CoreError::InvalidJob),
             EventPayload::CompactCheckpoint { model, .. } => {
                 if model.trim().is_empty() {
                     return Err(CoreError::EmptyField("model"));
@@ -521,6 +526,7 @@ impl EventPayload {
         match self {
             EventPayload::MemoryUpdated { .. }
             | EventPayload::ConflictRecorded { .. }
+            | EventPayload::JobChanged { .. }
             | EventPayload::ExperienceCreated { .. }
             | EventPayload::ExperienceUpdated { .. }
             | EventPayload::WakeRuleUpserted { .. }
@@ -534,7 +540,8 @@ impl EventPayload {
 
     pub fn experience_id(&self) -> Option<Uuid> {
         match self {
-            EventPayload::MemoryUpdated { .. }
+            EventPayload::JobChanged { .. }
+            | EventPayload::MemoryUpdated { .. }
             | EventPayload::ConflictRecorded { .. }
             | EventPayload::WakeRuleUpserted { .. }
             | EventPayload::WakeRuleDeleted { .. } => None,
@@ -597,6 +604,7 @@ pub enum CoreError {
     DuplicateToolResultId(String),
     MissingToolResult(String),
     UnexpectedToolResult(String),
+    InvalidJob(String),
     InvalidWakeRule(String),
 }
 
@@ -618,6 +626,7 @@ impl fmt::Display for CoreError {
             CoreError::UnexpectedToolResult(id) => {
                 write!(f, "tool result `{id}` does not match any tool call in step")
             }
+            CoreError::InvalidJob(msg) => write!(f, "invalid job: {msg}"),
             CoreError::InvalidWakeRule(msg) => write!(f, "invalid wake rule: {msg}"),
         }
     }

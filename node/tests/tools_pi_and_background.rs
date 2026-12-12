@@ -404,3 +404,29 @@ async fn sandbox_enforces_max_attachments_per_exec() {
         "unexpected error: {err}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pausing_a_live_shell_prevents_progress_until_resumed() {
+    let dir = TempDir::new("shell-pause");
+    let (tx, mut rx) = mpsc::channel(2);
+    let manager = register_coding_tools(&PluginRegistry::new(), dir.path.clone(),
+        dir.path.join("blobs"), Some(tx)).unwrap();
+    let started = manager.run_bash(
+        "echo ready; sleep 0.7; echo resumed".into(), None, 1, true, None,
+    ).await.unwrap();
+    let id = started["task_id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !manager.status(id).unwrap()["output_tail"].as_str().unwrap().contains("ready") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    manager.set_paused(id, true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(950)).await;
+    assert_eq!(manager.live_status(id), Some("paused"));
+    assert!(rx.try_recv().is_err());
+    manager.set_paused(id, false).await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await.unwrap().unwrap();
+    assert!(done.tail_output.contains("resumed"));
+    assert!(manager.set_paused(id, true).await.is_err());
+}

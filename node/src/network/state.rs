@@ -69,6 +69,7 @@ pub struct ApiState {
     pub peers: PeerStore,
     pub p2p: Option<P2pNode>,
     pub task_manager: Option<crate::runtime::BackgroundTaskManager>,
+    pub(crate) active_jobs: Arc<Mutex<HashSet<String>>>,
     pub coordinator: BackgroundCoordinator,
     /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
     /// stays warm across turns and same-character messages/wakeups serialize cleanly.
@@ -137,6 +138,7 @@ impl ApiState {
             peers,
             p2p: None,
             task_manager: None,
+            active_jobs: Arc::default(),
             coordinator,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             stale_runtimes: Arc::new(Mutex::new(HashSet::new())),
@@ -555,7 +557,10 @@ impl ApiState {
                 if *wake_shutdown.borrow() {
                     break;
                 }
-                let _ = wake_state.evaluate_wake_rules_once().await;
+                if let Err(e) = wake_state.evaluate_wake_rules_once().await {
+                    eprintln!("Wake scheduler: {e}");
+                }
+                wake_state.start_due_jobs();
             }
         });
     }
@@ -590,12 +595,24 @@ impl ApiState {
         character_id: &str,
         trigger_text: String,
     ) -> Result<(), String> {
+        self.run_job_turn(character_id, trigger_text, Arc::default()).await.map(|_| ())
+    }
+
+    pub(crate) async fn run_job_turn(
+        &self,
+        character_id: &str,
+        trigger_text: String,
+        effects: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<crate::runtime::TurnOutcome>, String> {
         let rt_arc = self.get_or_load_runtime(character_id).await?;
         let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
         let forward_state = self.clone();
         let forward_cid = character_id.to_string();
         let forward_task = tokio::spawn(async move {
             while let Some(ev) = stream_rx.recv().await {
+                if matches!(ev, RuntimeStreamEvent::ToolStarted { .. }) {
+                    effects.store(true, std::sync::atomic::Ordering::Release);
+                }
                 forward_state.publish_event(ServerPushEvent::CharacterStream {
                     character_id: forward_cid.clone(),
                     event: ev,
@@ -617,7 +634,7 @@ impl ApiState {
         drop(rt);
         drop(stream_tx);
         let _ = forward_task.await;
-        res.map(|_| ())
+        res
     }
 
     /// Evaluates all characters' synced `wake_rules` once and spawns wakeups for
@@ -660,12 +677,7 @@ impl ApiState {
                         }
                         // Stale one-shot rule older than 5 minutes on cold start: do not retroactively fire.
                         const STALE_GRACE_MS: i64 = 5 * 60 * 1000;
-                        if *fire_at_ms < self.started_at_ms.saturating_sub(STALE_GRACE_MS) {
-                            let _ = self
-                                .append_wake_deleted(&ch.character_id, &this_device, now_ms, rule.rule_id)
-                                .await;
-                            continue;
-                        }
+                        let missed = *fire_at_ms < self.started_at_ms.saturating_sub(STALE_GRACE_MS);
                         if !self
                             .acquire_global_wake_lease(
                                 &ch.character_id,
@@ -679,15 +691,16 @@ impl ApiState {
                         {
                             continue;
                         }
-                        let _ = self
-                            .append_wake_deleted(&ch.character_id, &this_device, now_ms, rule.rule_id)
-                            .await;
                         let text = format!(
                             "[wake:once] rule=\"{}\" id={} device={}\nprompt: {}",
                             rule.name, rule.rule_id, this_device, rule.prompt
                         );
-                        self.spawn_external_wake(ch.character_id.clone(), text);
-                        fired_count += 1;
+                        if self.enqueue_timer(&ch.character_id, rule.rule_id, &rule.name, text, missed).await? {
+                            if !missed {
+                                fired_count += 1;
+                                self.start_due_jobs();
+                            }
+                        }
                     }
                     WakeTriggerKind::Interval {
                         every_secs,
@@ -831,29 +844,6 @@ impl ApiState {
             cloud.acquire_lease(&key, device_id, ttl_secs).await,
             Ok(resp) if resp.acquired
         )
-    }
-
-    async fn append_wake_deleted(
-        &self,
-        character_id: &str,
-        device_id: &str,
-        now_ms: i64,
-        rule_id: Uuid,
-    ) -> Result<(), String> {
-        let env = EventEnvelope::new(
-            Uuid::now_v7(),
-            character_id,
-            now_ms,
-            device_id,
-            EventPayload::WakeRuleDeleted { rule_id },
-        )
-        .map_err(|e| format!("invalid WakeRuleDeleted: {e}"))?;
-        self.store
-            .append_local(env)
-            .await
-            .map_err(|e| format!("failed to append WakeRuleDeleted: {e}"))?;
-        self.coordinator.notify_priority_change();
-        Ok(())
     }
 
     pub fn config_file_path(&self) -> PathBuf {
