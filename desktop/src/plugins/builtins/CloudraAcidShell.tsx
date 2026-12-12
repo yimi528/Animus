@@ -62,6 +62,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   appearance,
   onChangeAppearance,
   sections,
+  usagePanel,
   onChangeSections,
   nodeOnline,
   nodeConfig,
@@ -926,6 +927,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                   {nodeConfig?.llm.api_key_set ? t.configured : t.notSet}
                 </span>
               </button>
+              {usagePanel}
               {providerOpen && (
                 <div className="space-y-2">
                   <label className="block space-y-1">

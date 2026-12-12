@@ -28,6 +28,7 @@ import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { MemoryStudio } from "./components/MemoryStudio";
 import { RightInspector } from "./components/RightInspector";
+import { ModelUsage } from "./components/ModelUsage";
 import { MESSAGES } from "./i18n";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
 import type {
@@ -465,6 +466,7 @@ export const App: React.FC = () => {
     appearance,
     onChangeAppearance: setAppearance,
     sections,
+    usagePanel: <ModelUsage client={client} locale={appearance.locale} refresh={refreshGlobal} />,
     onChangeSections: handleChangeSections,
     nodeOnline,
     nodeConfig,
@@ -606,6 +608,7 @@ export const App: React.FC = () => {
               appearance={appearance}
               onChangeAppearance={setAppearance}
               sections={sections}
+              usagePanel={shellProps.usagePanel}
               onChangeSections={handleChangeSections}
               uiPlugins={uiPlugins}
               activePlugin={activePlugin}
