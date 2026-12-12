@@ -40,6 +40,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onCreateCharacter,
   onSend,
   onStop,
+  search,
   onRevoke,
   attachedFiles,
   onPickFiles,
@@ -528,6 +529,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             >
               theme:{caffeineTheme}
             </button>
+            {search}
             <button
               type="button"
               onClick={() => onChangeSections({ rightOpen: !rightOpen })}

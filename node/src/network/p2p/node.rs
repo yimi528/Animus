@@ -624,7 +624,7 @@ async fn dispatch_request(
         } => {
             if matches!(
                 tool_name.as_str(),
-                "memory.update_recent" | "experience.create" | "experience.update"
+                "memory.update_recent" | "experience.create" | "experience.update" | "experience.search"
             ) {
                 return RpcResponse::Error {
                     code: "forbidden".to_string(),

@@ -39,6 +39,11 @@ enum DbCommand {
         experience_id: Uuid,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
     },
+    Search {
+        character: String,
+        query: super::sqlite::ExperienceQuery,
+        reply: oneshot::Sender<Result<Vec<super::sqlite::SearchHit>, StorageError>>,
+    },
     ListPending {
         channel: SyncChannel,
         limit: usize,
@@ -103,6 +108,9 @@ impl StoreHandle {
                         } => {
                             let _ = reply
                                 .send(store.load_experience_stream(&character_id, experience_id));
+                        }
+                        DbCommand::Search { character, query, reply } => {
+                            let _ = reply.send(store.search_experiences(&character, query));
                         }
                         DbCommand::ListPending {
                             channel,
@@ -192,6 +200,15 @@ impl StoreHandle {
             rx,
         )
         .await
+    }
+
+    pub async fn search_experiences(
+        &self,
+        character: String,
+        query: super::sqlite::ExperienceQuery,
+    ) -> Result<Vec<super::sqlite::SearchHit>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Search { character, query, reply }, rx).await
     }
 
     pub async fn list_pending(
