@@ -187,6 +187,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             content: "I am Animus.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -199,6 +200,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             content: "stale local recent".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -211,6 +213,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             content: "local pending long term".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -231,6 +234,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             content: "bad".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     };
@@ -258,6 +262,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             content: "authoritative cloud recent".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );

@@ -593,6 +593,7 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
             base_revision: 0,
             source: MemoryUpdateSource::Dreaming,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     )
@@ -608,6 +609,7 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
             base_revision: 0,
             source: MemoryUpdateSource::AgentTool,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     )
@@ -676,6 +678,7 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
             base_revision: 2,
             source: MemoryUpdateSource::ConflictFix,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: Some(conflict_id),
         },
     )
@@ -1014,6 +1017,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
                     base_revision: 0,
                     source: MemoryUpdateSource::AgentTool,
                     digested_event_ids: vec![],
+                    locked: None,
                     resolves_conflict_id: None,
                 },
             )

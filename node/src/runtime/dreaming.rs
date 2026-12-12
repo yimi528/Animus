@@ -57,11 +57,12 @@ impl DreamingEngine {
             .iter()
             .filter(|ev| {
                 ev.payload.sync_channel() == SyncChannel::Stream
+                    && !state.revoked_event_ids.contains(&ev.event_id)
                     && !already_digested.contains(&ev.event_id)
             })
             .collect();
 
-        if undigested.is_empty() {
+        if undigested.is_empty() || MemoryLayer::ALL.iter().all(|&l| state.memory(l).locked) {
             return Ok(DreamOutcome::SkippedNoNewEvents);
         }
 
@@ -94,7 +95,7 @@ impl DreamingEngine {
         let mut batch = Vec::new();
         let mut updated_layers = Vec::new();
 
-        if let Some(soul) = proposal.soul {
+        if let Some(soul) = proposal.soul && !state.memory(MemoryLayer::Soul).locked {
             let trimmed = soul.trim();
             if !trimmed.is_empty() && trimmed != state.memory(MemoryLayer::Soul).content.trim() {
                 let base_rev = state.memory(MemoryLayer::Soul).revision;
@@ -110,6 +111,7 @@ impl DreamingEngine {
                             content: soul,
                             base_revision: base_rev,
                             digested_event_ids: digested_ids.clone(),
+                            locked: None,
                             resolves_conflict_id: None,
                         },
                     )
@@ -119,7 +121,7 @@ impl DreamingEngine {
             }
         }
 
-        if let Some(long_term) = proposal.user_long_term {
+        if let Some(long_term) = proposal.user_long_term && !state.memory(MemoryLayer::UserLongTerm).locked {
             let base_rev = state.memory(MemoryLayer::UserLongTerm).revision;
             batch.push(
                 EventEnvelope::new(
@@ -133,6 +135,7 @@ impl DreamingEngine {
                         content: long_term,
                         base_revision: base_rev,
                         digested_event_ids: digested_ids.clone(),
+                        locked: None,
                         resolves_conflict_id: None,
                     },
                 )
@@ -141,35 +144,38 @@ impl DreamingEngine {
             updated_layers.push(MemoryLayer::UserLongTerm);
         }
 
-        // Always record `digested_event_ids` on UserRecent (keeping existing content if unchanged)
-        // so these events are marked digested even if only one layer changed.
-        let recent_content = proposal
-            .user_recent
-            .unwrap_or_else(|| state.memory(MemoryLayer::UserRecent).content.clone());
-        let recent_rev = state.memory(MemoryLayer::UserRecent).revision;
-        batch.push(
-            EventEnvelope::new(
-                Uuid::now_v7(),
-                character_id,
-                now_ms,
-                device_id,
+        // Keep a digestion marker even when recent memory is protected.
+        let marker = if !state.memory(MemoryLayer::UserRecent).locked {
+            Some(MemoryLayer::UserRecent)
+        } else if batch.is_empty() {
+            MemoryLayer::ALL.into_iter().find(|&layer| !state.memory(layer).locked)
+        } else {
+            None
+        };
+        if let Some(layer) = marker {
+            let doc = state.memory(layer);
+            let content = if layer == MemoryLayer::UserRecent {
+                proposal.user_recent.unwrap_or_else(|| doc.content.clone())
+            } else {
+                doc.content.clone()
+            };
+            batch.push(EventEnvelope::new(
+                Uuid::now_v7(), character_id, now_ms, device_id,
                 EventPayload::MemoryUpdated {
-                    layer: MemoryLayer::UserRecent,
+                    layer,
                     source: MemoryUpdateSource::Dreaming,
-                    content: recent_content,
-                    base_revision: recent_rev,
+                    content,
+                    base_revision: doc.revision,
                     digested_event_ids: digested_ids.clone(),
+                    locked: None,
                     resolves_conflict_id: None,
                 },
-            )
-            .map_err(|e| format!("invalid dreaming recent event: {e}"))?,
-        );
-        updated_layers.push(MemoryLayer::UserRecent);
-
-        store
-            .append_local_batch(batch)
-            .await
-            .map_err(|e| format!("dreaming failed to persist memory updates: {e}"))?;
+            ).map_err(|e| e.to_string())?);
+            updated_layers.push(layer);
+        }
+        if !store.commit_memory(batch).await.map_err(|e| e.to_string())? {
+            return Err("Memory changed during Dreaming, retry with current revisions".into());
+        }
 
         Ok(DreamOutcome::Updated {
             digested_count: digested_ids.len(),
