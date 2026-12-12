@@ -16,6 +16,7 @@ import {
   type PublicNodeConfig,
 } from "@animus/client";
 import { createElectronApiFetch } from "./ipcFetch";
+import { DevicePanel } from "./components/DevicePanel";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
 import { PluginManagerModal } from "./components/PluginManagerModal";
@@ -612,6 +613,7 @@ export const App: React.FC = () => {
           characterName={selectedChar?.display_name || "Animus"}
           identity={identity}
           peers={peers}
+          devicePanel={<DevicePanel client={client} peers={peers} locale={appearance.locale} refresh={refreshGlobal} />}
           onClose={() => setActivityModalOpen(false)}
           onAddPeer={async (peerId: string, label: string, scopes: PeerScope[]) => {
             await runWithErrorSurface(async () => {

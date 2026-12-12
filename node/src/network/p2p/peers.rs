@@ -41,10 +41,18 @@ pub enum AuthResult {
     ForbiddenScope,
 }
 
+/// Volatile hand-off only. Restart, cancellation or a new invitation invalidates the token.
+struct Invitation {
+    token: Uuid,
+    expires: std::time::Instant,
+    candidate: Option<String>,
+}
+
 /// Persistent paired-peer allowlist (`peers.json`) with hot updates.
 #[derive(Clone)]
 pub struct PeerStore {
     path: PathBuf,
+    invitation: Arc<std::sync::Mutex<Option<Invitation>>>,
     peers: Arc<RwLock<BTreeMap<String, PeerRecord>>>,
 }
 
@@ -64,8 +72,66 @@ impl PeerStore {
 
         Ok(Self {
             path,
+            invitation: Arc::default(),
             peers: Arc::new(RwLock::new(initial)),
         })
+    }
+
+    pub fn invite(&self) -> Uuid {
+        let token = Uuid::new_v4();
+        *self.invitation.lock().unwrap() = Some(Invitation {
+            token, candidate: None,
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(120),
+        });
+        token
+    }
+
+    pub(super) fn claim(&self, token: Uuid, remote: &str) -> bool {
+        let mut guard = self.invitation.lock().unwrap();
+        let Some(slot) = guard.as_mut() else { return false };
+        if slot.token != token || std::time::Instant::now() >= slot.expires {
+            return false;
+        }
+        if let Some(candidate) = &slot.candidate {
+            return candidate == remote;
+        }
+        if self.peers.read().unwrap().contains_key(remote) {
+            return false;
+        }
+        slot.candidate = Some(remote.to_owned());
+        true
+    }
+
+    pub fn candidate(&self, token: Uuid) -> Option<Option<String>> {
+        self.invitation.lock().unwrap().as_ref()
+            .filter(|i| i.token == token && std::time::Instant::now() < i.expires)
+            .map(|i| i.candidate.clone())
+    }
+
+    pub fn finish_invite(&self, token: Uuid, accept: Option<&str>) -> Result<(), String> {
+        let mut guard = self.invitation.lock().unwrap();
+        let slot = guard.as_ref().filter(|i| i.token == token).ok_or("Invalid invitation")?;
+        if let Some(id) = accept {
+            if slot.candidate.as_deref() != Some(id) || std::time::Instant::now() >= slot.expires {
+                return Err("Candidate changed or invitation expired".into());
+            }
+            let mut peers = self.peers.write().unwrap();
+            if peers.contains_key(id) {
+                return Err("Already paired".into());
+            }
+            let mut next = peers.clone();
+            next.insert(id.to_owned(), PeerRecord {
+                peer_id: id.to_owned(),
+                label: format!("Android · {}", id.chars().take(8).collect::<String>()),
+                scopes: [PeerScope::Capabilities, PeerScope::ClientChat].into_iter().collect(),
+                endpoint_addr: None,
+                added_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
+            });
+            save_peers_atomic(&self.path, &next.values().cloned().collect::<Vec<_>>())?;
+            *peers = next;
+        }
+        *guard = None;
+        Ok(())
     }
 
     pub fn upsert_peer(

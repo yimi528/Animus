@@ -716,6 +716,28 @@ async fn p2p_client_rpc_lists_characters_updates_soul_and_enforces_pairing() {
         .unwrap();
     assert!(matches!(denied, RpcResponse::Error { ref code, .. } if code == "unauthorized"));
 
+    let claim = |token: Uuid| RpcRequest::ClientCall {
+        action: "request_pairing".to_string(),
+        payload_json: json!({"token": token}).to_string(),
+    };
+    let expired = peers_host.invite();
+    let token = peers_host.invite();
+    let wrong = node_phone.call_peer(node_host.endpoint_addr(), claim(expired)).await.unwrap();
+    assert!(matches!(wrong, RpcResponse::Error { .. }));
+    let pending = node_phone.call_peer(node_host.endpoint_addr(), claim(token)).await.unwrap();
+    assert!(matches!(pending, RpcResponse::ClientJson { .. }));
+    assert_eq!(peers_host.candidate(token), Some(Some(node_phone.endpoint_id())));
+    assert!(peers_host.list_peers().is_empty());
+    assert!(peers_host.finish_invite(token, Some("wrong-device")).is_err());
+    peers_host.finish_invite(token, Some(&node_phone.endpoint_id())).unwrap();
+    let record = peers_host.resolve(&node_phone.endpoint_id()).unwrap();
+    assert_eq!(record.scopes.len(), 2);
+    assert!(record.scopes.contains(&PeerScope::ClientChat));
+    assert!(record.scopes.contains(&PeerScope::Capabilities));
+    let replay = node_phone.call_peer(node_host.endpoint_addr(), claim(token)).await.unwrap();
+    assert!(matches!(replay, RpcResponse::Error { .. }));
+    assert!(peers_host.finish_invite(token, Some(&node_phone.endpoint_id())).is_err());
+
     // Pair phone with only `Capabilities`: node metadata is allowed, but chat & admin are forbidden.
     peers_host
         .upsert_peer(node_phone.endpoint_id(), "android-phone", [PeerScope::Capabilities])

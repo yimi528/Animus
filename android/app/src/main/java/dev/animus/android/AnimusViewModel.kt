@@ -124,6 +124,10 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 hosts = updated,
                 activeHostId = cleaned,
+                hostOnline = false,
+                route = ScreenRoute.CharacterList,
+                messages = emptyList(),
+                characters = cache.loadCharacters(cleaned),
                 showPairingSheet = false,
                 errorBanner = null,
             )
@@ -136,6 +140,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         _ui.update {
             it.copy(
                 activeHostId = endpointId,
+                hostOnline = false,
+                characters = cache.loadCharacters(endpointId),
                 showPairingSheet = false,
                 route = ScreenRoute.CharacterList,
                 messages = emptyList(),
@@ -159,7 +165,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 hosts = remaining,
                 activeHostId = nextActive,
                 hostOnline = false,
-                characters = if (nextActive == null) emptyList() else it.characters,
+                characters = nextActive?.let { host -> cache.loadCharacters(host) }.orEmpty(),
             )
         }
         if (nextActive != null) {
@@ -167,12 +173,21 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var refreshJob: kotlinx.coroutines.Job? = null
+
+    fun reconnectIfNeeded() {
+        if (_ui.value.activeHost != null && _ui.value.irohReady && !_ui.value.loading &&
+            !_ui.value.hostOnline && !_ui.value.isStreaming) refreshHostAndCharacters()
+    }
+
     fun refreshHostAndCharacters() {
         val host = _ui.value.activeHost ?: return
         if (!_ui.value.irohReady) return
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _ui.update { it.copy(loading = true, errorBanner = null) }
             val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info", directAddr = host.directAddr)
+            if (_ui.value.activeHostId != host.endpointId) return@launch
             infoRes.onSuccess { info ->
                 if (info.optBoolean("recoverable_chat")) legacyHosts.remove(host.endpointId)
                 else legacyHosts.add(host.endpointId)
@@ -195,6 +210,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
 
             IrohBridge.clientCall(host.endpointId, "list_characters", directAddr = host.directAddr)
                 .onSuccess { data ->
+                    if (_ui.value.activeHostId != host.endpointId) return@launch
                     val arr = data.optJSONArray("characters")
                     val list = mutableListOf<CharacterItem>()
                     if (arr != null) {

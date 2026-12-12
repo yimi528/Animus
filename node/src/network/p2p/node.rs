@@ -539,6 +539,22 @@ async fn dispatch_request(
     notify_tx: Option<&mpsc::Sender<IncomingNotification>>,
     client_handler: Option<&dyn ClientRpcHandler>,
 ) -> RpcResponse {
+    // Before pairing, the only permitted action is to present a short-lived
+    // invitation. Identity always comes from the authenticated QUIC connection.
+    if let RpcRequest::ClientCall { action, payload_json } = &request
+        && action == "request_pairing"
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Claim { token: uuid::Uuid }
+        if payload_json.len() <= 128
+            && let Ok(claim) = serde_json::from_str::<Claim>(payload_json)
+            && peers.claim(claim.token, remote_peer_id)
+        {
+            return RpcResponse::ClientJson { body_json: r#"{"pending":true}"#.to_string() };
+        }
+        return RpcResponse::Error { code: "unauthorized".into(), message: "Invalid, used or expired invitation".into() };
+    }
     match peers.check_auth(remote_peer_id, request.required_scope()) {
         AuthResult::Allowed => {}
         AuthResult::UnauthorizedPeer => {
