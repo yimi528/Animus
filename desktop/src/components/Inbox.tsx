@@ -44,7 +44,8 @@ export function Inbox({ client, locale, online }: { client: AnimusClient; locale
         seen.current = new Set(rows.map(row => row.id));
         setItems(rows);
         setError("");
-        if (notify && hasNew && typeof Notification !== "undefined" && Notification.permission === "granted") {
+        const delegated = Number(document.documentElement.dataset.animusMutedUntil || 0) > Date.now();
+        if (notify && !delegated && hasNew && typeof Notification !== "undefined" && Notification.permission === "granted") {
           // Never put model text or tool output on the lock screen.
           new Notification("Animus", { body: t.new, tag: "animus-inbox" });
         }
