@@ -56,6 +56,7 @@ impl RpcRequest {
                 "list_characters" | "get_active_stream" | "accept_mobile_chat" => {
                     PeerScope::ClientChat
                 }
+                "list_inbox" | "read_inbox" | "wait_inbox" => PeerScope::ClientInbox,
                 "get_memory"
                 | "put_memory"
                 | "create_character"

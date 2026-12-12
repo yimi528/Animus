@@ -398,6 +398,10 @@ pub enum EventPayload {
         #[serde(default)]
         reason: Option<String>,
     },
+    InboxReceipt {
+        message_id: Uuid,
+        read: bool,
+    },
     WakeRuleUpserted {
         rule: WakeRule,
     },
@@ -523,6 +527,7 @@ impl EventPayload {
             | EventPayload::ConflictRecorded { .. }
             | EventPayload::ExperienceCreated { .. }
             | EventPayload::ExperienceUpdated { .. }
+            | EventPayload::InboxReceipt { .. }
             | EventPayload::WakeRuleUpserted { .. }
             | EventPayload::WakeRuleDeleted { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
@@ -536,6 +541,7 @@ impl EventPayload {
         match self {
             EventPayload::MemoryUpdated { .. }
             | EventPayload::ConflictRecorded { .. }
+            | EventPayload::InboxReceipt { .. }
             | EventPayload::WakeRuleUpserted { .. }
             | EventPayload::WakeRuleDeleted { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }

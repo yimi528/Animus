@@ -817,6 +817,15 @@ async fn p2p_client_rpc_lists_characters_updates_soul_and_enforces_pairing() {
         )
         .unwrap();
 
+    let inbox = RpcRequest::ClientCall { action: "list_inbox".into(), payload_json: "{}".into() };
+    let denied = node_phone.call_peer(node_host.endpoint_addr(), inbox.clone()).await.unwrap();
+    assert!(matches!(denied, RpcResponse::Error { code, .. } if code == "forbidden"));
+    peers_host.upsert_peer(node_phone.endpoint_id(), "android-phone", [
+        PeerScope::ClientAdmin, PeerScope::ClientInbox, PeerScope::ClientChat, PeerScope::Capabilities,
+    ]).unwrap();
+    let reply = node_phone.call_peer(node_host.endpoint_addr(), inbox).await.unwrap();
+    assert!(matches!(reply, RpcResponse::ClientJson { body_json } if body_json.contains("messages")));
+
     let put_soul = node_phone
         .call_peer(
             node_host.endpoint_addr(),

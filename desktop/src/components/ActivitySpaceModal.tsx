@@ -325,6 +325,11 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
                     </button>
                   );
                 })}
+                <button type="button" onClick={() => toggleScope("client_inbox")}
+                  aria-pressed={selectedScopes.includes("client_inbox")}
+                  className="px-2 py-0.5 rounded border border-[var(--border)] text-[11px] cursor-pointer aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]">
+                  {t.scopeLabels.client_inbox}
+                </button>
               </div>
             </div>
             <button

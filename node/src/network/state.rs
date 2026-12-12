@@ -147,6 +147,25 @@ impl ApiState {
         }
     }
 
+    pub async fn mark_read(&self, id: Uuid) -> Result<bool, String> {
+        let rows = self.store.inbox().await.map_err(|e| e.to_string())?;
+        let Some(row) = rows.into_iter().find(|row| row.id == id.to_string()) else {
+            return Ok(false);
+        };
+        if !row.read {
+            let receipt = EventEnvelope::new(
+                Uuid::now_v7(), row.character.clone(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
+                self.config_snapshot().device_id,
+                EventPayload::InboxReceipt { message_id: id, read: true },
+            ).map_err(|e| e.to_string())?;
+            self.store.append_local(receipt).await.map_err(|e| e.to_string())?;
+            self.coordinator.notify_priority_change();
+            self.publish_event(ServerPushEvent::StateChanged { character_id: Some(row.character) });
+        }
+        Ok(true)
+    }
+
     pub fn with_api_token(mut self, token: impl Into<String>) -> Self {
         let token = token.into();
         if !token.trim().is_empty() {
@@ -978,6 +997,35 @@ impl ClientRpcHandler for ApiState {
             };
 
             let out = match action {
+                "list_inbox" => {
+                    let messages = self.store.inbox().await.map_err(|e| e.to_string())?;
+                    serde_json::json!({ "messages": messages })
+                }
+                "read_inbox" => {
+                    let id = serde_json::from_value(payload["id"].clone()).map_err(|_| "Invalid message ID")?;
+                    serde_json::json!({ "ok": self.mark_read(id).await? })
+                }
+                "wait_inbox" => {
+                    // Subscribe first so no completed reply can be missed between the
+                    // initial check and waiting. The mobile transport times out at 25s.
+                    let mut changes = self.subscribe_events();
+                    let known = payload["latest"].as_str().unwrap_or("");
+                    let mut rows = self.store.inbox().await.map_err(|e| e.to_string())?;
+                    if rows.first().map(|r| r.id.as_str()).unwrap_or("") == known {
+                        let _ = tokio::time::timeout(Duration::from_secs(14), async {
+                            while let Ok(ev) = changes.recv().await {
+                                if matches!(ev, ServerPushEvent::CharacterStream {
+                                    event: RuntimeStreamEvent::TurnCompleted { .. }, ..
+                                } | ServerPushEvent::StateChanged { .. }) { break; }
+                            }
+                        }).await;
+                        rows = self.store.inbox().await.map_err(|e| e.to_string())?;
+                    }
+                    let summaries: Vec<_> = rows.iter().map(|row| serde_json::json!({
+                        "id":row.id, "character":row.character, "read":row.read, "time":row.time,
+                    })).collect();
+                    serde_json::json!({"messages":summaries})
+                }
                 "accept_mobile_chat" => {
                     #[derive(Deserialize)]
                     struct Submission {

@@ -18,7 +18,7 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Vec<InboxItem>>, Sta
 }
 
 async fn mark_read(State(state): State<ApiState>, Path(id): Path<Uuid>) -> Result<Json<bool>, StatusCode> {
-    match state.store.mark_read(id).await {
+    match state.mark_read(id).await {
         Ok(true) => Ok(Json(true)),
         Ok(false) => Err(StatusCode::NOT_FOUND),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),

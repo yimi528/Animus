@@ -22,16 +22,8 @@ enum DbCommand {
         events: Vec<EventEnvelope>,
         reply: oneshot::Sender<Result<Vec<AppendOutcome>, StorageError>>,
     },
-    ProactiveReply {
-        event: EventEnvelope,
-        reply: oneshot::Sender<Result<(), StorageError>>,
-    },
     ListInbox {
         reply: oneshot::Sender<Result<Vec<super::sqlite::InboxItem>, StorageError>>,
-    },
-    MarkRead {
-        id: Uuid,
-        reply: oneshot::Sender<Result<bool, StorageError>>,
     },
     AcceptChatInput {
         events: Vec<EventEnvelope>,
@@ -95,14 +87,8 @@ impl StoreHandle {
                         DbCommand::AppendLocalBatch { events, reply } => {
                             let _ = reply.send(store.append_local_batch(&events));
                         }
-                        DbCommand::ProactiveReply { event, reply } => {
-                            let _ = reply.send(store.append_reply(event));
-                        }
                         DbCommand::ListInbox { reply } => {
                             let _ = reply.send(store.inbox());
-                        }
-                        DbCommand::MarkRead { id, reply } => {
-                            let _ = reply.send(store.mark_read(id));
                         }
                         DbCommand::AcceptChatInput { events, reply } => {
                             let _ = reply.send(store.accept_chat_input(&events));
@@ -171,19 +157,9 @@ impl StoreHandle {
             .await
     }
 
-    pub(crate) async fn append_reply(&self, event: EventEnvelope) -> Result<(), StorageError> {
-        let (reply, rx) = oneshot::channel();
-        self.send(DbCommand::ProactiveReply { event, reply }, rx).await
-    }
-
     pub async fn inbox(&self) -> Result<Vec<super::sqlite::InboxItem>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::ListInbox { reply }, rx).await
-    }
-
-    pub async fn mark_read(&self, id: Uuid) -> Result<bool, StorageError> {
-        let (reply, rx) = oneshot::channel();
-        self.send(DbCommand::MarkRead { id, reply }, rx).await
     }
 
     pub async fn accept_chat_input(&self, events: Vec<EventEnvelope>) -> Result<Option<Uuid>, StorageError> {

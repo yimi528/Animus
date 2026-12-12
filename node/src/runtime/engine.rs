@@ -595,8 +595,11 @@ impl CharacterRuntime {
             if proactive && !has_tool_calls && outputs.iter().any(|item| {
                 matches!(item, ModelOutputItem::Message { text } if !text.trim().is_empty())
             }) {
-                self.store.append_reply(step_event.clone()).await.map_err(|e| e.to_string())?;
-                self.apply_committed(&[step_event]);
+                let receipt = self.make_envelope(EventPayload::InboxReceipt {
+                    message_id: step_event_id,
+                    read: false,
+                })?;
+                self.commit_events(vec![step_event, receipt]).await?;
             } else {
                 self.commit_events(vec![step_event]).await?;
             }

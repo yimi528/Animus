@@ -14,6 +14,7 @@ const PRIORITY_TYPES = new Set([
   "conflict_recorded",
   "experience_created",
   "experience_updated",
+  "inbox_receipt",
   "wake_rule_upserted",
   "wake_rule_deleted",
 ]);
@@ -22,6 +23,7 @@ const ALLOWED_CLIENT_EVENT_TYPES = new Set([
   "memory_updated",
   "experience_created",
   "experience_updated",
+  "inbox_receipt",
   "wake_rule_upserted",
   "wake_rule_deleted",
   "input_recorded",

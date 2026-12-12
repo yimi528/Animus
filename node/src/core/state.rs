@@ -258,6 +258,7 @@ impl CoreState {
                 }
             }
 
+            EventPayload::InboxReceipt { .. } => {}
             EventPayload::WakeRuleUpserted { rule } => {
                 self.wake_rules.insert(rule.rule_id, rule.clone());
             }
