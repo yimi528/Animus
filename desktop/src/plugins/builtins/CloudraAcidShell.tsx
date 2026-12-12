@@ -89,6 +89,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onPickFiles,
   onAddAttachedFiles,
   onRemoveAttachedFile,
+  skills,
   onSaveCharacter,
   onDeleteCharacter,
   onSaveConfig,
@@ -893,6 +894,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                       {t.charCount(instructions.trim().length)}
                     </span>
                   </button>
+                  {skills}
                   {instructionsOpen && (
                     <textarea
                       rows={4}

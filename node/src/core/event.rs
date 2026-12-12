@@ -381,6 +381,12 @@ pub enum EventPayload {
         title: Option<String>,
         status: Option<ExperienceStatus>,
     },
+    SkillSaved {
+        source: Uuid,
+        title: String,
+        guide: String,
+    },
+    SkillRetired { skill_id: Uuid },
     InputRecorded {
         experience_id: Uuid,
         origin: InputOrigin,
@@ -475,6 +481,15 @@ impl EventPayload {
                 }
                 Ok(())
             }
+            EventPayload::SkillSaved { title, guide, .. } => {
+                if title.trim().is_empty() || title.len() > 240 {
+                    return Err(CoreError::EmptyField("skill.title (1–240 bytes)"));
+                }
+                if guide.trim().is_empty() || guide.len() > 16384 {
+                    return Err(CoreError::EmptyField("skill.guide (1–16384 bytes)"));
+                }
+                Ok(())
+            }
             EventPayload::WakeRuleUpserted { rule } => {
                 if rule.name.trim().is_empty() {
                     return Err(CoreError::EmptyField("wake_rule.name"));
@@ -548,6 +563,7 @@ impl EventPayload {
             | EventPayload::InboxReceipt { .. }
             | EventPayload::WakeRuleUpserted { .. }
             | EventPayload::WakeRuleDeleted { .. } => SyncChannel::Priority,
+            EventPayload::SkillSaved { .. } | EventPayload::SkillRetired { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
@@ -563,6 +579,7 @@ impl EventPayload {
             | EventPayload::InboxReceipt { .. }
             | EventPayload::WakeRuleUpserted { .. }
             | EventPayload::WakeRuleDeleted { .. } => None,
+            EventPayload::SkillSaved { .. } | EventPayload::SkillRetired { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
             | EventPayload::ExperienceUpdated { experience_id, .. }
             | EventPayload::InputRecorded { experience_id, .. }

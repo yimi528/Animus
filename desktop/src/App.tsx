@@ -32,6 +32,7 @@ import { MemoryStudio } from "./components/MemoryStudio";
 import { RightInspector } from "./components/RightInspector";
 import { ModelUsage } from "./components/ModelUsage";
 import { MESSAGES } from "./i18n";
+import { SkillLibrary } from "./components/SkillLibrary";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
 import type {
   InspectorSectionsState,
@@ -363,10 +364,10 @@ export const App: React.FC = () => {
     });
   }, [handleAddAttachedFiles]);
 
-  async function handleSend(rawText: string) {
+  async function handleSend(rawText: string, includeAttachments = true) {
     if (!selectedCharId) return;
     const trimmed = rawText.trim();
-    const filesToSend = attachedFiles;
+    const filesToSend = includeAttachments ? attachedFiles : [];
     if (!trimmed && filesToSend.length === 0) return;
 
     const attachmentBlock =
@@ -375,7 +376,7 @@ export const App: React.FC = () => {
         : "";
     const text = trimmed && attachmentBlock ? `${trimmed}\n\n${attachmentBlock}` : trimmed || attachmentBlock;
 
-    setAttachedFiles([]);
+    if (includeAttachments) setAttachedFiles([]);
     setErrorBanner(null);
     const tempUserId = `tmp-u-${Date.now()}`;
     const tempAsstId = `tmp-a-${Date.now()}`;
@@ -497,6 +498,8 @@ export const App: React.FC = () => {
     onPickFiles: handlePickFiles,
     onAddAttachedFiles: handleAddAttachedFiles,
     onRemoveAttachedFile: handleRemoveAttachedFile,
+    skills: selectedCharId && <SkillLibrary client={client} key={selectedCharId} id={selectedCharId}
+      locale={appearance.locale} streaming={isStreaming} send={text => void handleSend(text, false)} />,
     onSaveCharacter: async (patch: CharacterPatch) => {
       if (!selectedCharId) return;
       await runWithErrorSurface(async () => {
@@ -619,6 +622,7 @@ export const App: React.FC = () => {
               pluginCtx={pluginCtx}
               onImportUiPlugin={shellProps.onImportUiPlugin}
               onRemoveUiPlugin={shellProps.onRemoveUiPlugin}
+              skills={shellProps.skills}
               onSaveCharacter={shellProps.onSaveCharacter}
               onDeleteCharacter={handleDeleteCharacter}
               onSaveConfig={shellProps.onSaveConfig}

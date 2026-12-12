@@ -14,6 +14,7 @@ pub mod jobs;
 pub mod routes_webhooks;
 mod routes_vault;
 pub mod state;
+mod skills;
 #[cfg(unix)]
 pub mod shared;
 

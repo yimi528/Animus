@@ -197,6 +197,7 @@ impl CoreState {
                     });
             }
 
+            EventPayload::SkillSaved { .. } | EventPayload::SkillRetired { .. } => {}
             EventPayload::ExperienceUpdated {
                 experience_id,
                 title,
