@@ -95,6 +95,52 @@ impl SqliteStore {
         Ok(outcomes)
     }
 
+    /// Record the proactive reply and its inbox pointer together. The inbox never
+    /// copies message bodies, tool output, hidden reasoning or webhook payloads.
+    pub(super) fn append_reply(&mut self, event: EventEnvelope) -> Result<(), StorageError> {
+        event.validate()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::insert_batch(&tx, std::slice::from_ref(&event))?;
+        tx.execute("INSERT OR IGNORE INTO inbox(event_id) VALUES (?1)", [event.event_id.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn inbox(&self) -> Result<Vec<InboxItem>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.event_id, e.character_id, e.occurred_at, i.is_read, e.payload_json
+             FROM inbox i JOIN events e USING(event_id)
+             WHERE e.sync_state != 'rejected' AND NOT EXISTS (
+                SELECT 1 FROM events r, json_each(r.payload_json,'$.target_event_ids') t
+                WHERE r.character_id=e.character_id AND r.experience_id=e.experience_id
+                  AND json_extract(r.payload_json,'$.type') = 'event_revoked'
+                  AND r.sync_state != 'rejected' AND t.value=e.event_id
+             )
+             ORDER BY i.rowid DESC LIMIT 100",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload: EventPayload = serde_json::from_str(&row.get::<_, String>(4)?)?;
+            if let EventPayload::AgentStepCompleted { outputs, .. } = payload
+                && let Some(text) = outputs.into_iter().rev().find_map(|o| match o {
+                    crate::core::ModelOutputItem::Message { text } => Some(text),
+                    _ => None,
+                })
+            {
+                items.push(InboxItem {
+                    id: row.get(0)?, character: row.get(1)?, time: row.get(2)?,
+                    read: row.get(3)?, text,
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    pub(super) fn mark_read(&self, id: Uuid) -> Result<bool, StorageError> {
+        Ok(self.conn.execute("UPDATE inbox SET is_read=1 WHERE event_id=?1", [id.to_string()])? > 0)
+    }
+
     /// Claim a client-generated input ID in the same transaction as the input
     /// and any new experience. A retry returns its original experience ID.
     pub fn accept_chat_input(&mut self, events: &[EventEnvelope]) -> Result<Option<Uuid>, StorageError> {
@@ -427,6 +473,15 @@ impl SqliteStore {
     pub fn backup_to(&self, dest_path: &Path) -> Result<(), StorageError> {
         backup_connection_to(&self.conn, dest_path)
     }
+}
+
+#[derive(serde::Serialize, Debug)]
+pub struct InboxItem {
+    pub id: String,
+    pub character: String,
+    pub time: i64,
+    pub read: bool,
+    pub text: String,
 }
 
 fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {

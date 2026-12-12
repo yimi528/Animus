@@ -52,6 +52,37 @@ impl LlmProvider for CountingWakeLlm {
     }
 }
 
+#[tokio::test]
+async fn inbox_keeps_proactive_replies_across_restart_and_respects_revocation() {
+    use animus_node::core::{EventEnvelope, EventPayload};
+
+    let dir = TempDir::new("inbox");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let mut cfg = NodeConfig::default_for_root(dir.path.clone());
+    cfg.device_id = "ws".into();
+    let state = ApiState::new(paths.clone(), store.clone(), PluginRegistry::new(), cfg)
+        .with_llm_override(Arc::new(CountingWakeLlm { calls: AtomicUsize::new(0) }));
+    state.save_character(&CharacterConfig::new("a", "A", "Hi", "test")).unwrap();
+    let rt = state.get_or_load_runtime("a").await.unwrap();
+    let regular = rt.lock().await.handle_user_input("hi").await.unwrap();
+    assert!(store.inbox().await.unwrap().is_empty());
+    state.run_external_wake_sync("a", "private prompt".into()).await.unwrap();
+    let messages = store.inbox().await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "Awake #2");
+    assert!(!messages[0].read);
+    let id = Uuid::parse_str(&messages[0].id).unwrap();
+    assert!(store.mark_read(id).await.unwrap());
+    let reopened = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    assert!(reopened.inbox().await.unwrap()[0].read);
+    reopened.append_local(EventEnvelope::new(Uuid::now_v7(), "a", 123, "ws", EventPayload::EventRevoked {
+        experience_id: regular.experience_id, target_event_ids: vec![id], reason: None,
+    }).unwrap()).await.unwrap();
+    assert!(reopened.inbox().await.unwrap().is_empty());
+}
+
 #[test]
 fn readonly_bash_guard_blocks_mutations_and_allows_readonly_probes() {
     assert!(validate_readonly_bash_command("echo READY").is_ok());

@@ -9,6 +9,7 @@ interface LeftSidebarProps {
   t: Messages;
   characters: CharacterConfig[];
   selectedId: string | null;
+  inbox: React.ReactNode;
   onSelect: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
   identity: NetworkIdentity | null;
@@ -24,6 +25,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   t,
   characters,
   selectedId,
+  inbox,
   onSelect,
   onCreateCharacter,
   identity,
@@ -114,6 +116,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <div className="px-2 py-1 text-[11px] font-mono uppercase tracking-wider text-[var(--fg-muted)]">
           {t.charactersHeading}
         </div>
+        {inbox}
         {characters.length === 0 ? (
           <div className="px-2 py-3 text-xs text-[var(--fg-muted)]">
             {t.noCharactersHint}
