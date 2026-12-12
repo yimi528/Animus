@@ -19,6 +19,7 @@ import {
 import { TaskCenter } from "./components/TaskCenter";
 import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
+import { Approvals } from "./components/Approvals";
 import { BackupModal } from "./components/BackupModal";
 import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
@@ -466,6 +467,7 @@ export const App: React.FC = () => {
     onChangeSections: handleChangeSections,
     nodeOnline,
     nodeConfig,
+    approvals: <Approvals client={client} locale={appearance.locale} online={nodeOnline} />,
     identity,
     peers,
     syncStatus,
@@ -560,6 +562,7 @@ export const App: React.FC = () => {
             inbox={shellProps.inbox}
             onSelect={setSelectedCharId}
             onCreateCharacter={handleCreateCharacter}
+            approvals={shellProps.approvals}
             identity={identity}
             syncStatus={syncStatus}
             nodeOnline={nodeOnline}

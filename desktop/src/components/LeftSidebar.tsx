@@ -12,6 +12,7 @@ interface LeftSidebarProps {
   inbox: React.ReactNode;
   onSelect: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
+  approvals: React.ReactNode;
   identity: NetworkIdentity | null;
   syncStatus: BackupSyncStatus | null;
   nodeOnline: boolean;
@@ -29,6 +30,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   inbox,
   onSelect,
   onCreateCharacter,
+  approvals,
   identity,
   syncStatus,
   nodeOnline,
@@ -91,6 +93,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         </button>
       </div>
 
+      {approvals}
       {/* Inline create character */}
       {creating && (
         <form

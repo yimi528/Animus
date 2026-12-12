@@ -13,6 +13,30 @@ pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/api/v1/config", get(get_config).patch(patch_config))
         .route("/api/v1/tools", get(list_tools))
+        .route("/api/v1/approvals", get(approvals).post(decide).delete(clear_grants))
+}
+
+async fn approvals(State(state): State<ApiState>) -> Result<Json<Value>, StatusCode> {
+    let center = state.plugins.approvals().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let log = state.store.recent_approvals().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({
+        "requests": center.pending(), "history": log, "temporary": center.grant_count(),
+        "review_all": state.config_snapshot().bash.review_all_mutations,
+    })))
+}
+
+async fn decide(
+    State(state): State<ApiState>,
+    Json(choice): Json<crate::runtime::approvals::Decision>,
+) -> Result<Json<bool>, StatusCode> {
+    let center = state.plugins.approvals().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    center.decide(choice, "desktop").map_err(|_| StatusCode::CONFLICT)?;
+    Ok(Json(true))
+}
+
+async fn clear_grants(State(state): State<ApiState>) -> Result<Json<bool>, StatusCode> {
+    state.plugins.approvals().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?.clear_grants();
+    Ok(Json(true))
 }
 
 async fn get_config(State(state): State<ApiState>) -> Json<PublicNodeConfig> {

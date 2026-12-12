@@ -69,6 +69,8 @@ pub struct BashSettings {
     /// Enable isolated clean-context LLM approval guard for matched high-risk commands.
     #[serde(default = "default_true")]
     pub guard_enabled: bool,
+    #[serde(default)]
+    pub review_all_mutations: bool,
     /// Optional model override for the isolated bash safety guard (defaults to `llm.default_model`).
     #[serde(default)]
     pub guard_model: Option<String>,
@@ -81,6 +83,7 @@ impl Default for BashSettings {
             sandbox_enabled: true,
             extra_denied_paths: Vec::new(),
             guard_enabled: true,
+            review_all_mutations: false,
             guard_model: None,
         }
     }
@@ -265,6 +268,9 @@ impl NodeConfig {
             if let Some(v) = bash.extra_denied_paths {
                 self.bash.extra_denied_paths = v;
             }
+            if let Some(v) = bash.review_all_mutations {
+                self.bash.review_all_mutations = v;
+            }
             if let Some(v) = bash.guard_enabled {
                 self.bash.guard_enabled = v;
             }
@@ -404,5 +410,6 @@ pub struct BashSettingsPatch {
     pub sandbox_enabled: Option<bool>,
     pub extra_denied_paths: Option<Vec<String>>,
     pub guard_enabled: Option<bool>,
+    pub review_all_mutations: Option<bool>,
     pub guard_model: Option<Option<String>>,
 }

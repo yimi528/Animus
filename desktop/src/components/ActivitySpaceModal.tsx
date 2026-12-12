@@ -317,7 +317,7 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
                 </button>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {ALL_SCOPES.map((scope) => {
+                {[...ALL_SCOPES, "approve_operations" as const].map((scope) => {
                   const on = selectedScopes.includes(scope);
                   return (
                     <button

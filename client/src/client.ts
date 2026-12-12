@@ -67,6 +67,41 @@ export class AnimusClient {
     return this.jsonRequest("GET", "/api/v1/config");
   }
 
+  async approvals() {
+    return this.jsonRequest<{
+      review_all: boolean;
+      temporary: number;
+      requests: Array<{
+        id: string;
+        tool: string;
+        character: string | null;
+        requester: string | null;
+        arguments: unknown;
+        device: string;
+        high_risk: boolean;
+        expires_at: number;
+      }>;
+      history: Array<{
+        id: string;
+        action: string;
+        time: number;
+        actor: string | null;
+        device: string;
+        requester: string | null;
+        tool: string;
+        character: string | null;
+      }>;
+    }>("GET", "/api/v1/approvals");
+  }
+
+  async decideApproval(id: string, choice: "once" | "deny" | "five_minutes") {
+    return this.jsonRequest<boolean>("POST", "/api/v1/approvals", { id, choice });
+  }
+
+  async clearApprovals() {
+    return this.jsonRequest<boolean>("DELETE", "/api/v1/approvals");
+  }
+
   async patchConfig(patch: NodeConfigPatch): Promise<PublicNodeConfig> {
     return this.jsonRequest("PATCH", "/api/v1/config", patch);
   }

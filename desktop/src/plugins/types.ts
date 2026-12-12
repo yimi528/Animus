@@ -44,6 +44,7 @@ export interface AnimusShellProps {
   onChangeSections: (patch: Partial<InspectorSectionsState>) => void;
   nodeOnline: boolean;
   nodeConfig: PublicNodeConfig | null;
+  approvals: React.ReactNode;
   identity: NetworkIdentity | null;
   peers: PeerRecord[];
   syncStatus: BackupSyncStatus | null;
