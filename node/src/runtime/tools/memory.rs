@@ -33,6 +33,7 @@ pub fn register_memory_tools(
     };
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
         Arc::new(ExperienceListTool(ctx.clone())),
+        Arc::new(ExperienceSearchTool(ctx.clone())),
         Arc::new(ExperienceOpenTool(ctx.clone(), peer, cloud)),
         Arc::new(ExperienceExpandCompactTool(ctx.clone())),
         Arc::new(ExperienceCreateTool(ctx.clone())),
@@ -153,6 +154,34 @@ impl HostCapability for ExperienceListTool {
                 .collect();
 
             Ok(json!({ "experiences": items }))
+        })
+    }
+}
+
+struct ExperienceSearchTool(MemoryToolContext);
+
+impl HostCapability for ExperienceSearchTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "experience.search".into(),
+            signature: "{ query: string, source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
+            description: "Literal full-text search in this character's locally available experience titles and visible messages, newest first. Times in Unix ms. Use experience.open for context.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        let ctx = self.0.clone();
+        Box::pin(async move {
+            let mut query: crate::storage::sqlite::ExperienceQuery =
+                serde_json::from_value(args).map_err(|e| e.to_string())?;
+            query.validate()?;
+            query.limit = Some(query.limit.unwrap_or(8).min(20));
+            let mut hits = ctx.store.search_experiences(ctx.character_id, query)
+                .await.map_err(|e| e.to_string())?;
+            for hit in &mut hits {
+                hit.text = hit.text.chars().take(1000).collect();
+            }
+            Ok(json!({ "hits": hits }))
         })
     }
 }

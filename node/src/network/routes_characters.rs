@@ -49,6 +49,7 @@ pub fn router() -> Router<ApiState> {
             put(put_memory_layer),
         )
         .route("/api/v1/characters/{id}/experiences", get(list_experiences))
+        .route("/api/v1/characters/{id}/experiences/search", post(search_experiences))
         .route(
             "/api/v1/characters/{id}/experiences/{exp_id}/stream",
             get(get_experience_stream),
@@ -259,6 +260,17 @@ async fn list_experiences(
         })
         .collect();
     Ok(Json(json!({ "experiences": items })))
+}
+
+async fn search_experiences(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(query): Json<crate::storage::sqlite::ExperienceQuery>,
+) -> Result<Json<Vec<crate::storage::sqlite::SearchHit>>, (StatusCode, Json<Value>)> {
+    CharacterConfig::validate_id(&id).map_err(|e| bad_request(&e))?;
+    query.validate().map_err(bad_request)?;
+    state.store.search_experiences(id, query).await.map(Json)
+        .map_err(|e| internal_err(e.to_string()))
 }
 
 async fn get_experience_stream(

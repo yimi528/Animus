@@ -412,3 +412,48 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
             .is_empty()
     );
 }
+
+#[test]
+fn experience_search_backfills_isolated_text_and_tracks_revocations() {
+    use animus_node::storage::sqlite::ExperienceQuery;
+    let tmp = TempDir::new("search");
+    let db = tmp.path.join("history.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    let exp = Uuid::now_v7();
+    let message = |text: &str| EventPayload::InputRecorded {
+        experience_id: exp, origin: InputOrigin::UserClient, content: text.into(),
+    };
+    let first = env(10, "mac", message("苹果和香蕉 \"OR\""));
+    let second = env(10, "pc", EventPayload::AgentStepCompleted {
+        experience_id: exp, model: "demo".into(), tool_results: vec![],
+        outputs: vec![
+            ModelOutputItem::Reasoning {
+                item_id: None, summary: vec!["internal private".into()], encrypted_content: None,
+            },
+            ModelOutputItem::Message { text: "苹果和香蕉".into() },
+        ],
+    });
+    store.append_local_batch(&[
+        first.clone(), second.clone(), env_for("other", 11, "pc", message("苹果和香蕉")),
+    ]).unwrap();
+    drop(store);
+    let mut store = SqliteStore::open(&db).unwrap();
+    let q = |text: &str| ExperienceQuery { query: text.into(), ..Default::default() };
+    let hits = store.search_experiences("cloudra", q("苹果和香蕉")).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].event_id, second.event_id.to_string());
+    let mut next = q("苹果");
+    next.before = Some(hits[0].cursor);
+    assert_eq!(store.search_experiences("cloudra", next).unwrap().len(), 1);
+    assert!(store.search_experiences("cloudra", q("private")).unwrap().is_empty());
+    assert_eq!(store.search_experiences("cloudra", q("\"OR\"")).unwrap().len(), 1);
+    let mut filter = q("");
+    filter.source_device_id = Some("mac".into());
+    assert_eq!(store.search_experiences("cloudra", filter).unwrap().len(), 1);
+    store.append_local(&env(20, "pc", EventPayload::EventRevoked {
+        experience_id: exp, target_event_ids: vec![first.event_id], reason: None,
+    })).unwrap();
+    store.append_local(&env(1, "vps", message("late arrival"))).unwrap();
+    assert_eq!(store.search_experiences("cloudra", q("苹果")).unwrap().len(), 1);
+    assert_eq!(store.search_experiences("cloudra", q("late")).unwrap().len(), 1);
+}
