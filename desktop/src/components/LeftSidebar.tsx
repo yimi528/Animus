@@ -7,6 +7,7 @@ import { CloudIcon, CopyIcon, PlusIcon } from "./Icons";
 
 interface LeftSidebarProps {
   t: Messages;
+  boards: React.ReactNode;
   characters: CharacterConfig[];
   selectedId: string | null;
   inbox: React.ReactNode;
@@ -25,6 +26,7 @@ interface LeftSidebarProps {
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   t,
+  boards,
   characters,
   selectedId,
   inbox,
@@ -155,6 +157,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           })
         )}
       </div>
+
+      {boards}
 
       {/* Bottom: Optional UI Plugin Slot + Account identity hash + Network & Sync status */}
       <div className="p-2.5 border-t border-[var(--border)] space-y-2 bg-[var(--surface)]">

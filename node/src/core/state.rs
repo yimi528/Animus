@@ -108,6 +108,7 @@ impl CoreState {
         }
 
         match &event.payload {
+            EventPayload::Board { .. } => {},
             EventPayload::MemoryUpdated {
                 layer,
                 content,

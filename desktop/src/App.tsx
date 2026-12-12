@@ -26,6 +26,7 @@ import { Vault } from "./components/Vault";
 import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
+import { Boards } from "./components/Boards";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { MemoryStudio } from "./components/MemoryStudio";
 import { RightInspector } from "./components/RightInspector";
@@ -475,6 +476,7 @@ export const App: React.FC = () => {
     identity,
     peers,
     syncStatus,
+    boards: <Boards client={client} characters={characters} locale={appearance.locale} />,
     characters,
     selectedChar,
     memory,
@@ -560,6 +562,7 @@ export const App: React.FC = () => {
       ) : (
         <>
           <LeftSidebar
+            boards={shellProps.boards}
             t={t}
             characters={characters}
             selectedId={selectedCharId}

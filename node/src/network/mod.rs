@@ -3,6 +3,7 @@
 pub mod p2p;
 mod routes_inbox;
 pub mod routes_characters;
+mod routes_boards;
 pub mod routes_config;
 mod routes_files;
 pub mod routes_p2p;
@@ -49,6 +50,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .route("/health", get(health))
         .merge(routes_inbox::router())
         .merge(routes_config::router())
+        .merge(routes_boards::router())
         .merge(routes_plugins::router())
         .merge(routes_vault::router())
         .merge(routes_characters::router())
