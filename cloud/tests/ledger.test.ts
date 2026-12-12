@@ -457,3 +457,20 @@ test("per-user mode never falls back to the shared ledger", async () => {
   env.SYNC_MODE = "unknown";
   assert.equal((await callWorker(env, token, route)).status, 503);
 });
+
+test("inbox receipts cross devices on the priority channel before the message stream", async () => {
+  const db = new SqliteD1Harness().asD1();
+  const event = {
+    event_id: "receipt", character_id: "cloudra", occurred_at: 10, source_device_id: "a",
+    payload: { type: "inbox_receipt", message_id: "message", read: true },
+  };
+  const result = await handleSync(db, {
+    channel: "priority", pending_events: [event, event], device_id: "a", since_cloud_seq: 0,
+  });
+  assert.deepEqual(result.rejected_event_ids, []);
+  const pulled = await handleSync(db, {
+    channel: "priority", pending_events: [], device_id: "b", since_cloud_seq: 0,
+  });
+  assert.equal(pulled.remote_events.length, 1);
+  assert.deepEqual(pulled.remote_events[0]?.event.payload, event.payload);
+});

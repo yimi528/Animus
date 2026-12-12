@@ -202,6 +202,7 @@ export interface ExperienceSummary {
 
 export type PeerScope =
   | "capabilities"
+  | "client_inbox"
   | "client_chat"
   | "approve_operations"
   | "client_admin"

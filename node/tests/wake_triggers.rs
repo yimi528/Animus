@@ -74,7 +74,18 @@ async fn inbox_keeps_proactive_replies_across_restart_and_respects_revocation() 
     assert_eq!(messages[0].text, "Awake #2");
     assert!(!messages[0].read);
     let id = Uuid::parse_str(&messages[0].id).unwrap();
-    assert!(store.mark_read(id).await.unwrap());
+    assert!(state.mark_read(id).await.unwrap());
+    // Receipts can arrive on priority before their message or in reverse order.
+    let other = TempDir::new("receipt-replica");
+    let other_store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&DataPaths::from_root(&other.path)).unwrap());
+    let all = store.load_for_fold("a").await.unwrap();
+    for event in all.iter().rev().filter(|e| matches!(e.payload, EventPayload::InboxReceipt { .. })) {
+        other_store.append_local(event.clone()).await.unwrap();
+    }
+    assert!(other_store.inbox().await.unwrap().is_empty());
+    other_store.append_local(all.into_iter().find(|e| e.event_id == id).unwrap()).await.unwrap();
+    assert!(other_store.inbox().await.unwrap()[0].read);
+    assert!(state.mark_read(id).await.unwrap());
     let reopened = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
     assert!(reopened.inbox().await.unwrap()[0].read);
     reopened.append_local(EventEnvelope::new(Uuid::now_v7(), "a", 123, "ws", EventPayload::EventRevoked {

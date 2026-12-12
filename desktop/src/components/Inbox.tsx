@@ -18,6 +18,13 @@ export function Inbox({ client, locale, online }: { client: AnimusClient; locale
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [notify, setNotify] = useState(() => localStorage.getItem(preference) === "yes");
+  const [quiet, setQuiet] = useState(() => localStorage.getItem("animus.inbox.quiet") === "yes");
+  const [priority, setPriority] = useState<string[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("animus.inbox.priority") ?? "[]");
+      return Array.isArray(saved) ? saved.filter(id => typeof id === "string") : [];
+    } catch { return []; }
+  });
   const [revision, reload] = useState(0);
   const seen = useRef<Set<string> | null>(null);
   const unread = items.filter(item => !item.read).length;
@@ -30,7 +37,10 @@ export function Inbox({ client, locale, online }: { client: AnimusClient; locale
       try {
         const rows = await client.listInbox();
         if (cancelled) return;
-        const hasNew = seen.current && rows.some(row => !row.read && !seen.current!.has(row.id));
+        const hour = new Date().getHours();
+        const silent = quiet && (hour >= 22 || hour < 8);
+        const hasNew = seen.current && rows.some(row =>
+          !row.read && !seen.current!.has(row.id) && (!silent || priority.includes(row.character)));
         seen.current = new Set(rows.map(row => row.id));
         setItems(rows);
         setError("");
@@ -45,7 +55,7 @@ export function Inbox({ client, locale, online }: { client: AnimusClient; locale
     }
     void load();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [client, online, revision, notify, t]);
+  }, [client, online, revision, notify, quiet, priority, t]);
 
   async function toggle() {
     setNotice("");
@@ -81,11 +91,24 @@ export function Inbox({ client, locale, online }: { client: AnimusClient; locale
         </label>}
         <button className="cursor-pointer" onClick={() => dialog.current?.close()}>{t.close}</button>
       </header>
+      <label className="flex gap-1 px-4 pb-2">
+        <input type="checkbox" checked={quiet} onChange={e => {
+          setQuiet(e.target.checked);
+          localStorage.setItem("animus.inbox.quiet", e.target.checked ? "yes" : "no");
+        }} />
+        {locale === "zh" ? "22:00–08:00 免打扰，星标角色除外" : locale === "ja" ? "22:00–08:00 は通知しない（★以外）" : "Quiet 22:00–08:00 except starred characters"}
+      </label>
       {(error || notice) && <p role="alert" className="px-4 pb-3 text-[var(--danger)]">{error || notice}</p>}
       {!error && !items.length && <p className="p-6 text-center">{t.empty}</p>}
       {items.map(item => <article key={item.id} className="p-4 border-t border-[var(--border)]">
         <div className="flex gap-3 mb-2 items-center text-[var(--fg-muted)]">
-          <strong className="truncate">{item.character}</strong>
+          <button type="button" className="truncate cursor-pointer" aria-pressed={priority.includes(item.character)}
+            onClick={() => {
+              const next = priority.includes(item.character)
+                ? priority.filter(id => id !== item.character) : [...priority, item.character];
+              setPriority(next);
+              localStorage.setItem("animus.inbox.priority", JSON.stringify(next));
+            }}>{priority.includes(item.character) ? "★" : "☆"} {item.character}</button>
           <time>{new Date(item.time).toLocaleString(locale)}</time>
           {!item.read && <button onClick={() => void read(item.id)} className="ml-auto text-[var(--accent)] cursor-pointer">{t.read}</button>}
         </div>

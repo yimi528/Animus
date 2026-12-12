@@ -352,6 +352,7 @@ fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
         | EventPayload::ExperienceUpdated { .. }
         | EventPayload::CompactCheckpoint { .. }
         | EventPayload::EventRevoked { .. }
+        | EventPayload::InboxReceipt { .. }
         | EventPayload::WakeRuleUpserted { .. }
         | EventPayload::WakeRuleDeleted { .. } => {}
     }
