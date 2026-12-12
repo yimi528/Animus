@@ -222,6 +222,7 @@ export const MESSAGES: Record<Locale, Messages> = {
       experience_pull: "拉取近期经历",
       notify: "接收状态通知",
       rpc_tool: "远程只读工具",
+      file_receive: "允许对方发来文件",
       rpc_shell: "远程写入与 Shell",
     },
 
@@ -348,6 +349,7 @@ export const MESSAGES: Record<Locale, Messages> = {
       experience_pull: "最近の履歴を取得",
       notify: "通知の受信",
       rpc_tool: "リモート参照ツール",
+      file_receive: "ファイル受信を許可",
       rpc_shell: "リモート書込・Shell",
     },
 
@@ -474,6 +476,7 @@ export const MESSAGES: Record<Locale, Messages> = {
       experience_pull: "Pull recent history",
       notify: "Receive notifications",
       rpc_tool: "Run remote read tools",
+      file_receive: "Accept incoming files",
       rpc_shell: "Run remote write & shell",
     },
 

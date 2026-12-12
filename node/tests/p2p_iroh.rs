@@ -135,6 +135,24 @@ async fn two_iroh_nodes_enforce_pairing_pull_provisional_tail_and_invoke_remote_
         other => panic!("expected Capabilities, got {other:?}"),
     }
 
+    let transfer = RpcRequest::SendFile { name: "test.txt".into(), data: "aGk=".into() };
+    let denied = node_pc.call_peer(mac_addr.clone(), transfer.clone()).await.unwrap();
+    assert!(matches!(denied, RpcResponse::Error { code, .. } if code == "forbidden"));
+    assert!(store_mac.files().await.unwrap().is_empty());
+
+    peers_mac.upsert_peer(&pc_id, "My PC", [PeerScope::FileReceive]).unwrap();
+    for _ in 0..2 {
+        let ack = node_pc.call_peer(mac_addr.clone(), transfer.clone()).await.unwrap();
+        assert_eq!(ack, RpcResponse::Ack { ok: true });
+    }
+    let files = store_mac.files().await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].sender, pc_id);
+    assert_eq!(store_mac.file_content(files[0].id).await.unwrap().unwrap(), b"hi");
+    assert!(store_mac.delete_file(files[0].id).await.unwrap());
+    assert!(store_mac.file_content(files[0].id).await.unwrap().is_none());
+    peers_mac.upsert_peer(&pc_id, "My PC", [PeerScope::Capabilities]).unwrap();
+
     let forbidden = node_pc
         .call_peer(
             mac_addr.clone(),
