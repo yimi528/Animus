@@ -15,6 +15,7 @@ interface BackupModalProps {
   onUploadExperiences: (ids: string[]) => Promise<void>;
   vault: React.ReactNode;
   onFullBackup: (localOnly: boolean) => Promise<void>;
+  presence: React.ReactNode;
   onRespondMetered: (decision: MeteredDecision, remember: boolean) => Promise<void>;
 }
 
@@ -27,6 +28,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   onUploadExperiences,
   vault,
   onFullBackup,
+  presence,
   onRespondMetered,
 }) => {
   const [selected, setSelected] = useState<string[]>([]);
@@ -180,6 +182,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             </button>
           </div>
 
+          {presence}
           <div className="text-[10px] font-mono text-[var(--fg-muted)] flex justify-between pt-1 border-t border-[var(--border)]">
             <span>
               {t.lastFullBackup}

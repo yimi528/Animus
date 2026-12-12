@@ -1,5 +1,6 @@
 import { Inbox } from "./components/Inbox";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePresence } from "./components/Presence";
 import {
   AnimusClient,
   type ActiveStreamResponse,
@@ -466,6 +467,7 @@ export const App: React.FC = () => {
     });
   }
 
+  const presence = usePresence(client, appearance.locale, nodeOnline);
   const ActiveShell = activePlugin?.ShellComponent;
 
   const shellProps = {
@@ -700,6 +702,7 @@ export const App: React.FC = () => {
               await refreshGlobal();
             });
           }}
+          presence={presence}
           onRespondMetered={async (decision: MeteredDecision, remember: boolean) => {
             await runWithErrorSurface(async () => {
               await client.respondMeteredDecision(decision, remember);
