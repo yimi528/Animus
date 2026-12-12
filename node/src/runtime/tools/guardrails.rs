@@ -70,6 +70,7 @@ impl SecurityGuardrails {
                 "project_roots",
                 "device.key",
                 "api.token",
+                "plugins.json",
                 "config.json",
                 "peers.json",
                 "ledger.db",
