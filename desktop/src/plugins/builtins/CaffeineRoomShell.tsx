@@ -62,6 +62,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   taskCenter,
   onOpenBackup,
   onOpenPlugins,
+  healthPanel,
   uiPlugins,
   onImportUiPlugin,
   onRemoveUiPlugin,
@@ -466,6 +467,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             <span className="text-[10px] opacity-70">global / nodes</span>
           </button>
 
+          {healthPanel}
           <button
             type="button"
             onClick={onOpenBackup}

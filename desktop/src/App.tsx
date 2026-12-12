@@ -34,6 +34,7 @@ import { ModelUsage } from "./components/ModelUsage";
 import { MESSAGES } from "./i18n";
 import { SkillLibrary } from "./components/SkillLibrary";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
+import { NodeHealth } from "./components/NodeHealth";
 import type {
   InspectorSectionsState,
   UiPluginContext,
@@ -537,6 +538,7 @@ export const App: React.FC = () => {
     taskCenter: <TaskCenter client={client} locale={appearance.locale} selected={selectedCharId} />,
     onOpenBackup: () => setBackupModalOpen(true),
     onOpenPlugins: handleOpenPlugins,
+    healthPanel: <NodeHealth client={client} locale={appearance.locale} online={nodeOnline} />,
     uiPlugins,
     onImportUiPlugin: async () => {
       await runWithErrorSurface(async () => {
@@ -583,6 +585,7 @@ export const App: React.FC = () => {
             taskCenter={shellProps.taskCenter}
             onOpenBackup={() => setBackupModalOpen(true)}
             onOpenPlugins={handleOpenPlugins}
+            healthPanel={shellProps.healthPanel}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />
