@@ -13,6 +13,7 @@ pub mod health;
 pub mod llm;
 pub mod plugin;
 pub mod plugin_loader;
+pub mod persona;
 pub mod sandbox;
 pub mod scheduler;
 pub mod tools;
