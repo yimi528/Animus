@@ -74,6 +74,8 @@ pub struct ApiState {
     pub config: Arc<RwLock<NodeConfig>>,
     pub budget_gate: Arc<AsyncMutex<()>>,
     pub vault_lock: Arc<AsyncMutex<()>>,
+    pub health: crate::runtime::health::Monitor,
+    pub shell_observer: crate::runtime::tools::tasks::ShellObserver,
     pub users: TrustedUserStore,
     pub territory: TerritoryPolicyStore,
     pub p2p: Option<P2pNode>,
@@ -148,6 +150,8 @@ impl ApiState {
             plugin_manager,
             budget_gate: Arc::default(),
             vault_lock: Arc::default(),
+            health: Default::default(),
+            shell_observer: Default::default(),
             config,
             users,
             territory,
@@ -618,8 +622,12 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                     break;
                 }
                 match prio_state.sync_priority_and_fix_once().await {
-                    Ok(_) => backoff_secs = 5,
+                    Ok(_) => {
+                        prio_state.health.service("sync", true);
+                        backoff_secs = 5;
+                    }
                     Err(_) => {
+                        prio_state.health.service("sync", false);
                         tokio::select! {
                             _ = prio_shutdown.changed() => break,
                             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -644,12 +652,15 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 if *bk_shutdown.borrow() {
                     break;
                 }
-                if bk_state.coordinator.is_full_backup_due()
-                    && let Ok(out) = bk_state.coordinator.run_full_backup(false, false).await
-                    && let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } =
-                        out.stream_upload
-                {
-                    bk_state.publish_event(ServerPushEvent::MeteredPromptPending { prompt });
+                if bk_state.coordinator.is_full_backup_due() {
+                    let result = bk_state.coordinator.run_full_backup(false, false).await;
+                    bk_state.health.service("backup", result.is_ok());
+                    if let Ok(out) = result
+                        && let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } =
+                            out.stream_upload
+                    {
+                        bk_state.publish_event(ServerPushEvent::MeteredPromptPending { prompt });
+                    }
                 }
             }
         });
@@ -668,7 +679,8 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 if *dream_shutdown.borrow() {
                     break;
                 }
-                let _ = dream_state.run_scheduled_dreaming_once().await;
+                let result = dream_state.run_scheduled_dreaming_once().await;
+                dream_state.health.service("dreaming", result.is_ok());
             }
         });
 
@@ -1025,6 +1037,10 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     }
 
     pub fn current_llm(&self) -> Arc<dyn LlmProvider> {
+        self.health.track(self.raw_llm())
+    }
+
+    fn raw_llm(&self) -> Arc<dyn LlmProvider> {
         if let Some(custom) = &self.llm_override {
             return Arc::clone(custom);
         }

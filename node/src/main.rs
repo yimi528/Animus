@@ -84,6 +84,7 @@ async fn main() {
     // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
     let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
     bash_manager.attach_journal(store.clone());
+    state.shell_observer = bash_manager.observe();
     state.task_manager = Some(bash_manager.clone());
     // Attach dynamic clean-context LLM guard for high-risk bash commands.
     {

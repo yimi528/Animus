@@ -19,6 +19,7 @@ interface LeftSidebarProps {
   taskCenter: React.ReactNode;
   onOpenBackup: () => void;
   onOpenPlugins: () => void;
+  healthPanel: React.ReactNode;
   activePlugin: UiPluginDefinition | null;
   pluginCtx: UiPluginContext;
 }
@@ -37,6 +38,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   taskCenter,
   onOpenBackup,
   onOpenPlugins,
+  healthPanel,
   activePlugin,
   pluginCtx,
 }) => {
@@ -194,6 +196,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           <span className="text-[10px] font-mono text-[var(--fg-muted)]">global / nodes</span>
         </button>
 
+        {healthPanel}
         {/* Network & Backup trigger */}
         <button
           onClick={onOpenBackup}
