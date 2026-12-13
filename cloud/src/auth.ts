@@ -922,6 +922,96 @@ export async function authenticateCloudRequest(
   };
 }
 
+export type OwnerAuthOutcome =
+  | { ok: true; ownerUserId: string; deviceId: string }
+  | AuthFailure;
+
+/**
+ * Authenticates an account-scoped request (such as `/api/v1/vault/*`) using the
+ * same 5 PQC signed request headers as ledger sync, requiring a verified
+ * `full_territory` `DeviceDelegation` belonging to an owner registered in D1.
+ */
+export async function authenticateOwnerRequest(
+  db: D1Database,
+  verifier: PqcVerifier,
+  request: Request,
+  bodyBytes: Uint8Array,
+  opts: { nowMs: number; maxSkewMs?: number },
+): Promise<OwnerAuthOutcome> {
+  const nowMs = opts.nowMs;
+  const maxSkewMs = opts.maxSkewMs ?? DEFAULT_AUTH_WINDOW_MS;
+  const url = new URL(request.url);
+  const pathAndQuery = `${url.pathname}${url.search}`;
+
+  const deviceId = request.headers.get(HEADER_DEVICE_ID)?.trim() ?? "";
+  const rawCharUuid = request.headers.get(HEADER_CHARACTER_UUID)?.trim() ?? "";
+  const rawTimestamp = request.headers.get(HEADER_TIMESTAMP)?.trim() ?? "";
+  const sigJson = decodeHeaderJson(request.headers.get(HEADER_SIGNATURE));
+  const headerDelegationJson = decodeHeaderJson(
+    request.headers.get(HEADER_DEVICE_DELEGATION),
+  );
+
+  if (!deviceId || !isUuid(rawCharUuid) || !/^-?\d+$/.test(rawTimestamp) || !sigJson || !headerDelegationJson) {
+    return forbid("missing_or_invalid_auth_headers");
+  }
+
+  const characterUuid = rawCharUuid.toLowerCase();
+  const timestampMs = Number(rawTimestamp);
+  if (!Number.isSafeInteger(timestampMs)) {
+    return forbid("invalid_auth_timestamp");
+  }
+  if (Math.abs(nowMs - timestampMs) > maxSkewMs) {
+    return forbid("auth_timestamp_window_expired");
+  }
+
+  let parsedDelegation: Partial<DeviceDelegation>;
+  try {
+    parsedDelegation = JSON.parse(headerDelegationJson) as Partial<DeviceDelegation>;
+  } catch {
+    return forbid("invalid_device_delegation_json");
+  }
+  const ownerUserId = typeof parsedDelegation.user_id === "string" ? parsedDelegation.user_id.trim() : "";
+  if (!USER_ID_RE.test(ownerUserId)) {
+    return forbid("invalid_owner_user_id");
+  }
+  if (parsedDelegation.tier !== "full_territory") {
+    return forbid("vault_requires_full_territory_device");
+  }
+
+  const ownerRow = await db
+    .prepare(
+      `SELECT owner_public_key_json
+       FROM character_owners
+       WHERE owner_user_id = ?1
+       LIMIT 1`,
+    )
+    .bind(ownerUserId)
+    .first<{ owner_public_key_json: string }>();
+  if (!ownerRow) {
+    return forbid("unknown_owner_user");
+  }
+
+  const reqAuth = await resolveAndVerifyRequestDelegation(db, verifier, {
+    ownerUserId,
+    ownerPkJson: ownerRow.owner_public_key_json,
+    deviceId,
+    headerDelegationJson,
+    method: request.method.toUpperCase(),
+    pathAndQuery,
+    timestampMs,
+    characterUuid,
+    body: bodyBytes,
+    sigJson,
+    nowMs,
+    maxSkewMs,
+  });
+  if (!reqAuth.ok) {
+    return reqAuth;
+  }
+
+  return { ok: true, ownerUserId, deviceId };
+}
+
 async function cacheVerifiedDelegation(
   db: D1Database,
   delegation: DeviceDelegation,

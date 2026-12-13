@@ -1,5 +1,6 @@
 import {
   authenticateCloudRequest,
+  authenticateOwnerRequest,
   DEFAULT_AUTH_WINDOW_MS,
   getDefaultProductionVerifier,
   isUuid,
@@ -14,6 +15,7 @@ import {
   handlePullExperienceStream,
   handleSync,
 } from "./ledger.ts";
+import { handleVault } from "./vault.ts";
 import type { LeaseRequest, SyncRequest } from "./types.ts";
 
 export interface Env {
@@ -62,6 +64,34 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         request.method === "GET" || request.method === "HEAD"
           ? new Uint8Array(0)
           : new Uint8Array(await request.arrayBuffer());
+
+      if (url.pathname === "/api/v1/vault" || url.pathname.startsWith("/api/v1/vault/")) {
+        if (!env.BACKUP_BUCKET) {
+          return Response.json({ error: "R2 disabled" }, { status: 503 });
+        }
+        const ownerAuth = await authenticateOwnerRequest(env.DB, verifier, request, bodyBytes, {
+          nowMs,
+          maxSkewMs,
+        });
+        if (!ownerAuth.ok) {
+          return Response.json({ error: ownerAuth.error }, { status: ownerAuth.status });
+        }
+        try {
+          return await handleVault(
+            request,
+            url,
+            bodyBytes,
+            ownerAuth.ownerUserId,
+            env.DB,
+            env.BACKUP_BUCKET,
+          );
+        } catch {
+          return Response.json(
+            { error: "Vault unavailable. Check R2 and migration 0003." },
+            { status: 503 },
+          );
+        }
+      }
 
       const authOutcome = await authenticateCloudRequest(env.DB, verifier, request, bodyBytes, {
         nowMs,

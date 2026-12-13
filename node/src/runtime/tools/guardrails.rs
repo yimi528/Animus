@@ -75,6 +75,7 @@ impl SecurityGuardrails {
                 "ledger.db-wal",
                 "ledger.db-shm",
                 "vault.enc",
+                "vault",
                 "backups",
                 "backup.key",
                 "media",
