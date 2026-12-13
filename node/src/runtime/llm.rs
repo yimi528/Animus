@@ -149,6 +149,7 @@ pub struct ResponsesClient {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    meter: Option<super::usage::Meter>,
 }
 
 impl std::fmt::Debug for ResponsesClient {
@@ -184,6 +185,74 @@ impl ResponsesClient {
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
+            meter: None,
+        }
+    }
+
+    pub fn metered(
+        mut self,
+        policy: super::usage::ModelPolicy,
+        store: crate::storage::StoreHandle,
+        gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
+        self.meter = Some(super::usage::Meter {
+            policy,
+            store,
+            gate,
+        });
+        self
+    }
+
+    async fn enter(&self) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+        match &self.meter {
+            Some(meter) => meter.enter().await,
+            None => Ok(None),
+        }
+    }
+
+    // Only switch models before a successful response starts. Never retry an
+    // interrupted stream, a rejected credential or an ambiguous read timeout.
+    async fn post(&self, mut body: Value) -> Result<(reqwest::Response, String, String), String> {
+        let requested = body["model"].as_str().unwrap_or_default().to_owned();
+        let policy = self.meter.as_ref().map(|m| &m.policy);
+        let mut model = policy
+            .map(|p| p.background.trim())
+            .filter(|s| !s.is_empty() && body.get("prompt_cache_key").is_none())
+            .unwrap_or(&requested)
+            .to_owned();
+        let mut fallback = policy
+            .map(|p| p.fallback.trim())
+            .filter(|s| !s.is_empty() && *s != model);
+        loop {
+            if let Some(policy) = policy
+                && policy.monthly_budget_nanos > 0
+                && !policy.rates.contains_key(&model)
+            {
+                return Err(format!("Missing rates for model {model}"));
+            }
+            body["model"] = json!(model);
+            let result = self
+                .http
+                .post(format!("{}/responses", self.base_url))
+                .bearer_auth(&self.api_key)
+                .json(&body)
+                .send()
+                .await;
+            let retryable = match &result {
+                Ok(resp) => resp.status().is_server_error() || resp.status().as_u16() == 429,
+                Err(err) => err.is_connect(),
+            };
+            if retryable && let Some(next) = fallback.take() {
+                model = next.to_owned();
+                continue;
+            }
+            let response = result.map_err(|e| format!("responses API transport error: {e}"))?;
+            let status = response.status();
+            if !status.is_success() {
+                let raw = response.text().await.unwrap_or_default();
+                return Err(format!("responses API returned {status}: {raw}"));
+            }
+            return Ok((response, requested, model));
         }
     }
 
@@ -215,32 +284,25 @@ impl ResponsesClient {
     }
 
     fn send_non_streaming(&self, body: Value) -> BoxFuture<'_, Result<ModelCompletion, String>> {
-        let url = format!("{}/responses", self.base_url);
-        let api_key = self.api_key.clone();
-        let http = self.http.clone();
-
         Box::pin(async move {
-            let resp = http
-                .post(&url)
-                .bearer_auth(&api_key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("responses API transport error: {e}"))?;
-
-            let status = resp.status();
+            let _guard = self.enter().await?;
+            let (resp, requested, model) = self.post(body).await?;
             let raw_text = resp
                 .text()
                 .await
                 .map_err(|e| format!("failed to read responses API body: {e}"))?;
 
-            if !status.is_success() {
-                return Err(format!("responses API returned {status}: {raw_text}"));
-            }
-
             let parsed: WireResponsesOutput = serde_json::from_str(&raw_text)
                 .map_err(|e| format!("failed to parse responses API JSON: {e}"))?;
 
+            if let Some(meter) = &self.meter {
+                let meter_usage = parsed.usage.as_ref().map(|u| super::usage::TokenCounts {
+                    input_tokens: u.input_tokens,
+                    output_tokens: u.output_tokens,
+                    input_tokens_details: u.input_tokens_details.clone(),
+                });
+                meter.record(&requested, &model, meter_usage).await?;
+            }
             let usage = parsed.usage.map(|u| TokenUsage {
                 input_tokens: u.input_tokens,
                 output_tokens: u.output_tokens,
@@ -299,30 +361,17 @@ impl LlmProvider for ResponsesClient {
         request: ModelRequest<'a>,
         delta_tx: mpsc::Sender<StreamDelta>,
     ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
-        let url = format!("{}/responses", self.base_url);
         let body = Self::build_request_body(&request, true);
-        let api_key = self.api_key.clone();
-        let http = self.http.clone();
 
         Box::pin(async move {
-            let resp = http
-                .post(&url)
-                .bearer_auth(&api_key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("responses API stream transport error: {e}"))?;
-
-            let status = resp.status();
-            if !status.is_success() {
-                let raw = resp.text().await.unwrap_or_default();
-                return Err(format!("responses API returned {status}: {raw}"));
-            }
+            let _guard = self.enter().await?;
+            let (resp, requested, model) = self.post(body).await?;
 
             let mut byte_stream = resp.bytes_stream();
             let mut raw_buffer: Vec<u8> = Vec::new();
             let mut final_output: Option<Vec<ModelOutputItem>> = None;
             let mut final_usage: Option<TokenUsage> = None;
+            let mut meter_usage: Option<super::usage::TokenCounts> = None;
             let mut fallback_text = String::new();
 
             while let Some(chunk) = byte_stream.next().await {
@@ -338,6 +387,7 @@ impl LlmProvider for ResponsesClient {
                         &delta_tx,
                         &mut final_output,
                         &mut final_usage,
+                        &mut meter_usage,
                         &mut fallback_text,
                     )
                     .await?;
@@ -352,10 +402,15 @@ impl LlmProvider for ResponsesClient {
                         &delta_tx,
                         &mut final_output,
                         &mut final_usage,
+                        &mut meter_usage,
                         &mut fallback_text,
                     )
                     .await?;
                 }
+            }
+
+            if let Some(meter) = &self.meter {
+                meter.record(&requested, &model, meter_usage).await?;
             }
 
             if let Some(items) = final_output {
@@ -401,6 +456,7 @@ async fn process_sse_frame(
     delta_tx: &mpsc::Sender<StreamDelta>,
     final_output: &mut Option<Vec<ModelOutputItem>>,
     final_usage: &mut Option<TokenUsage>,
+    meter_usage: &mut Option<super::usage::TokenCounts>,
     fallback_text: &mut String,
 ) -> Result<(), String> {
     let mut data_lines = Vec::new();
@@ -475,6 +531,11 @@ async fn process_sse_frame(
                         input_tokens: parsed.input_tokens,
                         output_tokens: parsed.output_tokens,
                     });
+                    *meter_usage = Some(super::usage::TokenCounts {
+                        input_tokens: parsed.input_tokens,
+                        output_tokens: parsed.output_tokens,
+                        input_tokens_details: parsed.input_tokens_details,
+                    });
                 }
             }
         }
@@ -518,6 +579,8 @@ struct WireUsage {
     input_tokens: u64,
     #[serde(default)]
     output_tokens: u64,
+    #[serde(default)]
+    input_tokens_details: Option<super::usage::Cached>,
 }
 
 #[derive(Debug, Deserialize)]

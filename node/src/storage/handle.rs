@@ -63,6 +63,10 @@ enum DbCommand {
     ListPendingExperiences {
         reply: oneshot::Sender<Result<Vec<PendingExperienceSummary>, StorageError>>,
     },
+    Usage {
+        entry: Option<crate::runtime::usage::Usage>,
+        reply: oneshot::Sender<Result<Vec<crate::runtime::usage::Totals>, StorageError>>,
+    },
     ListPendingStreamForExperiences {
         experience_ids: Vec<Uuid>,
         limit: usize,
@@ -215,6 +219,9 @@ impl StoreHandle {
                         }
                         DbCommand::ListPendingExperiences { reply } => {
                             let _ = reply.send(store.list_pending_experiences());
+                        }
+                        DbCommand::Usage { entry, reply } => {
+                            let _ = reply.send(store.usage(entry));
                         }
                         DbCommand::ListPendingStreamForExperiences {
                             experience_ids,
@@ -549,6 +556,14 @@ impl StoreHandle {
     pub async fn task_list(&self) -> Result<Vec<super::sqlite::TaskSummary>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::TaskList { reply }, rx).await
+    }
+
+    pub async fn usage(
+        &self,
+        entry: Option<crate::runtime::usage::Usage>,
+    ) -> Result<Vec<crate::runtime::usage::Totals>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Usage { entry, reply }, rx).await
     }
 
     pub async fn backup_to(&self, dest_path: PathBuf) -> Result<(), StorageError> {
