@@ -143,7 +143,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         if (existing != null) {
             selectHost(endpointId)
         } else {
-            addHost(label.ifBlank { "Desktop" }, endpointId, directAddr)
+            addOrSelectHost(label.ifBlank { "Desktop" }, endpointId, directAddr, relayUrl = "")
         }
     }
 
