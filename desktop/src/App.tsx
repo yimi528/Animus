@@ -30,6 +30,7 @@ import { Boards } from "./components/Boards";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { MemoryStudio } from "./components/MemoryStudio";
 import { ModelUsage } from "./components/ModelUsage";
+import { NodeHealth } from "./components/NodeHealth";
 import { SkillStudio } from "./components/SkillStudio";
 import { RightInspector } from "./components/RightInspector";
 import { MESSAGES } from "./i18n";
@@ -557,6 +558,7 @@ export const App: React.FC = () => {
     taskCenter: <TaskCenter client={client} locale={appearance.locale} selected={selectedCharId} />,
     onOpenBackup: () => setBackupModalOpen(true),
     onOpenPlugins: handleOpenPlugins,
+    healthPanel: <NodeHealth client={client} locale={appearance.locale} online={nodeOnline} />,
     uiPlugins,
     onImportUiPlugin: async () => {
       await runWithErrorSurface(async () => {
@@ -602,6 +604,7 @@ export const App: React.FC = () => {
             taskCenter={shellProps.taskCenter}
             onOpenBackup={() => setBackupModalOpen(true)}
             onOpenPlugins={handleOpenPlugins}
+            healthPanel={shellProps.healthPanel}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />

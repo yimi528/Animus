@@ -134,6 +134,10 @@ enum DbCommand {
         dest_path: PathBuf,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    Diagnostics {
+        rates: String,
+        reply: oneshot::Sender<Result<serde_json::Value, StorageError>>,
+    },
     LocalMediaCandidates {
         device_id: String,
         reply: oneshot::Sender<Result<Vec<(Uuid, usize, usize, MediaAttachment)>, StorageError>>,
@@ -290,6 +294,9 @@ impl StoreHandle {
                         }
                         DbCommand::BackupTo { dest_path, reply } => {
                             let _ = reply.send(store.backup_to(&dest_path));
+                        }
+                        DbCommand::Diagnostics { rates, reply } => {
+                            let _ = reply.send(store.diagnostics(&rates));
                         }
                         DbCommand::LocalMediaCandidates { device_id, reply } => {
                             let _ = reply.send(store.local_media_candidates(&device_id));
@@ -570,6 +577,11 @@ impl StoreHandle {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::BackupTo { dest_path, reply }, rx)
             .await
+    }
+
+    pub async fn diagnostics(&self, rates: String) -> Result<serde_json::Value, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Diagnostics { rates, reply }, rx).await
     }
 
     pub async fn local_media_candidates(

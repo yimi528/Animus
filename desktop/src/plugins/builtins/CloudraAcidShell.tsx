@@ -99,6 +99,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   taskCenter,
   onOpenBackup,
   onOpenPlugins,
+  healthPanel,
   uiPlugins,
   onImportUiPlugin,
   onRemoveUiPlugin,
@@ -449,6 +450,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
             <span className="text-[10px] font-mono opacity-70">global / nodes</span>
           </button>
 
+          {healthPanel}
           <button
             type="button"
             onClick={onOpenBackup}

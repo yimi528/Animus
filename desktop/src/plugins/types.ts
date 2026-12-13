@@ -78,6 +78,7 @@ export interface AnimusShellProps {
   taskCenter: React.ReactNode;
   onOpenBackup: () => void;
   onOpenPlugins: () => void;
+  healthPanel: React.ReactNode;
   uiPlugins: UiPluginDefinition[];
   onImportUiPlugin: () => Promise<void>;
   onRemoveUiPlugin: (id: string) => Promise<void>;
