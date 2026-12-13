@@ -1,4 +1,4 @@
-# 讨论稿：全双工语音如何与 Animus Core 协作？
+# 讨论稿：Animus 整体架构与混合式全双工多模态交互
 
 **状态：征求维护者意见，尚未决定实施。** 本文不改动 [Android 语音 PR #25](https://github.com/yyywaa/Animus/pull/25)，也不预设模型、传输协议或进程数量。
 
@@ -7,6 +7,83 @@
 用户说「把今天的会议整理成邮件，发给团队」。Animus 回答「我先整理一下」，随后开始查找资料。用户可以继续说「只保留决策和负责人」，无需等后台任务完成。播报草稿时，用户又插话「等等，先别发，改成只给我看」。
 
 这里有两个独立的问题。设备在播放时仍要听得到用户，并能立即停播。后台也要能接受新约束，准确报告邮件是否已经发出。
+
+## 图一 · 整体架构建议
+
+沿用 [AGENTS.md](../../../AGENTS.md) 的模块边界与 [#10](https://github.com/yyywaa/Animus/pull/10) 的调度思路。每个角色使用同一套认知与上下文管理机制。Job 只描述何时、在哪里继续一项委托，通过 Experience ID 找回工作进度。图中的箭头表示信息流，不要求拆成新服务。
+
+```mermaid
+flowchart TB
+    subgraph Inputs["多模态交互入口（提议）"]
+        Text["文字与外部消息"]
+        Voice["实时语音交互"]
+        Vision["用户选择的图像与环境观察"]
+    end
+    subgraph Host["自有领地完整节点 · 按角色和会话隔离"]
+        Wake["Wake / Job 调度"] -->|唤醒并引用经历| Events["输入与观察事件"]
+        Events --> Core["Core · 状态归约与决策"]
+        Core <--> Exp["Experience · 工作经历"]
+        Core <--> Memory["Soul / Memory · 身份与长期记忆"]
+        Core <--> Context["当前设备的 Local Context"]
+        Core -->|请求执行| Runtime["Runtime / Effects"]
+        Runtime -->|执行结果| Events
+        Runtime -->|调用前检查| Guard["执行节点已有授权与安全策略"]
+        Guard --> Tools["工具与插件"]
+        Runtime --> Output["按当前会话投递结果"]
+    end
+    Text --> Events
+    Voice --> Events
+    Vision --> Events
+    Runtime <-->|推理与整理| Model["模型服务"]
+    Events --> Ledger["Storage · 本机 SQLCipher"]
+    Ledger <-->|同步加密事件与经历| Cloud["Cloudflare D1"]
+    Guard -->|授权后通过 Iroh 请求| Peer["已配对节点 · 在目标端校验权限"]
+    Output --> Client["当前设备 · 文字、声音或通知"]
+```
+
+角色身份沿用 character_uuid。私聊转入群聊时，清空实时层的私聊上下文和未播队列，按新参与者重新选择可见记忆。工具节点只接收本次授权所需的参数，不接触角色密钥或完整账本。
+
+语音、图片和文字可以指向同一段经历。例如用户在电脑上标出截图中的错误，接着在手机上说「刚才框出来的地方」。语音层应当把这次指代交给 Core 解析。如果来源设备离线、图片未同步或缺少访问权限，就明确说明缺少哪份材料，不猜测图片内容。
+
+## 图二 · 混合式全双工的一次交互
+
+通话设备持续处理音频，实时模型负责自然接话，完整节点异步处理委托。下面的场景假设邮件尚未提交。若发送已经发生，只能告知真实状态。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant D as 通话设备
+    participant V as 实时语音模型
+    participant C as Animus Core / Experience
+    participant R as Runtime / 工具
+    U->>D: 整理会议并发给团队
+    D->>V: 语音流与用户选定的材料引用
+    V->>C: 提交意图，关联当前角色与经历
+    C-->>V: 已受理
+    par 后台工作
+        C->>R: 查阅有权限的资料并起草
+        R-->>C: 草稿就绪
+    and 对话保持可用
+        V-->>D: 我先整理一下
+        U->>D: 只保留决策和负责人
+        D->>V: 补充约束
+        V->>C: 更新同一委托
+    end
+    C->>C: 核对意图版本，过期草稿重新整理
+    C-->>V: 按最新约束返回可播报的草稿
+    V-->>D: 流式播报
+    U->>D: 等等，先别发
+    D->>D: 立即停播，丢弃旧音频，继续收音
+    D->>C: 回报已播放范围与打断位置
+    D->>V: 转交用户改口
+    V->>C: 请求取消发送
+    C->>R: 核对执行状态，撤销未提交的发送
+    R-->>C: 已确认未发送
+    C-->>V: 只保留草稿
+    V-->>D: 还没发，草稿留给你看
+```
+
+这里要分别跟踪**播报进度、用户意图版本、任务执行状态**。旧意图的结果即使迟到也可以归档，但不能抢占新一轮发言。工具执行前需重新核对委托是否仍有效，沿用角色主人授权与目标设备策略的交集，不引入逐次人工审批队列。
 
 ## 建议的职责边界
 
