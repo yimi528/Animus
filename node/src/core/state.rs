@@ -5,7 +5,8 @@ use uuid::Uuid;
 
 use super::event::{
     CharacterPolicy, CompactReference, CoreError, EventEnvelope, EventPayload, ExperienceKind,
-    ExperienceStatus, MemorySlot, MemoryUpdateSource, WakeRule, owner_key_rotation_signing_bytes,
+    ExperienceStatus, MemorySlot, MemoryUpdateSource, WakeRule, normalize_experience_tag,
+    owner_key_rotation_signing_bytes,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +47,7 @@ pub struct ExperienceSummary {
     pub title: Option<String>,
     pub kind: ExperienceKind,
     pub participants: BTreeSet<String>,
+    pub tags: BTreeSet<String>,
     pub status: ExperienceStatus,
     pub source_device_id: String,
     pub last_active_device_id: String,
@@ -288,6 +290,7 @@ impl CoreState {
                 title,
                 kind,
                 participants,
+                tags,
             } => {
                 if let ExperienceKind::Direct { peer_user_id } = kind
                     && participants.iter().any(|p| p != peer_user_id)
@@ -300,6 +303,10 @@ impl CoreState {
                     }
                     ExperienceKind::Group => participants.clone(),
                 };
+                let normalized_tags: BTreeSet<String> = tags
+                    .iter()
+                    .filter_map(|t| normalize_experience_tag(t))
+                    .collect();
 
                 self.experiences
                     .entry(*experience_id)
@@ -319,6 +326,9 @@ impl CoreState {
                         if exp.title.is_none() {
                             exp.title = title.clone();
                         }
+                        if exp.tags.is_empty() && !normalized_tags.is_empty() {
+                            exp.tags = normalized_tags.clone();
+                        }
                         if event.occurred_at > exp.last_active_at {
                             exp.last_active_at = event.occurred_at;
                             exp.last_active_device_id = event.source_device_id.clone();
@@ -329,6 +339,7 @@ impl CoreState {
                         title: title.clone(),
                         kind: kind.clone(),
                         participants: normalized_participants,
+                        tags: normalized_tags,
                         status: ExperienceStatus::Active,
                         source_device_id: event.source_device_id.clone(),
                         last_active_device_id: event.source_device_id.clone(),
@@ -344,6 +355,7 @@ impl CoreState {
                 title,
                 status,
                 participants,
+                tags,
             } => {
                 let exp = self.ensure_experience_entry(*experience_id, event);
                 if let Some(new_participants) = participants {
@@ -357,6 +369,12 @@ impl CoreState {
                 }
                 if let Some(new_status) = status {
                     exp.status = *new_status;
+                }
+                if let Some(new_tags) = tags {
+                    exp.tags = new_tags
+                        .iter()
+                        .filter_map(|t| normalize_experience_tag(t))
+                        .collect();
                 }
                 if event.occurred_at >= exp.last_active_at {
                     exp.last_active_at = event.occurred_at;
@@ -514,6 +532,7 @@ impl CoreState {
                 // Fail-closed provisional kind until authoritative ExperienceCreated arrives.
                 kind: ExperienceKind::Group,
                 participants: BTreeSet::new(),
+                tags: BTreeSet::new(),
                 status: ExperienceStatus::Active,
                 source_device_id: event.source_device_id.clone(),
                 last_active_device_id: event.source_device_id.clone(),

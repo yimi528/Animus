@@ -74,6 +74,10 @@ pub fn router() -> Router<ApiState> {
             put(update_experience_participants),
         )
         .route(
+            "/api/v1/characters/{id}/experiences/{exp_id}/tags",
+            put(update_experience_tags),
+        )
+        .route(
             "/api/v1/characters/{id}/experiences/{exp_id}/stream",
             get(get_experience_stream),
         )
@@ -790,6 +794,7 @@ async fn list_experiences(
                 "title": e.title,
                 "kind": e.kind,
                 "participants": e.participants,
+                "tags": e.tags,
                 "status": e.status,
                 "source_device_id": e.source_device_id,
                 "created_at": e.created_at,
@@ -808,6 +813,8 @@ struct CreateExperienceBody {
     kind: ExperienceKind,
     #[serde(default)]
     participants: BTreeSet<String>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 async fn create_experience(
@@ -829,6 +836,8 @@ async fn create_experience(
         ExperienceKind::Group => body.participants,
     };
 
+    let tags = crate::core::normalize_experience_tags(body.tags)
+        .map_err(bad_request)?;
     let envelope = EventEnvelope::new(
         Uuid::now_v7(),
         char_uuid,
@@ -839,6 +848,7 @@ async fn create_experience(
             title: body.title.clone(),
             kind: body.kind.clone(),
             participants: participants.clone(),
+            tags: tags.clone(),
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;
@@ -857,6 +867,7 @@ async fn create_experience(
         "title": body.title,
         "kind": body.kind,
         "participants": participants,
+        "tags": tags,
     })))
 }
 
@@ -900,6 +911,7 @@ async fn update_experience_participants(
             title: None,
             status: None,
             participants: Some(body.participants.clone()),
+            tags: None,
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;
@@ -918,6 +930,63 @@ async fn update_experience_participants(
         "character_uuid": char_uuid,
         "experience_id": exp_id,
         "participants": body.participants,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTagsBody {
+    tags: Vec<String>,
+}
+
+async fn update_experience_tags(
+    State(state): State<ApiState>,
+    Path((id, exp_id)): Path<(String, Uuid)>,
+    Json(body): Json<UpdateTagsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    if !core.experiences.contains_key(&exp_id) {
+        return Err(not_found(format!("experience `{exp_id}` not found")));
+    }
+
+    let tags = crate::core::normalize_experience_tags(body.tags).map_err(bad_request)?;
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = now_unix_ms();
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        device_id,
+        EventPayload::ExperienceUpdated {
+            experience_id: exp_id,
+            title: None,
+            status: None,
+            participants: None,
+            tags: Some(tags.clone()),
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+    core.validate_event(&envelope)
+        .map_err(|e| bad_request(e.to_string()))?;
+
+    state
+        .store
+        .append_local(envelope)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
+
+    Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "experience_id": exp_id,
+        "tags": tags,
     })))
 }
 

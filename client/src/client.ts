@@ -569,6 +569,7 @@ export class AnimusClient {
     characterId: string,
     query: {
       query: string;
+      tags?: string[];
       source_device_id?: string;
       experience_id?: string;
       since?: number;
@@ -584,9 +585,22 @@ export class AnimusClient {
         source_device_id: string;
         kind: string;
         text: string;
+        tags: string[];
         cursor: [number, number];
       }>
     >("POST", `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/search`, query);
+  }
+
+  async updateExperienceTags(
+    characterId: string,
+    experienceId: string,
+    tags: string[],
+  ): Promise<{ character_uuid: string; experience_id: string; tags: string[] }> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/${encodeURIComponent(experienceId)}/tags`,
+      { tags },
+    );
   }
 
   async getExperienceStream(

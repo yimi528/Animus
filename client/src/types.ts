@@ -213,6 +213,7 @@ export interface ExperienceSummary {
   title: string | null;
   kind?: ExperienceKind;
   participants?: string[];
+  tags?: string[];
   status: "active" | "completed";
   source_device_id: string;
   created_at: number;

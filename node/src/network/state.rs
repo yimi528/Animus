@@ -1887,6 +1887,7 @@ impl ClientRpcHandler for ApiState {
                             title: None,
                             status: None,
                             participants: Some(participants),
+                            tags: None,
                         },
                     )
                     .map_err(|e| format!("forbidden: {e}"))?;
@@ -2251,6 +2252,7 @@ impl ClientRpcHandler for ApiState {
                                             peer_user_id: caller.user_id.clone(),
                                         },
                                         participants: BTreeSet::from([caller.user_id.clone()]),
+                                        tags: BTreeSet::new(),
                                     },
                                 )
                                 .map_err(|e| e.to_string())?;

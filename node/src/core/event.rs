@@ -629,6 +629,8 @@ pub enum EventPayload {
         kind: ExperienceKind,
         #[serde(default)]
         participants: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        tags: BTreeSet<String>,
     },
     ExperienceUpdated {
         experience_id: Uuid,
@@ -636,6 +638,8 @@ pub enum EventPayload {
         status: Option<ExperienceStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         participants: Option<BTreeSet<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<BTreeSet<String>>,
     },
     InputRecorded {
         experience_id: Uuid,
@@ -760,7 +764,10 @@ impl EventPayload {
             }
             EventPayload::ConflictRecorded { slot, .. } => slot.validate(),
             EventPayload::ExperienceCreated {
-                kind, participants, ..
+                kind,
+                participants,
+                tags,
+                ..
             } => {
                 kind.validate()?;
                 if participants.iter().any(|p| p.trim().is_empty()) {
@@ -773,13 +780,19 @@ impl EventPayload {
                         "Direct experience for `{peer_user_id}` cannot include other participants"
                     )));
                 }
+                validate_experience_tags(tags)?;
                 Ok(())
             }
-            EventPayload::ExperienceUpdated { participants, .. } => {
+            EventPayload::ExperienceUpdated {
+                participants, tags, ..
+            } => {
                 if let Some(parts) = participants
                     && parts.iter().any(|p| p.trim().is_empty())
                 {
                     return Err(CoreError::EmptyField("participants"));
+                }
+                if let Some(t) = tags {
+                    validate_experience_tags(t)?;
                 }
                 Ok(())
             }
@@ -1022,6 +1035,61 @@ pub fn owner_key_rotation_signing_bytes(
     buf.extend_from_slice(&pk_bytes);
     buf.extend_from_slice(&effective_at.to_be_bytes());
     buf
+}
+
+pub const MAX_EXPERIENCE_TAGS: usize = 16;
+pub const MAX_EXPERIENCE_TAG_CHARS: usize = 48;
+
+/// Normalizes a single experience tag (trimmed, stripped of leading `#`, lowercased).
+/// Returns `None` if empty or invalid (control chars or exceeding length limit).
+pub fn normalize_experience_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_EXPERIENCE_TAG_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_lowercase())
+}
+
+/// Normalizes a collection of raw tags into a bounded, deduplicated `BTreeSet`.
+pub fn normalize_experience_tags<I, S>(raw: I) -> Result<BTreeSet<String>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = BTreeSet::new();
+    for item in raw {
+        let s = item.as_ref();
+        if s.trim().is_empty() {
+            continue;
+        }
+        let Some(norm) = normalize_experience_tag(s) else {
+            return Err(format!(
+                "invalid experience tag `{s}` (1..={MAX_EXPERIENCE_TAG_CHARS} non-control chars)"
+            ));
+        };
+        out.insert(norm);
+        if out.len() > MAX_EXPERIENCE_TAGS {
+            return Err(format!(
+                "too many experience tags (max {MAX_EXPERIENCE_TAGS})"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn validate_experience_tags(tags: &BTreeSet<String>) -> Result<(), CoreError> {
+    if tags.len() > MAX_EXPERIENCE_TAGS {
+        return Err(CoreError::EmptyField("tags (max 16)"));
+    }
+    for tag in tags {
+        if normalize_experience_tag(tag).is_none() {
+            return Err(CoreError::EmptyField("tags"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

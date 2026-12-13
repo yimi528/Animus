@@ -190,6 +190,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
                 peer_user_id: alice.clone(),
             },
             participants: BTreeSet::from([alice.clone(), bob.clone()]),
+            tags: BTreeSet::new(),
         },
     );
     assert!(matches!(
@@ -208,6 +209,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
                 peer_user_id: alice.clone(),
             },
             participants: BTreeSet::from([alice.clone()]),
+            tags: BTreeSet::new(),
         },
     );
     let e2 = make_event(
@@ -219,6 +221,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
             title: Some("Alice + Bob Group".into()),
             kind: ExperienceKind::Group,
             participants: BTreeSet::from([alice.clone(), bob.clone()]),
+            tags: BTreeSet::new(),
         },
     );
 
@@ -248,6 +251,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
             title: Some("Hijacked group".into()),
             kind: ExperienceKind::Group,
             participants: BTreeSet::from([alice.clone(), bob.clone()]),
+            tags: BTreeSet::new(),
         },
     );
     assert!(matches!(
@@ -273,6 +277,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
             title: None,
             status: Some(ExperienceStatus::Active),
             participants: Some(BTreeSet::from([alice.clone(), bob.clone()])),
+            tags: None,
         },
     );
     assert!(matches!(
@@ -480,6 +485,7 @@ fn build_multi_user_fixture(
                     peer_user_id: owner.clone(),
                 },
                 participants: BTreeSet::from([owner.clone()]),
+                tags: BTreeSet::new(),
             },
         ),
         make_event(
@@ -493,6 +499,7 @@ fn build_multi_user_fixture(
                     peer_user_id: alice.clone(),
                 },
                 participants: BTreeSet::from([alice.clone()]),
+                tags: BTreeSet::new(),
             },
         ),
         make_event(
@@ -504,6 +511,7 @@ fn build_multi_user_fixture(
                 title: Some("EXP_GROUP_ALICE_BOB".into()),
                 kind: ExperienceKind::Group,
                 participants: BTreeSet::from([alice.clone(), bob.clone()]),
+                tags: BTreeSet::new(),
             },
         ),
     ];
@@ -690,6 +698,7 @@ fn group_with_owner_and_alice_excludes_direct_alice_from_directory() {
             title: Some("EXP_GROUP_OWNER_ALICE".into()),
             kind: ExperienceKind::Group,
             participants: BTreeSet::from(["u1:owner".into(), "u1:alice".into()]),
+            tags: BTreeSet::new(),
         },
     );
     state.apply_in_place(&create_group);
@@ -924,6 +933,7 @@ fn input_recorded_requires_non_empty_speaker_for_new_user_client_but_allows_lega
                 peer_user_id: "u1:owner".into(),
             },
             participants: BTreeSet::from(["u1:owner".into()]),
+            tags: BTreeSet::new(),
         },
     );
     let owner_msg = make_event(

@@ -415,6 +415,7 @@ impl CharacterRuntime {
                     peer_user_id: owner_uid.clone(),
                 },
                 participants: BTreeSet::from([owner_uid]),
+                tags: BTreeSet::new(),
             })?);
         }
         batch.push(self.make_envelope(EventPayload::InputRecorded {
@@ -690,6 +691,7 @@ impl CharacterRuntime {
                         peer_user_id: owner_uid.clone(),
                     },
                     participants: BTreeSet::from([owner_uid.clone()]),
+                    tags: BTreeSet::new(),
                 })?);
                 new_id
             }
@@ -1163,6 +1165,7 @@ impl CharacterRuntime {
                 peer_user_id: owner_uid.clone(),
             },
             participants: BTreeSet::from([owner_uid]),
+            tags: BTreeSet::new(),
         })?;
         self.active_experience_id = Some(new_id);
         self.commit_events(vec![created]).await?;

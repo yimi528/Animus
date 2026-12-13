@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::core::{
     CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus,
-    ExperienceSummary, MemorySlot, MemoryUpdateSource,
+    ExperienceSummary, MemorySlot, MemoryUpdateSource, normalize_experience_tag,
+    normalize_experience_tags,
 };
 use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
@@ -155,8 +156,8 @@ impl HostCapability for ExperienceListTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.list".into(),
-            signature: "{ since?: number, until?: number, status?: 'active'|'completed', limit?: number } -> { experiences }".into(),
-            description: "List visible Experience directory within an optional time range (Unix ms).".into(),
+            signature: "{ since?: number, until?: number, status?: 'active'|'completed', tags?: string[], limit?: number } -> { experiences }".into(),
+            description: "List visible Experience directory within an optional time range (Unix ms) and optional tag filters.".into(),
         }
     }
 
@@ -185,6 +186,16 @@ impl HostCapability for ExperienceListTool {
                 .and_then(Value::as_u64)
                 .map(|v| v as usize)
                 .unwrap_or(100);
+            let tag_filters: Vec<String> = args
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(normalize_experience_tag)
+                        .collect()
+                })
+                .unwrap_or_default();
 
             let active_id = experience_id.ok_or_else(|| {
                 "forbidden: experience.list requires an active experience context (fail-closed)"
@@ -217,6 +228,9 @@ impl HostCapability for ExperienceListTool {
                     {
                         return false;
                     }
+                    if !tag_filters.is_empty() && !tag_filters.iter().all(|t| exp.tags.contains(t)) {
+                        return false;
+                    }
                     true
                 })
                 .collect();
@@ -234,6 +248,7 @@ impl HostCapability for ExperienceListTool {
                     json!({
                         "experience_id": exp.experience_id,
                         "title": exp.title,
+                        "tags": exp.tags,
                         "status": exp.status,
                         "source_device_id": exp.source_device_id,
                         "created_at": exp.created_at,
@@ -254,8 +269,8 @@ impl HostCapability for ExperienceSearchTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.search".into(),
-            signature: "{ query: string, source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
-            description: "Literal full-text search in this character's locally available visible experience titles and messages, newest first. Times in Unix ms. Use experience.open for context.".into(),
+            signature: "{ query?: string, tags?: string[], source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
+            description: "Full-text and tag search in this character's locally available visible experience titles, tags, and messages, newest first. Times in Unix ms. Use experience.open for context.".into(),
         }
     }
 
@@ -523,8 +538,8 @@ impl HostCapability for ExperienceCreateTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.create".into(),
-            signature: "{ title?: string } -> { experience_id, title }".into(),
-            description: "Start a new Experience for the current character.".into(),
+            signature: "{ title?: string, tags?: string[] } -> { experience_id, title, tags }".into(),
+            description: "Start a new Experience for the current character with optional tags.".into(),
         }
     }
 
@@ -564,18 +579,26 @@ impl HostCapability for ExperienceCreateTool {
             };
 
             let title = args.get("title").and_then(Value::as_str).map(str::to_string);
+            let tags = match args.get("tags").and_then(Value::as_array) {
+                Some(arr) => {
+                    let raw: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                    normalize_experience_tags(raw)?
+                }
+                None => BTreeSet::new(),
+            };
             let exp_id = Uuid::now_v7();
             let envelope = ctx.make_envelope(EventPayload::ExperienceCreated {
                 experience_id: exp_id,
                 title: title.clone(),
                 kind,
                 participants,
+                tags: tags.clone(),
             })?;
             ctx.store
                 .append_local(envelope)
                 .await
                 .map_err(|e| format!("failed to create experience: {e}"))?;
-            Ok(json!({ "experience_id": exp_id, "title": title }))
+            Ok(json!({ "experience_id": exp_id, "title": title, "tags": tags }))
         })
     }
 }
@@ -586,8 +609,8 @@ impl HostCapability for ExperienceUpdateTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.update".into(),
-            signature: "{ experience_id?: string, title?: string, status?: 'active'|'completed' } -> { experience_id, updated: true }".into(),
-            description: "Rename or complete a visible Experience (defaults to current active Experience; cannot modify participants).".into(),
+            signature: "{ experience_id?: string, title?: string, status?: 'active'|'completed', tags?: string[], add_tags?: string[], remove_tags?: string[] } -> { experience_id, tags, updated: true }".into(),
+            description: "Rename, complete, or maintain tags on a visible Experience (defaults to current active Experience; cannot modify participants).".into(),
         }
     }
 
@@ -620,17 +643,58 @@ impl HostCapability for ExperienceUpdateTool {
                 Some(other) => return Err(format!("invalid status `{other}`")),
             };
 
+            let existing_tags = state
+                .experiences
+                .get(&exp_id)
+                .map(|e| e.tags.clone())
+                .unwrap_or_default();
+            let mut next_tags: Option<BTreeSet<String>> = None;
+            if let Some(arr) = args.get("tags").and_then(Value::as_array) {
+                let raw: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                next_tags = Some(normalize_experience_tags(raw)?);
+            }
+            if let Some(arr) = args.get("add_tags").and_then(Value::as_array) {
+                let mut merged = next_tags.unwrap_or_else(|| existing_tags.clone());
+                for s in arr.iter().filter_map(Value::as_str) {
+                    if s.trim().is_empty() {
+                        continue;
+                    }
+                    let Some(norm) = normalize_experience_tag(s) else {
+                        return Err(format!("invalid experience tag `{s}`"));
+                    };
+                    merged.insert(norm);
+                }
+                if merged.len() > crate::core::event::MAX_EXPERIENCE_TAGS {
+                    return Err(format!(
+                        "too many experience tags (max {})",
+                        crate::core::event::MAX_EXPERIENCE_TAGS
+                    ));
+                }
+                next_tags = Some(merged);
+            }
+            if let Some(arr) = args.get("remove_tags").and_then(Value::as_array) {
+                let mut merged = next_tags.unwrap_or_else(|| existing_tags.clone());
+                for s in arr.iter().filter_map(Value::as_str) {
+                    if let Some(norm) = normalize_experience_tag(s) {
+                        merged.remove(&norm);
+                    }
+                }
+                next_tags = Some(merged);
+            }
+
+            let resulting_tags = next_tags.clone().unwrap_or(existing_tags);
             let envelope = ctx.make_envelope(EventPayload::ExperienceUpdated {
                 experience_id: exp_id,
                 title,
                 status,
                 participants: None,
+                tags: next_tags,
             })?;
             ctx.store
                 .append_local(envelope)
                 .await
                 .map_err(|e| format!("failed to update experience: {e}"))?;
-            Ok(json!({ "experience_id": exp_id, "updated": true }))
+            Ok(json!({ "experience_id": exp_id, "tags": resulting_tags, "updated": true }))
         })
     }
 }

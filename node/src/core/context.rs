@@ -671,12 +671,24 @@ fn format_experience_directory(
     ];
     for exp in recent {
         let title = exp.title.as_deref().unwrap_or("(untitled)");
+        let tags_suffix = if exp.tags.is_empty() {
+            String::new()
+        } else {
+            let joined = exp
+                .tags
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(" | tags=[{joined}]")
+        };
         lines.push(format!(
-            "- {} | {} | {} | device={}",
+            "- {} | {} | {} | device={}{}",
             exp.experience_id,
             title,
             format_status(exp.status),
-            exp.last_active_device_id
+            exp.last_active_device_id,
+            tags_suffix
         ));
     }
     Some(lines.join("\n"))
