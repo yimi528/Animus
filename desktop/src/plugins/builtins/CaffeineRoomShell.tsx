@@ -30,6 +30,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   identity,
   peers,
   syncStatus,
+  boards,
   characters,
   selectedChar,
   memory,
@@ -422,6 +423,8 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             )}
           </div>
         </div>
+
+        {boards}
 
         {/* Bottom: Account hash + Network & Sync */}
         <div className="p-2 space-y-1.5 shrink-0" style={boxStyle}>
