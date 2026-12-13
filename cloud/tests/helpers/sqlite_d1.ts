@@ -14,6 +14,10 @@ const MIGRATION_0002_SQL = fs.readFileSync(
   path.resolve(__dirname, "../../migrations/0002_pqc_encrypted_ghost_ledger.sql"),
   "utf8",
 );
+const MIGRATION_0003_SQL = fs.readFileSync(
+  path.resolve(__dirname, "../../migrations/0003_vault.sql"),
+  "utf8",
+);
 
 interface StatementOp {
   sql: string;
@@ -31,6 +35,7 @@ export class SqliteD1Harness {
       this.raw.exec(MIGRATION_0001_SQL);
     }
     this.raw.exec(MIGRATION_0002_SQL);
+    this.raw.exec(MIGRATION_0003_SQL);
   }
 
   asD1(): D1Database {

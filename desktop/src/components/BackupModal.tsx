@@ -3,6 +3,7 @@ import type { AnimusClient, BackupSyncStatus, MeteredDecision } from "@animus/cl
 import type { Locale, Messages } from "../i18n";
 import { CloseIcon } from "./Icons";
 import { Recovery } from "./Recovery";
+import { Vault } from "./Vault";
 
 interface BackupModalProps {
   client: AnimusClient;
@@ -142,6 +143,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             )}
           </div>
 
+          <Vault client={client} locale={locale} />
           {/* Action buttons */}
           <div className="flex gap-2">
             <button
