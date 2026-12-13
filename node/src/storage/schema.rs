@@ -88,6 +88,18 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             touched INTEGER NOT NULL DEFAULT (unixepoch())
         );
 
+        CREATE TABLE IF NOT EXISTS model_usage (
+            id INTEGER PRIMARY KEY,
+            month TEXT NOT NULL DEFAULT (strftime('%Y-%m','now')),
+            requested TEXT NOT NULL,
+            model TEXT NOT NULL,
+            input INTEGER,
+            cached INTEGER,
+            output INTEGER,
+            cost_nanos INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS model_usage_month ON model_usage(month, model);
+
         CREATE TABLE IF NOT EXISTS sync_cursors (
             channel        TEXT    PRIMARY KEY CHECK (channel IN ('priority', 'stream')),
             last_cloud_seq INTEGER NOT NULL
