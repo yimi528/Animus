@@ -74,7 +74,11 @@ impl SecurityGuardrails {
                 "ledger.db",
                 "ledger.db-wal",
                 "ledger.db-shm",
+                "vault.enc",
                 "backups",
+                "backup.key",
+                "media",
+                "restores",
                 "characters",
             ] {
                 raw_denied.push(dir.join(rel));

@@ -1,9 +1,12 @@
 import React, { useState } from "react";
-import type { BackupSyncStatus, MeteredDecision } from "@animus/client";
-import type { Messages } from "../i18n";
+import type { AnimusClient, BackupSyncStatus, MeteredDecision } from "@animus/client";
+import type { Locale, Messages } from "../i18n";
 import { CloseIcon } from "./Icons";
+import { Recovery } from "./Recovery";
 
 interface BackupModalProps {
+  client: AnimusClient;
+  locale: Locale;
   t: Messages;
   status: BackupSyncStatus | null;
   onClose: () => void;
@@ -13,6 +16,8 @@ interface BackupModalProps {
 }
 
 export const BackupModal: React.FC<BackupModalProps> = ({
+  client,
+  locale,
   t,
   status,
   onClose,
@@ -44,7 +49,8 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           </button>
         </div>
 
-        <div className="p-4 space-y-3">
+        <div className="p-4 space-y-3 max-h-[80vh] overflow-y-auto">
+          <Recovery client={client} locale={locale} />
           {/* Metered network confirmation banner if pending */}
           {prompt && (
             <div className="p-3 rounded border border-[var(--warning)] bg-[var(--surface-muted)] space-y-2">

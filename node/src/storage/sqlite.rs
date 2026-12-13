@@ -1077,6 +1077,82 @@ impl SqliteStore {
         }
     }
 
+    pub(super) fn media_root(&self) -> Option<std::path::PathBuf> {
+        let path = Path::new(self.conn.path()?);
+        path.parent().map(|p| p.join("media"))
+    }
+
+    pub(super) fn db_key(&self) -> [u8; 32] {
+        *self.db_key
+    }
+
+    /// Collects non-revoked local image attachments from E2EE `AgentStepCompleted` events
+    /// authored by `device_id` so `archive::create` can bundle readable workspace images.
+    pub(super) fn local_media_candidates(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<(Uuid, usize, usize, crate::core::MediaAttachment)>, StorageError> {
+        let mut revoked: std::collections::HashSet<(String, Uuid)> = std::collections::HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                        experience_id, slot_key, base_revision, resolves_conflict_id,
+                        occurred_at, source_device_id, dek_version, payload_enc,
+                        cloud_seq, sync_state
+                 FROM events
+                 WHERE event_type = 'event_revoked' AND sync_state != 'rejected'",
+            )?;
+            let rows = stmt.query_map([], read_raw_event_row)?;
+            for row in rows {
+                let raw = row?;
+                let char_uuid = raw.character_uuid.clone();
+                if let Ok(stored) = self.decrypt_raw_row(raw)
+                    && let EventPayload::EventRevoked { target_event_ids, .. } =
+                        stored.envelope.payload
+                {
+                    for target_id in target_event_ids {
+                        revoked.insert((char_uuid.clone(), target_id));
+                    }
+                }
+            }
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
+             FROM events
+             WHERE source_device_id = ?1
+               AND event_type = 'agent_step_completed'
+               AND sync_state != 'rejected'",
+        )?;
+        let rows = stmt.query_map(params![device_id], read_raw_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row?;
+            let char_uuid = raw.character_uuid.clone();
+            let Ok(stored) = self.decrypt_raw_row(raw) else {
+                continue;
+            };
+            let event_id = stored.envelope.event_id;
+            if revoked.contains(&(char_uuid, event_id)) {
+                continue;
+            }
+            if let EventPayload::AgentStepCompleted { tool_results, .. } = stored.envelope.payload {
+                for (i, result) in tool_results.into_iter().enumerate() {
+                    for (j, att) in result.attachments.into_iter().enumerate() {
+                        if att.source_device_id.as_deref().is_some_and(|d| d != device_id) {
+                            continue;
+                        }
+                        out.push((event_id, i, j, att));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn backup_to(&self, dest_path: &Path) -> Result<(), StorageError> {
         backup_connection_to(&self.conn, dest_path, &self.db_key)
     }
