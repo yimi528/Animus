@@ -4,8 +4,9 @@ use std::thread;
 
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use crate::core::{EventEnvelope, SyncChannel};
+use crate::core::{EventEnvelope, MediaAttachment, SyncChannel};
 
 use super::sqlite::{ExperienceQuery, FileChunk, InboxItem, JobHead, PeerFile, SearchHit, SqliteStore};
 use super::types::{
@@ -129,6 +130,10 @@ enum DbCommand {
         dest_path: PathBuf,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    LocalMediaCandidates {
+        device_id: String,
+        reply: oneshot::Sender<Result<Vec<(Uuid, usize, usize, MediaAttachment)>, StorageError>>,
+    },
     GetVault {
         reply: oneshot::Sender<Result<Arc<RwLock<LocalVault>>, StorageError>>,
     },
@@ -138,11 +143,15 @@ enum DbCommand {
 /// All operations flow FIFO through an `mpsc` queue with zero locks.
 #[derive(Clone)]
 pub struct StoreHandle {
+    pub(crate) media_root: Option<PathBuf>,
+    pub(crate) db_key: Arc<Zeroizing<[u8; 32]>>,
     tx: mpsc::Sender<DbCommand>,
 }
 
 impl StoreHandle {
     pub fn spawn(mut store: SqliteStore) -> Self {
+        let media_root = store.media_root();
+        let db_key = Arc::new(Zeroizing::new(store.db_key()));
         let (tx, mut rx) = mpsc::channel::<DbCommand>(CHANNEL_CAPACITY);
 
         thread::Builder::new()
@@ -275,6 +284,9 @@ impl StoreHandle {
                         DbCommand::BackupTo { dest_path, reply } => {
                             let _ = reply.send(store.backup_to(&dest_path));
                         }
+                        DbCommand::LocalMediaCandidates { device_id, reply } => {
+                            let _ = reply.send(store.local_media_candidates(&device_id));
+                        }
                         DbCommand::GetVault { reply } => {
                             let _ = reply.send(Ok(store.vault()));
                         }
@@ -283,7 +295,11 @@ impl StoreHandle {
             })
             .expect("failed to spawn animus-sqlite worker thread");
 
-        Self { tx }
+        Self {
+            media_root,
+            db_key,
+            tx,
+        }
     }
 
     pub async fn append_local(&self, event: EventEnvelope) -> Result<AppendOutcome, StorageError> {
@@ -538,6 +554,15 @@ impl StoreHandle {
     pub async fn backup_to(&self, dest_path: PathBuf) -> Result<(), StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::BackupTo { dest_path, reply }, rx)
+            .await
+    }
+
+    pub async fn local_media_candidates(
+        &self,
+        device_id: String,
+    ) -> Result<Vec<(Uuid, usize, usize, MediaAttachment)>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::LocalMediaCandidates { device_id, reply }, rx)
             .await
     }
 

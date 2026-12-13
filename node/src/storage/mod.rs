@@ -1,6 +1,7 @@
 //! Encrypted local SQLCipher event ledger, local key vault, owned-device bundle
 //! transfer, encrypted sync wire adapters, and encrypted online snapshot backups.
 
+pub mod archive;
 mod backup;
 pub mod handle;
 pub mod paths;

@@ -131,7 +131,13 @@ impl CharacterRuntime {
                 .load_experience_stream(&character_uuid.to_string(), exp_id)
                 .await
                 .map_err(|e| format!("failed to load experience stream: {e}"))?;
-            hydrate_local_attachments(&mut stream, &state, exp_id, &device_id);
+            hydrate_local_attachments(
+                &mut stream,
+                &state,
+                exp_id,
+                &device_id,
+                store.media_root.as_deref(),
+            );
             let instructions = format!(
                 "{}\n\n{}",
                 config.base_instructions.trim(),
@@ -1095,7 +1101,13 @@ impl CharacterRuntime {
             .load_experience_stream(&character_uuid.to_string(), exp_id)
             .await
             .map_err(|e| format!("failed to load experience stream `{exp_id}`: {e}"))?;
-        hydrate_local_attachments(&mut stream, &self.state, exp_id, &self.device_id);
+        hydrate_local_attachments(
+            &mut stream,
+            &self.state,
+            exp_id,
+            &self.device_id,
+            self.store.media_root.as_deref(),
+        );
         let instructions = format!(
             "{}\n\n{}",
             self.config.base_instructions.trim(),
@@ -1257,6 +1269,7 @@ fn hydrate_local_attachments(
     state: &CoreState,
     experience_id: Uuid,
     local_device_id: &str,
+    media_root: Option<&Path>,
 ) {
     let covered_ids = state
         .latest_checkpoint(experience_id)
@@ -1268,8 +1281,8 @@ fn hydrate_local_attachments(
             continue;
         }
         if let EventPayload::AgentStepCompleted { tool_results, .. } = &mut env.payload {
-            for res in tool_results {
-                for att in &mut res.attachments {
+            for (i, res) in tool_results.iter_mut().enumerate() {
+                for (j, att) in res.attachments.iter_mut().enumerate() {
                     if att.inline_data_url.is_some() {
                         continue;
                     }
@@ -1278,10 +1291,14 @@ fn hydrate_local_attachments(
                         .as_deref()
                         .unwrap_or(&env.source_device_id);
                     if owner.eq_ignore_ascii_case(local_device_id) {
-                        att.inline_data_url = read_local_image_data_url(
-                            Path::new(&att.source_path),
-                            Some(&att.mime_type),
-                        );
+                        let restored =
+                            media_root.map(|root| root.join(format!("{}-{i}-{j}", env.event_id)));
+                        let source = restored
+                            .as_deref()
+                            .filter(|p| p.is_file())
+                            .unwrap_or_else(|| Path::new(&att.source_path));
+                        att.inline_data_url =
+                            read_local_image_data_url(source, Some(&att.mime_type));
                     }
                 }
             }
