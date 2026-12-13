@@ -35,6 +35,7 @@ const EVENT_CHANNEL_MAP: Record<string, SyncChannel> = {
   owner_key_rotated: "priority",
   job_changed: "priority",
   inbox_receipt: "priority",
+  board: "priority",
   input_recorded: "stream",
   agent_step_completed: "stream",
   compact_checkpoint: "stream",

@@ -88,6 +88,11 @@ impl EventEnvelope {
                 ));
             }
         }
+        if (self.character_uuid == super::boards::ledger_uuid())
+            != matches!(self.payload, EventPayload::Board { .. })
+        {
+            return Err(CoreError::InvalidBoard);
+        }
         self.payload.validate()
     }
 }
@@ -698,6 +703,10 @@ pub enum EventPayload {
         message_id: Uuid,
         read: bool,
     },
+    /// Shared multi-character public board transcript event (isolated under `@boards`).
+    Board {
+        action: super::boards::Action,
+    },
 }
 
 impl EventPayload {
@@ -887,6 +896,7 @@ impl EventPayload {
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::DreamCheckpointRecorded { .. }
             | EventPayload::InboxReceipt { .. } => Ok(()),
+            EventPayload::Board { action } => action.validate(),
         }
     }
 
@@ -902,7 +912,8 @@ impl EventPayload {
             | EventPayload::DreamCheckpointRecorded { .. }
             | EventPayload::OwnerKeyRotated { .. }
             | EventPayload::JobChanged { .. }
-            | EventPayload::InboxReceipt { .. } => SyncChannel::Priority,
+            | EventPayload::InboxReceipt { .. }
+            | EventPayload::Board { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
@@ -918,7 +929,8 @@ impl EventPayload {
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::CharacterPolicyUpdated { .. }
             | EventPayload::OwnerKeyRotated { .. }
-            | EventPayload::InboxReceipt { .. } => None,
+            | EventPayload::InboxReceipt { .. }
+            | EventPayload::Board { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
             | EventPayload::ExperienceUpdated { experience_id, .. }
             | EventPayload::InputRecorded { experience_id, .. }
@@ -1014,6 +1026,7 @@ pub fn owner_key_rotation_signing_bytes(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
+    InvalidBoard,
     EmptyField(&'static str),
     InvalidSlotKey(String),
     InvalidExperienceTransition(String),
@@ -1029,6 +1042,7 @@ pub enum CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CoreError::InvalidBoard => write!(f, "invalid board event or namespace"),
             CoreError::EmptyField(field) => write!(f, "required field `{field}` must not be empty"),
             CoreError::InvalidSlotKey(key) => write!(f, "invalid memory slot key `{key}`"),
             CoreError::InvalidExperienceTransition(msg) => {
