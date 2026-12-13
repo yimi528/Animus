@@ -36,6 +36,7 @@ import type {
   UiPluginContext,
   UiPluginDefinition,
 } from "./plugins/types";
+import { Capture } from "./components/Capture";
 import {
   loadAppearance,
   saveAndApplyAppearance,
@@ -503,6 +504,8 @@ export const App: React.FC = () => {
     attachedFiles,
     onPickFiles: handlePickFiles,
     onAddAttachedFiles: handleAddAttachedFiles,
+    capture: selectedCharId && <Capture key={selectedCharId} name={selectedChar?.display_name ?? selectedCharId}
+      locale={appearance.locale} send={handleSend} disabled={isStreaming || attachedFiles.length > 0} />,
     onRemoveAttachedFile: handleRemoveAttachedFile,
     onSaveCharacter: async (patch: CharacterPatch) => {
       if (!selectedCharId) return;
@@ -610,6 +613,7 @@ export const App: React.FC = () => {
             onPickFiles={handlePickFiles}
             onAddAttachedFiles={handleAddAttachedFiles}
             onRemoveAttachedFile={handleRemoveAttachedFile}
+            capture={shellProps.capture}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />
