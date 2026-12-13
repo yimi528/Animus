@@ -1,14 +1,22 @@
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use animus_crypto::{
+    CharacterAuthClaim, DeviceDelegation, EventHeader, HybridSignature, HybridVerifyKey,
+    cloud_request_signing_bytes, policy_event_signing_bytes,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::core::{EventEnvelope, SyncChannel};
+use crate::core::{EventPayload, SyncChannel};
 
 use super::handle::StoreHandle;
-use super::types::{SyncBatch, SyncedAck};
+use super::types::{EncryptedEventRecord, StoredEvent, SyncBatch, SyncedAck};
+use super::vault::LocalVault;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncRoundReport {
@@ -28,13 +36,72 @@ pub struct LeaseStatus {
     pub expires_at: i64,
 }
 
+/// Encrypted event wire representation exchanged with Cloudflare Workers + D1.
+/// Carries the plaintext [`EventHeader`] (bound as AEAD AAD), base64-encoded ciphertext,
+/// and an optional owner-signed [`CharacterAuthClaim`] for `CharacterPolicyUpdated` events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedEventWire {
+    #[serde(flatten)]
+    pub header: EventHeader,
+    pub payload_enc_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_claim: Option<CharacterAuthClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_policy_signature: Option<HybridSignature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_public_key: Option<HybridVerifyKey>,
+}
+
+impl EncryptedEventWire {
+    pub fn from_stored(stored: &StoredEvent) -> Self {
+        let auth_claim = match &stored.envelope.payload {
+            EventPayload::CharacterPolicyUpdated { auth_claim, .. } => auth_claim.clone(),
+            _ => None,
+        };
+        Self {
+            header: stored.header.clone(),
+            payload_enc_b64: B64.encode(&stored.payload_enc),
+            auth_claim,
+            owner_policy_signature: None,
+            owner_public_key: None,
+        }
+    }
+
+    pub fn from_stored_with_vault(
+        stored: &StoredEvent,
+        vault: Option<&Arc<RwLock<LocalVault>>>,
+    ) -> Self {
+        let mut wire = Self::from_stored(stored);
+        if let (Some(claim), Some(v)) = (&wire.auth_claim, vault)
+            && let Ok(guard) = v.read()
+            && let Some(sk) = guard.user_signing_key()
+            && sk.user_id() == claim.owner_user_id
+            && let Ok(msg) = policy_event_signing_bytes(&stored.header, &stored.payload_enc, claim)
+        {
+            wire.owner_policy_signature = Some(sk.sign(&msg));
+            wire.owner_public_key = Some(sk.verify_key().clone());
+        }
+        wire
+    }
+
+    pub fn into_record(self) -> Result<EncryptedEventRecord, String> {
+        let payload_enc = B64
+            .decode(&self.payload_enc_b64)
+            .map_err(|e| format!("invalid base64 payload_enc: {e}"))?;
+        Ok(EncryptedEventRecord {
+            header: self.header,
+            payload_enc,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct SyncRequestWire<'a> {
     device_id: &'a str,
     channel: &'static str,
     since_cloud_seq: u64,
     limit: usize,
-    pending_events: &'a [EventEnvelope],
+    pending_events: &'a [EncryptedEventWire],
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,7 +113,7 @@ struct SyncedAckWire {
 #[derive(Debug, Deserialize)]
 struct CloudEventRecordWire {
     cloud_seq: u64,
-    event: EventEnvelope,
+    event: EncryptedEventWire,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,20 +136,35 @@ struct LeaseRequestWire<'a> {
     ttl_ms: u64,
 }
 
-/// HTTP client for the Cloudflare Workers + D1 authoritative ledger.
+#[derive(Clone)]
+struct CloudPqcAuth {
+    vault: Arc<RwLock<LocalVault>>,
+    delegation: DeviceDelegation,
+}
+
+/// HTTP client for the Cloudflare Workers + D1 authoritative encrypted ledger.
 /// All sync mutations apply to local SQLite atomically via `StoreHandle`.
 #[derive(Clone)]
 pub struct CloudSyncClient {
     http: reqwest::Client,
     base_url: String,
     token: Option<String>,
+    pqc_auth: Option<CloudPqcAuth>,
 }
 
 impl std::fmt::Debug for CloudSyncClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CloudSyncClient")
             .field("base_url", &self.base_url)
-            .field("token", &if self.token.is_some() { "<redacted>" } else { "<none>" })
+            .field(
+                "token",
+                &if self.token.is_some() {
+                    "<redacted>"
+                } else {
+                    "<none>"
+                },
+            )
+            .field("pqc_auth_enabled", &self.pqc_auth.is_some())
             .finish()
     }
 }
@@ -111,13 +193,70 @@ impl CloudSyncClient {
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.trim().is_empty()),
+            pqc_auth: None,
         }
     }
 
-    /// Executes one full bidirectional sync round on a single channel:
-    /// 1. Read local pending events and channel cursor.
-    /// 2. POST to `/api/v1/sync`.
-    /// 3. Apply acked/rejected/remote events and new cursor in one atomic SQLite tx.
+    pub fn with_pqc_auth(
+        mut self,
+        vault: Arc<RwLock<LocalVault>>,
+        delegation: DeviceDelegation,
+    ) -> Self {
+        self.pqc_auth = Some(CloudPqcAuth { vault, delegation });
+        self
+    }
+
+    fn apply_auth_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        method: &str,
+        path_and_query: &str,
+        character_uuid: Option<Uuid>,
+        body_bytes: &[u8],
+    ) -> Result<reqwest::RequestBuilder, String> {
+        if let Some(auth) = &self.pqc_auth {
+            let char_uuid = character_uuid.unwrap_or_else(Uuid::nil);
+            let ts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let msg = cloud_request_signing_bytes(
+                method,
+                path_and_query,
+                ts_ms,
+                char_uuid,
+                &auth.delegation.device_id,
+                body_bytes,
+            )
+            .map_err(|e| format!("encode cloud request signing bytes: {e}"))?;
+            let sig = {
+                let guard = auth.vault.read().unwrap();
+                guard.device_sig_key().sign(&msg)
+            };
+            let sig_b64 = B64.encode(
+                serde_json::to_vec(&sig)
+                    .map_err(|e| format!("serialize request signature: {e}"))?,
+            );
+            let del_b64 = B64.encode(
+                serde_json::to_vec(&auth.delegation)
+                    .map_err(|e| format!("serialize device delegation: {e}"))?,
+            );
+            req = req
+                .header("x-animus-device-id", &auth.delegation.device_id)
+                .header("x-animus-character-uuid", char_uuid.to_string())
+                .header("x-animus-timestamp", ts_ms.to_string())
+                .header("x-animus-signature", sig_b64)
+                .header("x-animus-device-delegation", del_b64);
+        } else if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok);
+        }
+        Ok(req)
+    }
+
+    /// Executes one full bidirectional encrypted sync round on a single channel:
+    /// 1. Read local pending encrypted events and channel cursor.
+    /// 2. POST encrypted records to `/api/v1/sync`.
+    /// 3. Verify & apply acked/rejected/remote encrypted events and new cursor in one atomic SQLite tx.
     ///
     /// On any network or server failure, local SQLite is left untouched so pending
     /// events are never dropped.
@@ -138,22 +277,32 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("failed to read sync cursor: {e}"))?;
 
-        let envelopes: Vec<EventEnvelope> = pending.into_iter().map(|s| s.envelope).collect();
-        let pushed_count = envelopes.len();
+        let vault_opt = store.vault().await.ok();
+        let wire_events: Vec<EncryptedEventWire> = pending
+            .iter()
+            .map(|ev| EncryptedEventWire::from_stored_with_vault(ev, vault_opt.as_ref()))
+            .collect();
+        let pushed_count = wire_events.len();
+        let char_uuid = wire_events.first().map(|ev| ev.header.character_uuid);
 
         let payload = SyncRequestWire {
             device_id,
             channel: channel_wire_name(channel),
             since_cloud_seq,
             limit,
-            pending_events: &envelopes,
+            pending_events: &wire_events,
         };
+        let body_bytes =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
 
-        let url = format!("{}/api/v1/sync", self.base_url);
-        let mut req = self.http.post(&url).json(&payload);
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
+        let path = "/api/v1/sync";
+        let url = format!("{}{}", self.base_url, path);
+        let req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_bytes.clone());
+        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
         let resp = req
             .send()
@@ -176,6 +325,11 @@ impl CloudSyncClient {
         let pulled_count = wire.remote_events.len();
         let next_cursor = wire.next_cursor;
 
+        let mut remote_events = Vec::with_capacity(wire.remote_events.len());
+        for record in wire.remote_events {
+            remote_events.push((record.cloud_seq, record.event.into_record()?));
+        }
+
         let batch = SyncBatch {
             channel,
             acked: wire
@@ -187,11 +341,7 @@ impl CloudSyncClient {
                 })
                 .collect(),
             rejected_event_ids: wire.rejected_event_ids,
-            remote_events: wire
-                .remote_events
-                .into_iter()
-                .map(|r| (r.cloud_seq, r.event))
-                .collect(),
+            remote_events,
             new_cursor: (next_cursor > since_cloud_seq).then_some(next_cursor),
         };
 
@@ -210,7 +360,7 @@ impl CloudSyncClient {
         })
     }
 
-    /// Syncs `Priority` first (Memory + Experience Index + Conflicts), then `Stream`.
+    /// Syncs `Priority` first (Memory + Experience Index + Policy + Conflicts), then `Stream`.
     pub async fn sync_all(
         &self,
         store: &StoreHandle,
@@ -245,22 +395,32 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("failed to read stream cursor: {e}"))?;
 
-        let envelopes: Vec<EventEnvelope> = pending.into_iter().map(|s| s.envelope).collect();
-        let pushed_count = envelopes.len();
+        let vault_opt = store.vault().await.ok();
+        let wire_events: Vec<EncryptedEventWire> = pending
+            .iter()
+            .map(|ev| EncryptedEventWire::from_stored_with_vault(ev, vault_opt.as_ref()))
+            .collect();
+        let pushed_count = wire_events.len();
+        let char_uuid = wire_events.first().map(|ev| ev.header.character_uuid);
 
         let payload = SyncRequestWire {
             device_id,
             channel: channel_wire_name(SyncChannel::Stream),
             since_cloud_seq,
             limit,
-            pending_events: &envelopes,
+            pending_events: &wire_events,
         };
+        let body_bytes =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
 
-        let url = format!("{}/api/v1/sync", self.base_url);
-        let mut req = self.http.post(&url).json(&payload);
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
+        let path = "/api/v1/sync";
+        let url = format!("{}{}", self.base_url, path);
+        let req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_bytes.clone());
+        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
         let resp = req
             .send()
@@ -283,6 +443,11 @@ impl CloudSyncClient {
         let pulled_count = wire.remote_events.len();
         let next_cursor = wire.next_cursor;
 
+        let mut remote_events = Vec::with_capacity(wire.remote_events.len());
+        for record in wire.remote_events {
+            remote_events.push((record.cloud_seq, record.event.into_record()?));
+        }
+
         let batch = SyncBatch {
             channel: SyncChannel::Stream,
             acked: wire
@@ -294,11 +459,7 @@ impl CloudSyncClient {
                 })
                 .collect(),
             rejected_event_ids: wire.rejected_event_ids,
-            remote_events: wire
-                .remote_events
-                .into_iter()
-                .map(|r| (r.cloud_seq, r.event))
-                .collect(),
+            remote_events,
             new_cursor: (next_cursor > since_cloud_seq).then_some(next_cursor),
         };
 
@@ -317,7 +478,7 @@ impl CloudSyncClient {
         })
     }
 
-    /// Pulls a single experience's authoritative `stream` events on demand from
+    /// Pulls a single experience's authoritative encrypted `stream` events on demand from
     /// Cloudflare D1 (paginating with `after_seq`) and caches them locally
     /// without advancing the global `stream` cursor.
     pub async fn pull_experience_stream(
@@ -333,14 +494,14 @@ impl CloudSyncClient {
         let mut total_pulled = 0usize;
 
         for _ in 0..20 {
-            let url = format!(
-                "{}/api/v1/characters/{}/experiences/{}/stream?limit={}&after_seq={}",
-                self.base_url, encoded_cid, experience_id, page_limit, after_seq
+            let path_and_query = format!(
+                "/api/v1/characters/{}/experiences/{}/stream?limit={}&after_seq={}",
+                encoded_cid, experience_id, page_limit, after_seq
             );
-            let mut req = self.http.get(&url);
-            if let Some(tok) = &self.token {
-                req = req.bearer_auth(tok);
-            }
+            let url = format!("{}{}", self.base_url, path_and_query);
+            let char_uuid = Uuid::parse_str(character_id).ok();
+            let req = self.http.get(&url);
+            let req = self.apply_auth_headers(req, "GET", &path_and_query, char_uuid, &[])?;
 
             let resp = req
                 .send()
@@ -367,15 +528,16 @@ impl CloudSyncClient {
                 .map(|r| r.cloud_seq)
                 .unwrap_or(after_seq);
 
+            let mut remote_events = Vec::with_capacity(wire.events.len());
+            for record in wire.events {
+                remote_events.push((record.cloud_seq, record.event.into_record()?));
+            }
+
             let batch = SyncBatch {
                 channel: SyncChannel::Stream,
                 acked: Vec::new(),
                 rejected_event_ids: Vec::new(),
-                remote_events: wire
-                    .events
-                    .into_iter()
-                    .map(|r| (r.cloud_seq, r.event))
-                    .collect(),
+                remote_events,
                 // Never advance global stream cursor on a targeted single-experience pull.
                 new_cursor: None,
             };
@@ -401,15 +563,23 @@ impl CloudSyncClient {
         device_id: &str,
         ttl_ms: u64,
     ) -> Result<LeaseStatus, String> {
-        let url = format!("{}/api/v1/leases/acquire", self.base_url);
-        let mut req = self.http.post(&url).json(&LeaseRequestWire {
+        let path = "/api/v1/leases/acquire";
+        let url = format!("{}{}", self.base_url, path);
+        let body_bytes = serde_json::to_vec(&LeaseRequestWire {
             lease_key,
             device_id,
             ttl_ms,
-        });
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
+        })
+        .map_err(|e| format!("serialize lease payload: {e}"))?;
+        let char_uuid = lease_key
+            .split_once(':')
+            .and_then(|(_, cid)| Uuid::parse_str(cid).ok());
+        let req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_bytes.clone());
+        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
         let resp = req
             .send()
@@ -442,31 +612,54 @@ impl CloudSyncClient {
         let ttl_ms = ttl.as_millis().clamp(1_000, 3_600_000) as u64;
         let effective_ttl = Duration::from_millis(ttl_ms);
 
-        let status = self.acquire_lease(&lease_key, &device_id, ttl_ms).await?;
-        if !status.acquired {
+        // Count network latency against the grant. A delayed reply is never
+        // permission to keep executing past the last known safe deadline.
+        let acquired_at = Instant::now();
+        let status = tokio::time::timeout(
+            effective_ttl,
+            self.acquire_lease(&lease_key, &device_id, ttl_ms),
+        )
+        .await
+        .map_err(|_| "Lease acquisition timed out".to_string())??;
+        if !status.acquired || acquired_at.elapsed() >= effective_ttl {
             return Ok(None);
         }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let client = self.clone();
-        let interval = renew_interval.min(effective_ttl / 2).max(Duration::from_millis(50));
+        let interval = renew_interval
+            .min(effective_ttl / 2)
+            .max(Duration::from_millis(50));
 
         let task = tokio::spawn(async move {
-            let mut deadline = Instant::now() + effective_ttl;
+            let mut deadline = acquired_at + effective_ttl;
             let mut ticker = tokio::time::interval(interval);
             // Consume the immediate first tick so we wait one full interval before renewing.
             ticker.tick().await;
 
             loop {
-                ticker.tick().await;
-                if Instant::now() >= deadline {
+                if tokio::time::timeout_at(deadline.into(), ticker.tick())
+                    .await
+                    .is_err()
+                    || Instant::now() >= deadline
+                {
                     let _ = cancel_tx.send(true);
                     break;
                 }
 
-                match client.acquire_lease(&lease_key, &device_id, ttl_ms).await {
-                    Ok(resp) if resp.acquired => {
-                        deadline = Instant::now() + effective_ttl;
+                let started = Instant::now();
+                let renewed = tokio::time::timeout_at(
+                    deadline.into(),
+                    client.acquire_lease(&lease_key, &device_id, ttl_ms),
+                )
+                .await;
+                let Ok(result) = renewed else {
+                    let _ = cancel_tx.send(true);
+                    break;
+                };
+                match result {
+                    Ok(resp) if resp.acquired && Instant::now() < deadline => {
+                        deadline = started + effective_ttl;
                     }
                     Ok(_) => {
                         // Another device legitimately holds the lease now.
@@ -484,10 +677,7 @@ impl CloudSyncClient {
             }
         });
 
-        Ok(Some(LeaseGuard {
-            cancel_rx,
-            task,
-        }))
+        Ok(Some(LeaseGuard { cancel_rx, task }))
     }
 }
 
@@ -519,10 +709,7 @@ impl Drop for LeaseGuard {
 }
 
 fn channel_wire_name(channel: SyncChannel) -> &'static str {
-    match channel {
-        SyncChannel::Priority => "priority",
-        SyncChannel::Stream => "stream",
-    }
+    channel.as_str()
 }
 
 fn percent_encode_path_segment(s: &str) -> String {

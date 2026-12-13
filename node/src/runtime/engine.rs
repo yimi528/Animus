@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,8 +8,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::core::{
-    CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, InputOrigin,
-    LocalContext, ModelOutputItem, ToolCallResult,
+    CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, ExperienceKind,
+    ExperienceStatus, GroupAccessRole, InputOrigin, LocalContext, ModelOutputItem, ToolCallResult,
 };
 use crate::storage::StoreHandle;
 
@@ -21,6 +22,7 @@ use super::plugin::PluginRegistry;
 use super::sandbox::JsSandbox;
 use super::tools::TaskCompletionNotice;
 use super::tools::fs::read_local_image_data_url;
+use super::tools::memory::is_experience_visible_in_context;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -65,6 +67,12 @@ pub enum RuntimeStreamEvent {
         step: usize,
         event_id: Uuid,
     },
+    Compacted {
+        experience_id: Uuid,
+        checkpoint_event_id: Uuid,
+        covered_count: usize,
+        trigger: CompactTrigger,
+    },
     TurnCompleted {
         experience_id: Uuid,
         steps_executed: usize,
@@ -77,7 +85,8 @@ pub enum RuntimeStreamEvent {
 
 /// Event-centric single-character runtime.
 /// Every state transition is persisted atomically to SQLite first, then
-/// folded into memory (`CoreState` and append-only `LocalContext`).
+/// folded into memory (`CoreState` and per-`(character_uuid, experience_id)`
+/// append-only `LocalContext`s).
 pub struct CharacterRuntime {
     config: CharacterConfig,
     device_id: String,
@@ -86,17 +95,18 @@ pub struct CharacterRuntime {
     plugins: PluginRegistry,
     sandbox: JsSandbox,
     state: CoreState,
-    context: LocalContext,
+    contexts: BTreeMap<(Uuid, Uuid), LocalContext>,
+    active_experience_id: Option<Uuid>,
     priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl CharacterRuntime {
     /// Restores a character strictly by replaying persisted events without
     /// re-executing historical side effects.
-    /// Cognitive order: Character first (`character_id`), Device second (`device_id`).
+    /// Cognitive order: Character first (`character_uuid`), Device second (`device_id`).
     /// Only an active experience already on *this* device is preloaded into the
-    /// initial `LocalContext`; experiences active on other devices appear in the
-    /// directory and are opened on demand via `experience.open`.
+    /// initial `LocalContext` map; other experiences are built lazily per
+    /// `(character_uuid, experience_id)` when interacted with.
     pub async fn load(
         config: CharacterConfig,
         device_id: impl Into<String>,
@@ -106,36 +116,37 @@ impl CharacterRuntime {
         sandbox: JsSandbox,
     ) -> Result<Self, String> {
         let device_id = device_id.into();
+        let character_uuid = config.resolved_uuid();
+        let scope_key = config.scope_key();
         let events = store
-            .load_for_fold(&config.character_id)
+            .load_events(character_uuid)
             .await
             .map_err(|e| format!("failed to load ledger for fold: {e}"))?;
-        let state = CoreState::fold(&config.character_id, &events);
+        let state = CoreState::fold(character_uuid, &events);
 
         let resume_exp = state.resolve_active_experience_for_device(&device_id);
-        let mut stream = match resume_exp {
-            Some(exp_id) => store
-                .load_experience_stream(&config.character_id, exp_id)
-                .await
-                .map_err(|e| format!("failed to load experience stream: {e}"))?,
-            None => Vec::new(),
-        };
+        let mut contexts = BTreeMap::new();
         if let Some(exp_id) = resume_exp {
+            let mut stream = store
+                .load_experience_stream(&character_uuid.to_string(), exp_id)
+                .await
+                .map_err(|e| format!("failed to load experience stream: {e}"))?;
             hydrate_local_attachments(&mut stream, &state, exp_id, &device_id);
+            let instructions = format!(
+                "{}\n\n{}",
+                config.base_instructions.trim(),
+                plugins.describe_for_context(Some(&scope_key))
+            );
+            let ctx = LocalContext::build_for_experience(
+                &state,
+                &instructions,
+                exp_id,
+                &state.policy,
+                config.max_recent_experiences,
+                &stream,
+            );
+            contexts.insert((character_uuid, exp_id), ctx);
         }
-
-        let instructions = format!(
-            "{}\n\n{}",
-            config.base_instructions.trim(),
-            plugins.describe_for_context(Some(&config.character_id))
-        );
-        let context = LocalContext::build_initial(
-            &state,
-            &instructions,
-            config.max_recent_experiences,
-            resume_exp,
-            &stream,
-        );
 
         Ok(Self {
             config,
@@ -145,7 +156,8 @@ impl CharacterRuntime {
             plugins,
             sandbox,
             state,
-            context,
+            contexts,
+            active_experience_id: resume_exp,
             priority_notifier: None,
         })
     }
@@ -158,62 +170,66 @@ impl CharacterRuntime {
         self
     }
 
+    pub fn character_uuid(&self) -> Uuid {
+        self.config.resolved_uuid()
+    }
+
     /// Re-folds the character's persisted ledger after remote sync or background
-    /// writes. If any Memory layer revision changed, rebuilds `LocalContext` so
-    /// long-lived runtimes (e.g. VPS) never converse with stale memory. Otherwise
-    /// appends lightweight directory hints for remote Experience updates while
-    /// keeping the Prefix Cache intact (AGENTS.md §6.3).
+    /// writes. If any Memory slot or `CharacterPolicy` changed, invalidates cached
+    /// `LocalContext`s so long-lived runtimes never converse with stale memory or
+    /// permissions. Otherwise evicts any experience whose participants changed and
+    /// appends visibility-filtered directory hints for remote Experience updates
+    /// while keeping the Prefix Cache intact (AGENTS.md §6.3).
     pub async fn refresh_from_ledger(&mut self) -> Result<bool, String> {
+        let character_uuid = self.character_uuid();
         let events = self
             .store
-            .load_for_fold(&self.config.character_id)
+            .load_events(character_uuid)
             .await
             .map_err(|e| format!("failed to reload ledger: {e}"))?;
-        let new_state = CoreState::fold(&self.config.character_id, &events);
+        let new_state = CoreState::fold(character_uuid, &events);
 
-        let memory_changed = [
-            crate::core::MemoryLayer::Soul,
-            crate::core::MemoryLayer::UserLongTerm,
-            crate::core::MemoryLayer::UserRecent,
-        ]
-        .iter()
-        .any(|layer| {
-            let old = self.state.memory(*layer);
-            let cur = new_state.memory(*layer);
-            old.revision != cur.revision || old.content != cur.content
-        });
+        let memory_or_policy_changed =
+            self.state.memories != new_state.memories || self.state.policy != new_state.policy;
 
-        if memory_changed {
-            let resume_exp = new_state.resolve_active_experience_for_device(&self.device_id);
-            let mut stream = match resume_exp {
-                Some(exp_id) => self
-                    .store
-                    .load_experience_stream(&self.config.character_id, exp_id)
-                    .await
-                    .map_err(|e| format!("failed to reload experience stream: {e}"))?,
-                None => Vec::new(),
-            };
-            if let Some(exp_id) = resume_exp {
-                hydrate_local_attachments(&mut stream, &new_state, exp_id, &self.device_id);
-            }
-            let instructions = format!(
-                "{}\n\n{}",
-                self.config.base_instructions.trim(),
-                self.plugins.describe_for_context(Some(&self.config.character_id))
-            );
-            self.context = LocalContext::build_initial(
-                &new_state,
-                &instructions,
-                self.config.max_recent_experiences,
-                resume_exp,
-                &stream,
-            );
+        if memory_or_policy_changed {
+            let cached_exp_ids: Vec<Uuid> =
+                self.contexts.keys().map(|(_, exp_id)| *exp_id).collect();
+            self.contexts.clear();
             self.state = new_state;
+            for exp_id in cached_exp_ids {
+                if self.state.experiences.contains_key(&exp_id) {
+                    let _ = self.build_and_cache_context(exp_id).await?;
+                }
+            }
             return Ok(true);
         }
 
+        // Invalidate any cached context whose experience kind or participants changed.
+        let mut invalidated = Vec::new();
+        for &(_, exp_id) in self.contexts.keys() {
+            let changed = match (
+                self.state.experiences.get(&exp_id),
+                new_state.experiences.get(&exp_id),
+            ) {
+                (Some(old_exp), Some(new_exp)) => {
+                    old_exp.kind != new_exp.kind || old_exp.participants != new_exp.participants
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if changed {
+                invalidated.push(exp_id);
+            }
+        }
+        for exp_id in &invalidated {
+            self.contexts.remove(&(character_uuid, *exp_id));
+        }
+
         // Preserve warm Prefix Cache: append lightweight directory hints for
-        // remote Experience creations/updates observed after sync.
+        // remote Experience creations/updates observed after sync, strictly
+        // filtered by each cached context's visibility rules (never appending
+        // Direct hints into a Group context).
         let mut hints = Vec::new();
         for (exp_id, new_exp) in &new_state.experiences {
             if new_exp.last_active_device_id == self.device_id {
@@ -232,26 +248,52 @@ impl CharacterRuntime {
             }
         }
         hints.sort_by_key(|e| (e.last_active_at, e.experience_id));
-        for summary in &hints {
-            self.context.append_directory_hint(summary);
+
+        let mut any_hint_appended = false;
+        for (&(_, active_exp_id), ctx) in &mut self.contexts {
+            let Some(active_exp) = new_state.experiences.get(&active_exp_id) else {
+                continue;
+            };
+            for summary in &hints {
+                if is_experience_visible_in_context(summary, active_exp, &new_state.policy) {
+                    ctx.append_directory_hint(summary);
+                    any_hint_appended = true;
+                }
+            }
         }
+
         self.state = new_state;
-        Ok(!hints.is_empty())
+        Ok(any_hint_appended || !invalidated.is_empty())
     }
 
-    /// Runs lossless compaction on this device's active experience and rebuilds
-    /// a fresh `LocalContext` exposing the checkpoint index and prior references.
+    /// Runs lossless prefix-free compaction on this device's active experience
+    /// and rebuilds its `LocalContext`.
     pub async fn compact_now(
         &mut self,
         trigger: CompactTrigger,
         extra_references: Vec<CompactReference>,
     ) -> Result<CompactOutcome, String> {
-        let Some(exp_id) = self.state.resolve_active_experience_for_device(&self.device_id) else {
+        let Some(exp_id) = self
+            .active_experience_id
+            .or_else(|| self.state.resolve_active_experience_for_device(&self.device_id))
+        else {
             return Ok(CompactOutcome::SkippedNoUncoveredEvents);
         };
+        self.compact_experience(exp_id, trigger, extra_references)
+            .await
+    }
 
-        let outcome = CompactEngine::run_once(
-            &self.config.character_id,
+    /// Runs lossless prefix-free compaction on `exp_id` and rebuilds its cached
+    /// `(character_uuid, exp_id)` `LocalContext`.
+    pub async fn compact_experience(
+        &mut self,
+        exp_id: Uuid,
+        trigger: CompactTrigger,
+        extra_references: Vec<CompactReference>,
+    ) -> Result<CompactOutcome, String> {
+        let character_uuid = self.character_uuid();
+        let outcome = CompactEngine::run_compact(
+            character_uuid,
             &self.device_id,
             exp_id,
             &self.config.model,
@@ -265,29 +307,11 @@ impl CharacterRuntime {
         if matches!(outcome, CompactOutcome::Compacted { .. }) {
             let events = self
                 .store
-                .load_for_fold(&self.config.character_id)
+                .load_events(character_uuid)
                 .await
                 .map_err(|e| format!("reload ledger after compact: {e}"))?;
-            self.state = CoreState::fold(&self.config.character_id, &events);
-            let mut stream = self
-                .store
-                .load_experience_stream(&self.config.character_id, exp_id)
-                .await
-                .map_err(|e| format!("reload stream after compact: {e}"))?;
-            hydrate_local_attachments(&mut stream, &self.state, exp_id, &self.device_id);
-            let instructions = format!(
-                "{}\n\n{}",
-                self.config.base_instructions.trim(),
-                self.plugins
-                    .describe_for_context(Some(&self.config.character_id))
-            );
-            self.context = LocalContext::build_initial(
-                &self.state,
-                &instructions,
-                self.config.max_recent_experiences,
-                Some(exp_id),
-                &stream,
-            );
+            self.state = CoreState::fold(character_uuid, &events);
+            self.build_and_cache_context(exp_id).await?;
         }
 
         Ok(outcome)
@@ -297,8 +321,13 @@ impl CharacterRuntime {
         &self.state
     }
 
-    pub fn context(&self) -> &LocalContext {
-        &self.context
+    pub fn context(&self) -> Option<&LocalContext> {
+        let exp_id = self.active_experience_id?;
+        self.contexts.get(&(self.character_uuid(), exp_id))
+    }
+
+    pub fn context_for_experience(&self, experience_id: Uuid) -> Option<&LocalContext> {
+        self.contexts.get(&(self.character_uuid(), experience_id))
     }
 
     pub fn plugins(&self) -> &PluginRegistry {
@@ -309,10 +338,12 @@ impl CharacterRuntime {
     /// tail of `LocalContext`, preserving the existing Prefix Cache.
     pub async fn notify_plugin_change(&mut self, notice: impl Into<String>) -> Result<(), String> {
         let exp_id = self.ensure_active_experience_id().await?;
+        self.ensure_context_for_experience(exp_id).await?;
         let event = self.make_envelope(EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::RuntimeNotice,
             content: notice.into(),
+            speaker_user_id: None,
         })?;
         self.commit_events(vec![event]).await
     }
@@ -351,6 +382,63 @@ impl CharacterRuntime {
             .await
     }
 
+    /// Executes a single scheduled job step inside its dedicated `Experience`.
+    ///
+    /// Both tool-enabled and analysis-only (`allow_tools = false`) steps run
+    /// through the unified runtime loop with the character's full Memory,
+    /// Experience directory, and prior job Experience history.
+    pub async fn handle_job_step_stream(
+        &mut self,
+        experience_id: Uuid,
+        experience_title: String,
+        prompt: String,
+        allow_tools: bool,
+        proactive: bool,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> Result<TurnOutcome, String> {
+        if !self.state.experiences.contains_key(&experience_id) {
+            self.refresh_from_ledger().await?;
+        }
+        let mut batch = Vec::new();
+        if !self.state.experiences.contains_key(&experience_id) {
+            let owner_uid = self.resolved_owner_user_id();
+            batch.push(self.make_envelope(EventPayload::ExperienceCreated {
+                experience_id,
+                title: Some(experience_title),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: owner_uid.clone(),
+                },
+                participants: BTreeSet::from([owner_uid]),
+            })?);
+        }
+        batch.push(self.make_envelope(EventPayload::InputRecorded {
+            experience_id,
+            origin: InputOrigin::ExternalTrigger,
+            content: prompt,
+            speaker_user_id: None,
+        })?);
+        self.commit_events(batch).await?;
+        self.ensure_context_for_experience(experience_id).await?;
+
+        let _ = event_tx
+            .send(RuntimeStreamEvent::TurnStarted {
+                character_id: self.config.scope_key(),
+                experience_id,
+            })
+            .await;
+        let outcome = self
+            .run_step_loop_inner(experience_id, allow_tools, proactive, Some(event_tx.clone()))
+            .await?;
+        let _ = event_tx
+            .send(RuntimeStreamEvent::TurnCompleted {
+                experience_id: outcome.experience_id,
+                steps_executed: outcome.steps_executed,
+                final_message: outcome.final_message.clone(),
+            })
+            .await;
+        Ok(outcome)
+    }
+
     async fn handle_task_completion_inner(
         &mut self,
         notice: &TaskCompletionNotice,
@@ -368,10 +456,12 @@ impl CharacterRuntime {
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<Option<TurnOutcome>, String> {
         let exp_id = self.ensure_active_experience_id().await?;
+        self.ensure_context_for_experience(exp_id).await?;
         let event = self.make_envelope(EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::ExternalTrigger,
             content,
+            speaker_user_id: None,
         })?;
         self.commit_events(vec![event]).await?;
 
@@ -379,12 +469,14 @@ impl CharacterRuntime {
             if let Some(tx) = &event_tx {
                 let _ = tx
                     .send(RuntimeStreamEvent::TurnStarted {
-                        character_id: self.config.character_id.clone(),
+                        character_id: self.config.scope_key(),
                         experience_id: exp_id,
                     })
                     .await;
             }
-            let outcome = self.run_step_loop(exp_id, event_tx.clone()).await?;
+            let outcome = self
+                .run_step_loop_inner(exp_id, true, true, event_tx.clone())
+                .await?;
             if let Some(tx) = &event_tx {
                 let _ = tx
                     .send(RuntimeStreamEvent::TurnCompleted {
@@ -400,7 +492,44 @@ impl CharacterRuntime {
         }
     }
 
-    /// Processes a user message through the event-centric step loop.
+    /// Processes a user message directed at a specific `experience_id` with an
+    /// authenticated `speaker_user_id` (Direct or Group).
+    pub async fn handle_experience_input(
+        &mut self,
+        experience_id: Uuid,
+        speaker_user_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Result<TurnOutcome, String> {
+        self.handle_experience_input_inner(
+            experience_id,
+            speaker_user_id.into(),
+            text.into(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Streaming variant of `handle_experience_input`.
+    pub async fn handle_experience_input_stream(
+        &mut self,
+        experience_id: Uuid,
+        speaker_user_id: impl Into<String>,
+        text: impl Into<String>,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+        request_id: Option<Uuid>,
+    ) -> Result<TurnOutcome, String> {
+        self.handle_experience_input_inner(
+            experience_id,
+            speaker_user_id.into(),
+            text.into(),
+            Some(event_tx),
+            request_id,
+        )
+        .await
+    }
+
+    /// Processes an owner user message through the event-centric step loop.
     pub async fn handle_user_input(
         &mut self,
         text: impl Into<String>,
@@ -408,7 +537,7 @@ impl CharacterRuntime {
         self.handle_user_input_inner(text.into(), None, None).await
     }
 
-    /// Processes a user message while streaming field-tagged events to `event_tx`.
+    /// Processes an owner user message while streaming field-tagged events to `event_tx`.
     pub async fn handle_user_input_stream(
         &mut self,
         text: impl Into<String>,
@@ -425,7 +554,115 @@ impl CharacterRuntime {
         request_id: Uuid,
     ) -> Result<(), String> {
         self.handle_user_input_inner(text, Some(tx), Some(request_id))
-            .await.map(|_| ())
+            .await
+            .map(|_| ())
+    }
+
+    async fn handle_experience_input_inner(
+        &mut self,
+        experience_id: Uuid,
+        speaker_user_id: String,
+        text: String,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+        request_id: Option<Uuid>,
+    ) -> Result<TurnOutcome, String> {
+        if !self.state.experiences.contains_key(&experience_id) {
+            self.refresh_from_ledger().await?;
+        }
+        let exp = self
+            .state
+            .experiences
+            .get(&experience_id)
+            .ok_or_else(|| format!("unknown experience `{experience_id}`"))?;
+
+        let authorized = if !self.state.policy.owner_user_id.is_empty() {
+            match &exp.kind {
+                ExperienceKind::Direct { peer_user_id } => {
+                    self.state.policy.is_owner(&speaker_user_id)
+                        || (speaker_user_id == *peer_user_id
+                            && self
+                                .state
+                                .policy
+                                .direct_chat_users
+                                .contains(&speaker_user_id))
+                }
+                ExperienceKind::Group => {
+                    self.state.policy.is_owner(&speaker_user_id)
+                        || (exp.participants.contains(&speaker_user_id)
+                            && self.state.policy.group_members.get(&speaker_user_id)
+                                == Some(&GroupAccessRole::Chat))
+                }
+            }
+        } else {
+            match &exp.kind {
+                ExperienceKind::Direct { peer_user_id } => speaker_user_id == *peer_user_id,
+                ExperienceKind::Group => exp.participants.contains(&speaker_user_id),
+            }
+        };
+        if !authorized {
+            return Err(format!(
+                "forbidden: speaker `{speaker_user_id}` is not authorized to speak in experience `{experience_id}`"
+            ));
+        }
+
+        self.active_experience_id = Some(experience_id);
+        self.ensure_context_for_experience(experience_id).await?;
+
+        let mut input = self.make_envelope(EventPayload::InputRecorded {
+            experience_id,
+            origin: InputOrigin::UserClient,
+            content: text,
+            speaker_user_id: Some(speaker_user_id),
+        })?;
+        if let Some(id) = request_id {
+            input.event_id = id;
+        }
+        let batch = vec![input];
+        if request_id.is_some() {
+            let existing = self
+                .store
+                .accept_chat_input(batch.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(existing_exp_id) = existing {
+                if let Some(tx) = &event_tx {
+                    let _ = tx
+                        .send(RuntimeStreamEvent::InputAlreadyRecorded {
+                            experience_id: existing_exp_id,
+                        })
+                        .await;
+                }
+                return Ok(TurnOutcome {
+                    experience_id: existing_exp_id,
+                    steps_executed: 0,
+                    final_message: None,
+                });
+            }
+            self.apply_committed(&batch);
+        } else {
+            self.commit_events(batch).await?;
+        }
+
+        if let Some(tx) = &event_tx {
+            let _ = tx
+                .send(RuntimeStreamEvent::TurnStarted {
+                    character_id: self.config.scope_key(),
+                    experience_id,
+                })
+                .await;
+        }
+
+        let outcome = self.run_step_loop(experience_id, event_tx.clone()).await?;
+        if let Some(tx) = &event_tx {
+            let _ = tx
+                .send(RuntimeStreamEvent::TurnCompleted {
+                    experience_id: outcome.experience_id,
+                    steps_executed: outcome.steps_executed,
+                    final_message: outcome.final_message.clone(),
+                })
+                .await;
+        }
+        Ok(outcome)
     }
 
     async fn handle_user_input_inner(
@@ -434,14 +671,19 @@ impl CharacterRuntime {
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
         request_id: Option<Uuid>,
     ) -> Result<TurnOutcome, String> {
+        let owner_uid = self.resolved_owner_user_id();
         let mut initial_batch = Vec::new();
-        let exp_id = match self.state.resolve_active_experience_for_device(&self.device_id) {
+        let exp_id = match self.resolve_active_owner_direct_experience(&owner_uid) {
             Some(existing) => existing,
             None => {
                 let new_id = Uuid::now_v7();
                 initial_batch.push(self.make_envelope(EventPayload::ExperienceCreated {
                     experience_id: new_id,
                     title: None,
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: owner_uid.clone(),
+                    },
+                    participants: BTreeSet::from([owner_uid.clone()]),
                 })?);
                 new_id
             }
@@ -451,29 +693,42 @@ impl CharacterRuntime {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
             content: text,
+            speaker_user_id: Some(owner_uid),
         })?;
         if let Some(id) = request_id {
             input.event_id = id;
         }
         initial_batch.push(input);
         if request_id.is_some() {
-            let existing = self.store.accept_chat_input(initial_batch.clone())
-                .await.map_err(|e| e.to_string())?;
+            let existing = self
+                .store
+                .accept_chat_input(initial_batch.clone())
+                .await
+                .map_err(|e| e.to_string())?;
             if let Some(experience_id) = existing {
                 if let Some(tx) = &event_tx {
-                    let _ = tx.send(RuntimeStreamEvent::InputAlreadyRecorded { experience_id }).await;
+                    let _ = tx
+                        .send(RuntimeStreamEvent::InputAlreadyRecorded { experience_id })
+                        .await;
                 }
-                return Ok(TurnOutcome { experience_id, steps_executed: 0, final_message: None });
+                return Ok(TurnOutcome {
+                    experience_id,
+                    steps_executed: 0,
+                    final_message: None,
+                });
             }
             self.apply_committed(&initial_batch);
         } else {
             self.commit_events(initial_batch).await?;
         }
 
+        self.active_experience_id = Some(exp_id);
+        self.ensure_context_for_experience(exp_id).await?;
+
         if let Some(tx) = &event_tx {
             let _ = tx
                 .send(RuntimeStreamEvent::TurnStarted {
-                    character_id: self.config.character_id.clone(),
+                    character_id: self.config.scope_key(),
                     experience_id: exp_id,
                 })
                 .await;
@@ -492,17 +747,97 @@ impl CharacterRuntime {
         Ok(outcome)
     }
 
+    async fn maybe_auto_compact(
+        &mut self,
+        exp_id: Uuid,
+        observed_tokens: u64,
+        event_tx: Option<&mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<bool, String> {
+        let threshold = self.config.auto_compact_threshold_tokens;
+        if threshold == 0 || observed_tokens < threshold {
+            return Ok(false);
+        }
+        match self
+            .compact_experience(exp_id, CompactTrigger::ContextLimit, vec![])
+            .await?
+        {
+            CompactOutcome::Compacted {
+                checkpoint_event_id,
+                experience_id,
+                covered_count,
+                ..
+            } => {
+                if let Some(tx) = event_tx {
+                    let _ = tx
+                        .send(RuntimeStreamEvent::Compacted {
+                            experience_id,
+                            checkpoint_event_id,
+                            covered_count,
+                            trigger: CompactTrigger::ContextLimit,
+                        })
+                        .await;
+                }
+                Ok(true)
+            }
+            CompactOutcome::SkippedNoUncoveredEvents => Ok(false),
+        }
+    }
+
     async fn run_step_loop(
         &mut self,
         exp_id: Uuid,
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<TurnOutcome, String> {
-        let cache_key = format!("{}:{}", self.device_id, self.config.character_id);
+        self.run_step_loop_inner(exp_id, true, false, event_tx).await
+    }
+
+    async fn run_step_loop_inner(
+        &mut self,
+        exp_id: Uuid,
+        allow_tools: bool,
+        proactive: bool,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<TurnOutcome, String> {
+        let character_uuid = self.character_uuid();
+        let cache_key = format!("{}:{}:{}", self.device_id, character_uuid, exp_id);
         let mut steps_executed = 0;
         let mut final_message = None;
+        let mut compacted_prev_step = false;
 
         for step_idx in 0..self.config.max_steps {
-            let outputs = if let Some(tx) = &event_tx {
+            self.ensure_context_for_experience(exp_id).await?;
+            if !compacted_prev_step {
+                let pre_est = self
+                    .contexts
+                    .get(&(character_uuid, exp_id))
+                    .map(LocalContext::estimate_tokens)
+                    .unwrap_or(0);
+                let _ = self
+                    .maybe_auto_compact(exp_id, pre_est, event_tx.as_ref())
+                    .await?;
+            }
+
+            let items_snapshot = self
+                .contexts
+                .get(&(character_uuid, exp_id))
+                .ok_or_else(|| format!("missing context for experience `{exp_id}`"))?
+                .items()
+                .to_vec();
+
+            let completion = if !allow_tools {
+                let items = self
+                    .llm
+                    .complete_with_tools(
+                        ModelRequest {
+                            model: &self.config.model,
+                            input: &items_snapshot,
+                            prompt_cache_key: Some(&cache_key),
+                        },
+                        &[],
+                    )
+                    .await?;
+                crate::runtime::llm::ModelCompletion { items, usage: None }
+            } else if let Some(tx) = &event_tx {
                 let (delta_tx, mut delta_rx) = mpsc::channel::<StreamDelta>(64);
                 let fwd_tx = tx.clone();
                 let forwarder = tokio::spawn(async move {
@@ -520,10 +855,10 @@ impl CharacterRuntime {
                 });
                 let result = self
                     .llm
-                    .complete_stream(
+                    .complete_stream_with_usage(
                         ModelRequest {
                             model: &self.config.model,
-                            input: self.context.items(),
+                            input: &items_snapshot,
                             prompt_cache_key: Some(&cache_key),
                         },
                         delta_tx,
@@ -533,13 +868,15 @@ impl CharacterRuntime {
                 result?
             } else {
                 self.llm
-                    .complete(ModelRequest {
+                    .complete_with_usage(ModelRequest {
                         model: &self.config.model,
-                        input: self.context.items(),
+                        input: &items_snapshot,
                         prompt_cache_key: Some(&cache_key),
                     })
                     .await?
             };
+            let outputs = completion.items;
+            let reported_usage = completion.usage;
 
             let mut tool_results = Vec::new();
             for item in &outputs {
@@ -549,6 +886,15 @@ impl CharacterRuntime {
                     arguments_json,
                 } = item
                 {
+                    if !allow_tools {
+                        tool_results.push(ToolCallResult {
+                            call_id: call_id.clone(),
+                            output: "Tools are disabled for this job step".to_string(),
+                            is_error: true,
+                            attachments: Vec::new(),
+                        });
+                        continue;
+                    }
                     if let Some(tx) = &event_tx {
                         let _ = tx
                             .send(RuntimeStreamEvent::ToolStarted {
@@ -560,7 +906,7 @@ impl CharacterRuntime {
                             .await;
                     }
                     let result = self
-                        .execute_tool_call(call_id, tool_name, arguments_json)
+                        .execute_tool_call(exp_id, call_id, tool_name, arguments_json)
                         .await;
                     if let Some(tx) = &event_tx {
                         let _ = tx
@@ -577,8 +923,13 @@ impl CharacterRuntime {
             }
 
             if !tool_results.is_empty() {
-                self.sync_tool_mutations().await;
+                self.sync_tool_mutations(exp_id).await;
             }
+
+            let tool_results_est_tokens: u64 = tool_results
+                .iter()
+                .map(|r| (r.output.len() as u64) / 3 + (r.attachments.len() as u64) * 1_000)
+                .sum();
 
             let step_payload = EventPayload::agent_step_completed(
                 exp_id,
@@ -590,7 +941,21 @@ impl CharacterRuntime {
 
             let step_event = self.make_envelope(step_payload)?;
             let step_event_id = step_event.event_id;
-            self.commit_events(vec![step_event]).await?;
+            let has_tool_calls = outputs
+                .iter()
+                .any(|item| matches!(item, ModelOutputItem::ToolCall { .. }));
+            let has_text = outputs.iter().any(|item| {
+                matches!(item, ModelOutputItem::Message { text } if !text.trim().is_empty())
+            });
+            if proactive && !has_tool_calls && has_text {
+                let receipt = self.make_envelope(EventPayload::InboxReceipt {
+                    message_id: step_event_id,
+                    read: false,
+                })?;
+                self.commit_events(vec![step_event, receipt]).await?;
+            } else {
+                self.commit_events(vec![step_event]).await?;
+            }
             steps_executed += 1;
 
             if let Some(tx) = &event_tx {
@@ -601,6 +966,21 @@ impl CharacterRuntime {
                     })
                     .await;
             }
+
+            let observed_tokens = match reported_usage {
+                Some(u) => u
+                    .input_tokens
+                    .saturating_add(u.output_tokens)
+                    .saturating_add(tool_results_est_tokens),
+                None => self
+                    .contexts
+                    .get(&(character_uuid, exp_id))
+                    .map(LocalContext::estimate_tokens)
+                    .unwrap_or(0),
+            };
+            compacted_prev_step = self
+                .maybe_auto_compact(exp_id, observed_tokens, event_tx.as_ref())
+                .await?;
 
             let has_tool_calls = outputs
                 .iter()
@@ -624,6 +1004,7 @@ impl CharacterRuntime {
 
     async fn execute_tool_call(
         &self,
+        exp_id: Uuid,
         call_id: &str,
         tool_name: &str,
         arguments_json: &str,
@@ -654,11 +1035,12 @@ impl CharacterRuntime {
         let timeout_override = args.timeout_ms.map(Duration::from_millis);
         match self
             .sandbox
-            .execute_with_timeout(
+            .execute_in_experience(
                 &args.code,
                 self.plugins.clone(),
                 timeout_override,
-                Some(self.config.character_id.clone()),
+                Some(self.config.scope_key()),
+                Some(exp_id),
             )
             .await
         {
@@ -692,29 +1074,123 @@ impl CharacterRuntime {
         }
     }
 
+    async fn ensure_context_for_experience(
+        &mut self,
+        exp_id: Uuid,
+    ) -> Result<&mut LocalContext, String> {
+        let key = (self.character_uuid(), exp_id);
+        if !self.contexts.contains_key(&key) {
+            self.build_and_cache_context(exp_id).await?;
+        }
+        self.contexts
+            .get_mut(&key)
+            .ok_or_else(|| format!("failed to cache context for `{exp_id}`"))
+    }
+
+    async fn build_and_cache_context(&mut self, exp_id: Uuid) -> Result<(), String> {
+        let character_uuid = self.character_uuid();
+        let scope_key = self.config.scope_key();
+        let mut stream = self
+            .store
+            .load_experience_stream(&character_uuid.to_string(), exp_id)
+            .await
+            .map_err(|e| format!("failed to load experience stream `{exp_id}`: {e}"))?;
+        hydrate_local_attachments(&mut stream, &self.state, exp_id, &self.device_id);
+        let instructions = format!(
+            "{}\n\n{}",
+            self.config.base_instructions.trim(),
+            self.plugins.describe_for_context(Some(&scope_key))
+        );
+        let ctx = LocalContext::build_for_experience(
+            &self.state,
+            &instructions,
+            exp_id,
+            &self.state.policy,
+            self.config.max_recent_experiences,
+            &stream,
+        );
+        self.contexts.insert((character_uuid, exp_id), ctx);
+        Ok(())
+    }
+
+    fn resolved_owner_user_id(&self) -> String {
+        if self.state.policy.owner_user_id.is_empty() {
+            "owner".to_string()
+        } else {
+            self.state.policy.owner_user_id.clone()
+        }
+    }
+
+    fn resolve_active_owner_direct_experience(&self, owner_uid: &str) -> Option<Uuid> {
+        self.state
+            .experiences
+            .values()
+            .filter(|exp| {
+                exp.status == ExperienceStatus::Active
+                    && exp.last_active_device_id == self.device_id
+                    && matches!(
+                        &exp.kind,
+                        ExperienceKind::Direct { peer_user_id } if peer_user_id == owner_uid
+                    )
+            })
+            .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
+            .map(|exp| exp.experience_id)
+    }
+
     async fn ensure_active_experience_id(&mut self) -> Result<Uuid, String> {
-        if let Some(exp_id) = self.state.resolve_active_experience_for_device(&self.device_id) {
-            self.context.set_active_experience_id(exp_id);
+        let owner_uid = self.resolved_owner_user_id();
+        if let Some(exp_id) = self.resolve_active_owner_direct_experience(&owner_uid) {
+            self.active_experience_id = Some(exp_id);
             return Ok(exp_id);
         }
         let new_id = Uuid::now_v7();
         let created = self.make_envelope(EventPayload::ExperienceCreated {
             experience_id: new_id,
             title: None,
+            kind: ExperienceKind::Direct {
+                peer_user_id: owner_uid.clone(),
+            },
+            participants: BTreeSet::from([owner_uid]),
         })?;
-        self.context.set_active_experience_id(new_id);
+        self.active_experience_id = Some(new_id);
         self.commit_events(vec![created]).await?;
         Ok(new_id)
     }
 
-    async fn sync_tool_mutations(&mut self) {
-        let Ok(events) = self.store.load_for_fold(&self.config.character_id).await else {
+    async fn sync_tool_mutations(&mut self, active_exp_id: Uuid) {
+        let character_uuid = self.character_uuid();
+        let Ok(events) = self.store.load_events(character_uuid).await else {
             return;
         };
-        let new_state = CoreState::fold(&self.config.character_id, &events);
-        let priority_mutated = new_state.experiences != self.state.experiences
-            || new_state.memories != self.state.memories;
-        if priority_mutated {
+        let new_state = CoreState::fold(character_uuid, &events);
+        let memories_or_policy_mutated =
+            new_state.memories != self.state.memories || new_state.policy != self.state.policy;
+        let experiences_mutated = new_state.experiences != self.state.experiences;
+        if memories_or_policy_mutated || experiences_mutated {
+            if memories_or_policy_mutated {
+                // Keep the active turn's context append-only for Prefix Cache,
+                // but evict all other cached experiences so they rebuild with
+                // fresh memory/policy on their next turn.
+                self.contexts
+                    .retain(|&(_, exp_id), _| exp_id == active_exp_id);
+            } else {
+                // Evict non-active cached contexts whose kind/participants changed.
+                self.contexts.retain(|&(_, exp_id), _| {
+                    if exp_id == active_exp_id {
+                        return true;
+                    }
+                    match (
+                        self.state.experiences.get(&exp_id),
+                        new_state.experiences.get(&exp_id),
+                    ) {
+                        (Some(old_exp), Some(new_exp)) => {
+                            old_exp.kind == new_exp.kind
+                                && old_exp.participants == new_exp.participants
+                        }
+                        _ => false,
+                    }
+                });
+            }
             self.state = new_state;
             if let Some(notifier) = &self.priority_notifier {
                 notifier();
@@ -723,7 +1199,8 @@ impl CharacterRuntime {
     }
 
     /// Single atomic gateway: persists to SQLite first, then advances in-memory
-    /// `CoreState` and `LocalContext` only after commit succeeds.
+    /// `CoreState` and cached `(character_uuid, experience_id)` `LocalContext`s
+    /// only after commit succeeds.
     async fn commit_events(&mut self, events: Vec<EventEnvelope>) -> Result<(), String> {
         self.store
             .append_local_batch(events.clone())
@@ -735,12 +1212,21 @@ impl CharacterRuntime {
     }
 
     fn apply_committed(&mut self, events: &[EventEnvelope]) {
-        let has_priority = events.iter().any(|e| e.payload.sync_channel() == crate::core::SyncChannel::Priority);
+        let character_uuid = self.character_uuid();
+        let has_priority = events
+            .iter()
+            .any(|e| e.payload.sync_channel() == crate::core::SyncChannel::Priority);
         for event in events {
             self.state.apply_in_place(event);
-            self.context.append_event(event);
+            if let Some(exp_id) = event.payload.experience_id()
+                && let Some(ctx) = self.contexts.get_mut(&(character_uuid, exp_id))
+            {
+                ctx.append_event(event);
+            }
         }
-        if has_priority && let Some(notifier) = &self.priority_notifier {
+        if has_priority
+            && let Some(notifier) = &self.priority_notifier
+        {
             notifier();
         }
     }
@@ -752,7 +1238,7 @@ impl CharacterRuntime {
             .unwrap_or(0);
         EventEnvelope::new(
             Uuid::now_v7(),
-            self.config.character_id.clone(),
+            self.character_uuid(),
             now_ms,
             self.device_id.clone(),
             payload,

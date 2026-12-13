@@ -97,6 +97,14 @@ export interface Messages {
   scopePresetWork: string;
   scopePresetMobile: string;
   scopePresetOwn: string;
+  trustedUsersHeading: string;
+  userPublicKeyPlaceholder: string;
+  userLabelPlaceholder: string;
+  verifyFingerprint: string;
+  verifiedBadge: string;
+  unverifiedBadge: string;
+  addTrustedUser: string;
+  rootUserIdLabel: string;
   noInboundScopes: string;
   pairing: string;
   addDevice: string;
@@ -212,15 +220,26 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopePresetWork: "工作设备（无入站权限）",
     scopePresetMobile: "手机轻量端",
     scopePresetOwn: "我的完整设备",
+    trustedUsersHeading: "信任用户（公钥互信）",
+    userPublicKeyPlaceholder: "粘贴对方的混合公钥 JSON（Ed25519 + ML-DSA-65）",
+    userLabelPlaceholder: "对方称呼（如 Alice）",
+    verifyFingerprint: "核验指纹",
+    verifiedBadge: "已核验",
+    unverifiedBadge: "待核验",
+    addTrustedUser: "添加信任用户",
+    rootUserIdLabel: "我的用户指纹",
     noInboundScopes: "无入站权限（仅单向寻址）",
     pairing: "连接中…",
     addDevice: "添加设备",
     scopeLabels: {
       capabilities: "查看设备能力",
+      client_inbox: "查看主动消息与标记已读",
       client_chat: "发消息与看聊天",
       client_admin: "管理角色与记忆",
       experience_pull: "拉取近期经历",
       notify: "接收状态通知",
+      file_collect: "领取定向文件",
+      file_receive: "允许对方发来文件",
       rpc_tool: "远程只读工具",
       rpc_shell: "远程写入与 Shell",
     },
@@ -338,15 +357,26 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopePresetWork: "仕事用PC（受信権限なし）",
     scopePresetMobile: "スマホ軽量端末",
     scopePresetOwn: "自分のフル端末",
+    trustedUsersHeading: "信頼済みユーザー（公開鍵）",
+    userPublicKeyPlaceholder: "相手のハイブリッド公開鍵 JSON（Ed25519 + ML-DSA-65）",
+    userLabelPlaceholder: "表示名（例: Alice）",
+    verifyFingerprint: "指紋を確認",
+    verifiedBadge: "確認済み",
+    unverifiedBadge: "未確認",
+    addTrustedUser: "ユーザーを追加",
+    rootUserIdLabel: "自分のユーザー指紋",
     noInboundScopes: "受信権限なし（片方向アドレスのみ）",
     pairing: "接続中…",
     addDevice: "デバイスを追加",
     scopeLabels: {
       capabilities: "デバイス能力の参照",
+      client_inbox: "受信箱の閲覧と既読",
       client_chat: "チャット送受信",
       client_admin: "キャラ・記憶の管理",
       experience_pull: "最近の履歴を取得",
       notify: "通知の受信",
+      file_collect: "指定ファイルを取得",
+      file_receive: "ファイル受信を許可",
       rpc_tool: "リモート参照ツール",
       rpc_shell: "リモート書込・Shell",
     },
@@ -464,15 +494,26 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopePresetWork: "Work PC (no inbound)",
     scopePresetMobile: "Phone client",
     scopePresetOwn: "My full device",
+    trustedUsersHeading: "Trusted Users (Public Keys)",
+    userPublicKeyPlaceholder: "Paste hybrid public key JSON (Ed25519 + ML-DSA-65)",
+    userLabelPlaceholder: "Display name (e.g. Alice)",
+    verifyFingerprint: "Verify fingerprint",
+    verifiedBadge: "Verified",
+    unverifiedBadge: "Unverified",
+    addTrustedUser: "Add trusted user",
+    rootUserIdLabel: "My User ID",
     noInboundScopes: "No inbound permissions (outbound only)",
     pairing: "Linking…",
     addDevice: "Link device",
     scopeLabels: {
       capabilities: "Inspect device capabilities",
+      client_inbox: "Read inbox & mark read",
       client_chat: "Chat & read stream",
       client_admin: "Manage characters & memory",
       experience_pull: "Pull recent history",
       notify: "Receive notifications",
+      file_collect: "Collect assigned files",
+      file_receive: "Accept incoming files",
       rpc_tool: "Run remote read tools",
       rpc_shell: "Run remote write & shell",
     },

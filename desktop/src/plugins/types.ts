@@ -54,11 +54,13 @@ export interface AnimusShellProps {
   isStreaming: boolean;
   errorBanner: string | null;
   onDismissError: () => void;
+  inbox: React.ReactNode;
   onSelectCharacter: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
   onDeleteCharacter: (id: string) => Promise<void>;
   onSend: (text: string) => void;
   onStop: () => void;
+  search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
   attachedFiles: string[];
   onPickFiles: () => Promise<void>;
@@ -66,9 +68,11 @@ export interface AnimusShellProps {
   onRemoveAttachedFile: (filePath: string) => void;
   onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
   onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;
+  memoryStudio: React.ReactNode;
   onTriggerCompact: () => Promise<void>;
   onTriggerDream: () => Promise<void>;
   onOpenActivitySpace: () => void;
+  taskCenter: React.ReactNode;
   onOpenBackup: () => void;
   onOpenPlugins: () => void;
   uiPlugins: UiPluginDefinition[];

@@ -1,6 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use animus_crypto::{CharacterAuthClaim, DEFAULT_AUTH_CLAIM_TTL_MS, PeerScope};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -13,11 +15,12 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::core::{
-    CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, MemoryLayer,
-    MemoryUpdateSource,
+    CharacterPolicy, CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload,
+    ExperienceKind, GroupAccessRole, MemorySlot, MemoryUpdateSource,
 };
 use crate::runtime::{CharacterConfig, DreamingEngine, RuntimeStreamEvent};
 
+use super::p2p::{AuthResult, CharacterTarget};
 use super::state::ApiState;
 
 /// Character operations available to authenticated shared-workstation sessions.
@@ -43,12 +46,33 @@ pub fn router() -> Router<ApiState> {
                 .patch(patch_character)
                 .delete(delete_character),
         )
+        .route(
+            "/api/v1/characters/{id}/policy",
+            get(get_policy).put(put_policy),
+        )
+        .route(
+            "/api/v1/characters/{id}/device-grants",
+            get(get_device_grants),
+        )
         .route("/api/v1/characters/{id}/memory", get(get_memory))
+        .route("/api/v1/characters/{id}/memory/history", get(memory_history))
+        .route("/api/v1/characters/{id}/memory/slot", put(put_memory_slot))
         .route(
             "/api/v1/characters/{id}/memory/{layer}",
             put(put_memory_layer),
         )
-        .route("/api/v1/characters/{id}/experiences", get(list_experiences))
+        .route(
+            "/api/v1/characters/{id}/experiences",
+            get(list_experiences).post(create_experience),
+        )
+        .route(
+            "/api/v1/characters/{id}/experiences/search",
+            post(search_experiences),
+        )
+        .route(
+            "/api/v1/characters/{id}/experiences/{exp_id}/participants",
+            put(update_experience_participants),
+        )
         .route(
             "/api/v1/characters/{id}/experiences/{exp_id}/stream",
             get(get_experience_stream),
@@ -64,6 +88,39 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn resolve_character_uuid(state: &ApiState, id: &str) -> Uuid {
+    if let Ok(uuid) = Uuid::parse_str(id) {
+        return uuid;
+    }
+    if let Ok(cfg) = state.load_character(id) {
+        return cfg.resolved_uuid();
+    }
+    crate::legacy_character_uuid(id)
+}
+
+fn resolve_store_key(state: &ApiState, id: &str) -> String {
+    resolve_character_uuid(state, id).to_string()
+}
+
+async fn resolve_owner_user_id(state: &ApiState, core: &CoreState) -> String {
+    if !core.policy.owner_user_id.is_empty() {
+        return core.policy.owner_user_id.clone();
+    }
+    if let Ok(vault) = state.store.vault().await
+        && let Some(uid) = vault.read().unwrap().user_id()
+    {
+        return uid;
+    }
+    "owner".to_string()
+}
+
 async fn list_characters(
     State(state): State<ApiState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -77,6 +134,14 @@ async fn upsert_character(
 ) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
     if let Err(err) = CharacterConfig::validate_id(&cfg.character_id) {
         return Err(bad_request(&err));
+    }
+    let char_uuid = cfg.resolved_uuid();
+    if let Ok(vault) = state.store.vault().await {
+        vault
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_uuid)
+            .map_err(|e| internal_err(e.to_string()))?;
     }
     state.save_character(&cfg).map_err(internal_err)?;
     state.evict_runtime(&cfg.character_id);
@@ -143,75 +208,111 @@ async fn delete_character(
     Ok(Json(json!({ "character_id": id, "deleted": deleted })))
 }
 
-async fn get_memory(
+async fn get_policy(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
     let events = state
         .store
-        .load_for_fold(&id)
+        .load_for_fold(&store_key)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &events);
+    let core = CoreState::fold(char_uuid, &events);
     Ok(Json(json!({
-        "character_id": id,
-        "soul": {
-            "content": core.memory(MemoryLayer::Soul).content,
-            "revision": core.memory(MemoryLayer::Soul).revision,
-        },
-        "user_long_term": {
-            "content": core.memory(MemoryLayer::UserLongTerm).content,
-            "revision": core.memory(MemoryLayer::UserLongTerm).revision,
-        },
-        "user_recent": {
-            "content": core.memory(MemoryLayer::UserRecent).content,
-            "revision": core.memory(MemoryLayer::UserRecent).revision,
-        },
+        "character_uuid": char_uuid,
+        "policy_revision": core.policy_revision,
+        "policy": core.policy,
+        "auth_claim": core.latest_auth_claim,
     })))
 }
 
 #[derive(Debug, Deserialize)]
-struct PutMemoryBody {
-    content: String,
+struct PutPolicyBody {
+    #[serde(default)]
+    direct_chat_users: BTreeSet<String>,
+    #[serde(default)]
+    group_members: BTreeMap<String, GroupAccessRole>,
+    #[serde(default)]
+    share_owner_private_memory_externally: bool,
+    #[serde(default)]
+    sync_device_ids: BTreeSet<String>,
+    #[serde(default)]
+    territory_grants: BTreeMap<String, BTreeSet<PeerScope>>,
+    #[serde(default)]
+    revoked_device_ids: BTreeSet<String>,
 }
 
-async fn put_memory_layer(
+async fn put_policy(
     State(state): State<ApiState>,
-    Path((id, layer_str)): Path<(String, String)>,
-    Json(body): Json<PutMemoryBody>,
+    Path(id): Path<String>,
+    Json(body): Json<PutPolicyBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let layer = match layer_str.as_str() {
-        "soul" => MemoryLayer::Soul,
-        "user_long_term" => MemoryLayer::UserLongTerm,
-        "user_recent" => MemoryLayer::UserRecent,
-        other => return Err(bad_request(format!("unknown memory layer `{other}`"))),
-    };
-
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
     let events = state
         .store
-        .load_for_fold(&id)
+        .load_for_fold(&store_key)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &events);
-    let base_revision = core.memory(layer).revision;
+    let core = CoreState::fold(char_uuid, &events);
+    let base_revision = core.policy_revision;
+    let new_revision = base_revision.saturating_add(1);
+    let now_ms = now_unix_ms();
     let device_id = state.config_snapshot().device_id;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+
+    let vault = state
+        .store
+        .vault()
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let (owner_user_id, active_dek_version, auth_claim) = {
+        let mut guard = vault.write().unwrap();
+        let (dek_ver, _) = guard
+            .ensure_character_dek(char_uuid)
+            .map_err(|e| internal_err(e.to_string()))?;
+        let sk = guard.user_signing_key().ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "root user.key is required to sign character policy" })),
+            )
+        })?;
+        let owner_uid = sk.user_id();
+        let claim = CharacterAuthClaim::sign(
+            sk,
+            char_uuid,
+            new_revision,
+            dek_ver,
+            body.sync_device_ids.clone(),
+            body.territory_grants.clone(),
+            now_ms,
+            Some(now_ms.saturating_add(DEFAULT_AUTH_CLAIM_TTL_MS)),
+        )
+        .map_err(|e| bad_request(e.to_string()))?;
+        (owner_uid, dek_ver, claim)
+    };
+
+    let policy = CharacterPolicy {
+        owner_user_id,
+        direct_chat_users: body.direct_chat_users,
+        group_members: body.group_members,
+        share_owner_private_memory_externally: body.share_owner_private_memory_externally,
+        sync_device_ids: body.sync_device_ids,
+        territory_grants: body.territory_grants,
+        revoked_device_ids: body.revoked_device_ids,
+        active_dek_version,
+    };
 
     let envelope = EventEnvelope::new(
         Uuid::now_v7(),
-        id.clone(),
+        char_uuid,
         now_ms,
         device_id,
-        EventPayload::MemoryUpdated {
-            layer,
-            source: MemoryUpdateSource::Manual,
-            content: body.content,
+        EventPayload::CharacterPolicyUpdated {
+            policy: policy.clone(),
             base_revision,
-            digested_event_ids: vec![],
-            resolves_conflict_id: None,
+            auth_claim: Some(auth_claim.clone()),
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;
@@ -225,7 +326,442 @@ async fn put_memory_layer(
     state.coordinator.notify_priority_change();
 
     Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "policy_revision": new_revision,
+        "policy": policy,
+        "auth_claim": auth_claim,
+    })))
+}
+
+async fn get_device_grants(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    let owner_uid = resolve_owner_user_id(&state, &core).await;
+
+    let mut device_ids: BTreeSet<String> = core.policy.territory_grants.keys().cloned().collect();
+    for dev in state.territory.list_devices() {
+        device_ids.insert(dev.device_id);
+    }
+    for rule in state.territory.list_inbound_rules() {
+        if let Some(dev_id) = rule.device_id {
+            device_ids.insert(dev_id);
+        }
+    }
+
+    let all_scopes = [
+        PeerScope::Capabilities,
+        PeerScope::ClientChat,
+        PeerScope::ClientAdmin,
+        PeerScope::ExperiencePull,
+        PeerScope::Notify,
+        PeerScope::RpcTool,
+        PeerScope::RpcShell,
+    ];
+
+    let mut grants = Vec::new();
+    for dev_id in device_ids {
+        let character_scopes: BTreeSet<PeerScope> = core
+            .policy
+            .territory_grants
+            .get(&dev_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut landlord_scopes = BTreeSet::new();
+        for scope in all_scopes {
+            if state.territory.check_character_scope(
+                &owner_uid,
+                &dev_id,
+                char_uuid,
+                Some(&owner_uid),
+                scope,
+            ) == AuthResult::Allowed
+            {
+                landlord_scopes.insert(scope);
+            }
+        }
+        let effective_scopes: Vec<PeerScope> = character_scopes
+            .intersection(&landlord_scopes)
+            .copied()
+            .collect();
+        grants.push(json!({
+            "device_id": dev_id,
+            "character_scopes": character_scopes,
+            "landlord_scopes": landlord_scopes,
+            "effective_scopes": effective_scopes,
+        }));
+    }
+
+    let inbound_rules: Vec<Value> = state
+        .territory
+        .list_inbound_rules()
+        .into_iter()
+        .filter(|r| match &r.target {
+            CharacterTarget::Character { character_uuid } => *character_uuid == char_uuid,
+            CharacterTarget::AnyOfOwner => r.user_id == owner_uid,
+            CharacterTarget::AnyCharacter => true,
+        })
+        .map(|r| json!(r))
+        .collect();
+
+    Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "owner_user_id": owner_uid,
+        "grants": grants,
+        "inbound_rules": inbound_rules,
+    })))
+}
+
+async fn get_memory(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    let owner_uid = resolve_owner_user_id(&state, &core).await;
+    let lt_slot = MemorySlot::PrivateLongTerm {
+        user_id: owner_uid.clone(),
+    };
+    let rc_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
+
+    let slots: Vec<Value> = core
+        .memories
+        .iter()
+        .map(|(slot, doc)| {
+            json!({
+                "slot": slot,
+                "slot_key": slot.slot_key(),
+                "content": doc.content,
+                "revision": doc.revision,
+                "locked": doc.locked,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
         "character_id": id,
+        "character_uuid": char_uuid,
+        "soul": {
+            "content": core.memory_content(&MemorySlot::Soul),
+            "revision": core.memory_revision(&MemorySlot::Soul),
+            "locked": core.memory(&MemorySlot::Soul).is_some_and(|d| d.locked),
+        },
+        "user_long_term": {
+            "content": core.memory_content(&lt_slot),
+            "revision": core.memory_revision(&lt_slot),
+            "locked": core.memory(&lt_slot).is_some_and(|d| d.locked),
+        },
+        "user_recent": {
+            "content": core.memory_content(&rc_slot),
+            "revision": core.memory_revision(&rc_slot),
+            "locked": core.memory(&rc_slot).is_some_and(|d| d.locked),
+        },
+        "slots": slots,
+    })))
+}
+
+async fn memory_history(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    use crate::core::{InputOrigin, ModelOutputItem};
+    use std::collections::HashMap;
+
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let mut core = CoreState::new(char_uuid);
+    let mut versions = Vec::new();
+    let mut inputs: HashMap<Uuid, (Uuid, i64, String)> = HashMap::new();
+    for event in &events {
+        if let EventPayload::MemoryUpdated {
+            slot,
+            base_revision,
+            ..
+        } = &event.payload
+        {
+            if core.memory_revision(slot) == *base_revision {
+                core.apply_in_place(event);
+                if let Some(doc) = core.memory(slot).cloned() {
+                    versions.push((event, slot.clone(), doc));
+                }
+            }
+        } else {
+            core.apply_in_place(event);
+            match &event.payload {
+                EventPayload::InputRecorded {
+                    experience_id,
+                    origin: InputOrigin::UserClient,
+                    content,
+                    ..
+                } => {
+                    inputs.insert(
+                        event.event_id,
+                        (*experience_id, event.occurred_at, content.chars().take(240).collect()),
+                    );
+                }
+                EventPayload::AgentStepCompleted {
+                    experience_id,
+                    outputs,
+                    ..
+                } => {
+                    if let Some(text) = outputs.iter().rev().find_map(|o| match o {
+                        ModelOutputItem::Message { text } if !text.trim().is_empty() => Some(text),
+                        _ => None,
+                    }) {
+                        inputs.insert(
+                            event.event_id,
+                            (*experience_id, event.occurred_at, text.chars().take(240).collect()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let owner_uid = resolve_owner_user_id(&state, &core).await;
+    let out: Vec<Value> = versions
+        .into_iter()
+        .rev()
+        .map(|(event, slot, doc)| {
+            let (source, digested) = match &event.payload {
+                EventPayload::MemoryUpdated {
+                    source,
+                    digested_event_ids,
+                    ..
+                } => (source, digested_event_ids),
+                _ => unreachable!(),
+            };
+            let layer = match &slot {
+                MemorySlot::Soul => "soul".to_string(),
+                MemorySlot::PrivateLongTerm { user_id } if *user_id == owner_uid => {
+                    "user_long_term".to_string()
+                }
+                MemorySlot::PrivateRecent { user_id } if *user_id == owner_uid => {
+                    "user_recent".to_string()
+                }
+                _ => slot.slot_key(),
+            };
+            let evidence: Vec<Value> = digested
+                .iter()
+                .filter(|eid| !core.revoked_event_ids.contains(eid))
+                .filter_map(|eid| {
+                    inputs.get(eid).map(|(exp_id, time, text)| {
+                        let title = core
+                            .experiences
+                            .get(exp_id)
+                            .and_then(|e| e.title.clone());
+                        json!({
+                            "event_id": eid,
+                            "experience_id": exp_id,
+                            "title": title,
+                            "time": time,
+                            "text": text,
+                        })
+                    })
+                })
+                .take(12)
+                .collect();
+            json!({
+                "id": event.event_id,
+                "layer": layer,
+                "slot_key": slot.slot_key(),
+                "revision": doc.revision,
+                "time": event.occurred_at,
+                "device": event.source_device_id,
+                "content": doc.content,
+                "locked": doc.locked,
+                "source": source,
+                "evidence": evidence,
+            })
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+#[derive(Debug, Deserialize)]
+struct PutMemorySlotBody {
+    slot: MemorySlot,
+    content: String,
+    #[serde(default)]
+    locked: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+async fn put_memory_slot(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<PutMemorySlotBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    if let Ok(vault) = state.store.vault().await {
+        vault
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_uuid)
+            .map_err(|e| internal_err(e.to_string()))?;
+    }
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    let base_revision = core.memory_revision(&body.slot);
+    if let Some(expected) = body.expected_revision
+        && expected != base_revision
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
+    let slot_key = body.slot.slot_key();
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = now_unix_ms();
+
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        device_id,
+        EventPayload::MemoryUpdated {
+            slot: body.slot.clone(),
+            source: MemoryUpdateSource::Manual,
+            content: body.content.clone(),
+            base_revision,
+            digested_event_ids: vec![],
+            locked: body.locked,
+            resolves_conflict_id: None,
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+
+    let committed = state
+        .store
+        .commit_memory(vec![envelope])
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    if !committed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
+
+    Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "slot": body.slot,
+        "slot_key": slot_key,
+        "content": body.content,
+        "revision": base_revision + 1,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PutMemoryBody {
+    content: String,
+    #[serde(default)]
+    locked: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+async fn put_memory_layer(
+    State(state): State<ApiState>,
+    Path((id, layer_str)): Path<(String, String)>,
+    Json(body): Json<PutMemoryBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    if let Ok(vault) = state.store.vault().await {
+        vault
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_uuid)
+            .map_err(|e| internal_err(e.to_string()))?;
+    }
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    let owner_uid = resolve_owner_user_id(&state, &core).await;
+    let slot = match layer_str.as_str() {
+        "soul" => MemorySlot::Soul,
+        "user_long_term" => MemorySlot::PrivateLongTerm { user_id: owner_uid },
+        "user_recent" => MemorySlot::PrivateRecent { user_id: owner_uid },
+        other => return Err(bad_request(format!("unknown memory layer `{other}`"))),
+    };
+    let base_revision = core.memory_revision(&slot);
+    if let Some(expected) = body.expected_revision
+        && expected != base_revision
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = now_unix_ms();
+
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        device_id,
+        EventPayload::MemoryUpdated {
+            slot,
+            source: MemoryUpdateSource::Manual,
+            content: body.content,
+            base_revision,
+            digested_event_ids: vec![],
+            locked: body.locked,
+            resolves_conflict_id: None,
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+
+    let committed = state
+        .store
+        .commit_memory(vec![envelope])
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    if !committed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
+
+    Ok(Json(json!({
+        "character_id": id,
+        "character_uuid": char_uuid,
         "layer": layer_str,
         "revision": base_revision + 1,
     })))
@@ -235,12 +771,14 @@ async fn list_experiences(
     State(state): State<ApiState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
     let events = state
         .store
-        .load_for_fold(&id)
+        .load_for_fold(&store_key)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &events);
+    let core = CoreState::fold(char_uuid, &events);
     let mut list: Vec<_> = core.experiences.values().collect();
     list.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
 
@@ -250,6 +788,8 @@ async fn list_experiences(
             json!({
                 "experience_id": e.experience_id,
                 "title": e.title,
+                "kind": e.kind,
+                "participants": e.participants,
                 "status": e.status,
                 "source_device_id": e.source_device_id,
                 "created_at": e.created_at,
@@ -261,13 +801,149 @@ async fn list_experiences(
     Ok(Json(json!({ "experiences": items })))
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateExperienceBody {
+    #[serde(default)]
+    title: Option<String>,
+    kind: ExperienceKind,
+    #[serde(default)]
+    participants: BTreeSet<String>,
+}
+
+async fn create_experience(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(body): Json<CreateExperienceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let experience_id = Uuid::now_v7();
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = now_unix_ms();
+
+    let participants = match &body.kind {
+        ExperienceKind::Direct { peer_user_id } => {
+            let mut set = BTreeSet::new();
+            set.insert(peer_user_id.clone());
+            set
+        }
+        ExperienceKind::Group => body.participants,
+    };
+
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        device_id,
+        EventPayload::ExperienceCreated {
+            experience_id,
+            title: body.title.clone(),
+            kind: body.kind.clone(),
+            participants: participants.clone(),
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+
+    state
+        .store
+        .append_local(envelope)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
+
+    Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "experience_id": experience_id,
+        "title": body.title,
+        "kind": body.kind,
+        "participants": participants,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateParticipantsBody {
+    participants: BTreeSet<String>,
+}
+
+async fn update_experience_participants(
+    State(state): State<ApiState>,
+    Path((id, exp_id)): Path<(String, Uuid)>,
+    Json(body): Json<UpdateParticipantsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    let exp = core
+        .experiences
+        .get(&exp_id)
+        .ok_or_else(|| not_found(format!("experience `{exp_id}` not found")))?;
+    if !matches!(exp.kind, ExperienceKind::Group) {
+        return Err(bad_request(
+            "cannot modify participants on a Direct experience",
+        ));
+    }
+
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = now_unix_ms();
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        device_id,
+        EventPayload::ExperienceUpdated {
+            experience_id: exp_id,
+            title: None,
+            status: None,
+            participants: Some(body.participants.clone()),
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+    core.validate_event(&envelope)
+        .map_err(|e| bad_request(e.to_string()))?;
+
+    state
+        .store
+        .append_local(envelope)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
+
+    Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "experience_id": exp_id,
+        "participants": body.participants,
+    })))
+}
+
+async fn search_experiences(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    Json(query): Json<crate::storage::sqlite::ExperienceQuery>,
+) -> Result<Json<Vec<crate::storage::sqlite::SearchHit>>, (StatusCode, Json<Value>)> {
+    query.validate().map_err(bad_request)?;
+    let char_uuid = resolve_character_uuid(&state, &id);
+    state
+        .store
+        .search_experiences(char_uuid, query)
+        .await
+        .map(Json)
+        .map_err(|e| internal_err(e.to_string()))
+}
+
 async fn get_experience_stream(
     State(state): State<ApiState>,
     Path((id, exp_id)): Path<(String, Uuid)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let store_key = resolve_store_key(&state, &id);
     let events = state
         .store
-        .load_experience_stream(&id, exp_id)
+        .load_experience_stream(&store_key, exp_id)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
     Ok(Json(json!({
@@ -282,17 +958,19 @@ async fn get_active_stream(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let device_id = state.config_snapshot().device_id;
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
     let all = state
         .store
-        .load_for_fold(&id)
+        .load_for_fold(&store_key)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &all);
+    let core = CoreState::fold(char_uuid, &all);
     let exp_id = core.resolve_active_experience_for_device(&device_id);
     let events = match exp_id {
         Some(eid) => state
             .store
-            .load_experience_stream(&id, eid)
+            .load_experience_stream(&store_key, eid)
             .await
             .map_err(|e| internal_err(e.to_string()))?,
         None => Vec::new(),
@@ -300,6 +978,7 @@ async fn get_active_stream(
     let revoked_event_ids: Vec<Uuid> = core.revoked_event_ids.into_iter().collect();
     Ok(Json(json!({
         "character_id": id,
+        "character_uuid": char_uuid,
         "experience_id": exp_id,
         "events": events,
         "revoked_event_ids": revoked_event_ids,
@@ -322,14 +1001,12 @@ async fn revoke_events(
     if body.target_event_ids.is_empty() {
         return Err(bad_request("target_event_ids must not be empty"));
     }
+    let char_uuid = resolve_character_uuid(&state, &id);
     let device_id = state.config_snapshot().device_id;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = now_unix_ms();
     let envelope = EventEnvelope::new(
         Uuid::now_v7(),
-        &id,
+        char_uuid,
         now_ms,
         device_id,
         EventPayload::EventRevoked {
@@ -362,6 +1039,7 @@ async fn trigger_dream(
         return Err(bad_request(&err));
     }
     let char_cfg = state.load_character(&id).map_err(not_found)?;
+    let char_uuid = char_cfg.resolved_uuid();
     let node_cfg = state.config_snapshot();
     let llm = state.current_llm();
 
@@ -369,7 +1047,7 @@ async fn trigger_dream(
     let _lease = if let Some(cloud) = state.coordinator.cloud_client() {
         match cloud
             .acquire_lease_with_watchdog(
-                format!("dream:{id}"),
+                format!("dream:{char_uuid}"),
                 &node_cfg.device_id,
                 std::time::Duration::from_secs(60),
                 std::time::Duration::from_secs(15),
@@ -390,7 +1068,7 @@ async fn trigger_dream(
     };
 
     let outcome = DreamingEngine::run_once(
-        &id,
+        &char_uuid.to_string(),
         &node_cfg.device_id,
         &char_cfg.model,
         &state.store,
@@ -427,6 +1105,8 @@ async fn trigger_compact(
 #[derive(Debug, Deserialize)]
 struct SendMessageBody {
     text: String,
+    #[serde(default)]
+    experience_id: Option<Uuid>,
 }
 
 async fn send_message(
@@ -436,10 +1116,22 @@ async fn send_message(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let rt_arc = state.get_or_load_runtime(&id).await.map_err(not_found)?;
     let mut rt = rt_arc.lock().await;
-    let outcome = rt
-        .handle_user_input(body.text)
-        .await
-        .map_err(internal_err)?;
+    let outcome = if let Some(exp_id) = body.experience_id {
+        let owner_uid = state
+            .store
+            .vault()
+            .await
+            .ok()
+            .and_then(|v| v.read().unwrap().user_id())
+            .unwrap_or_else(|| "owner".to_string());
+        rt.handle_experience_input(exp_id, owner_uid, body.text)
+            .await
+            .map_err(internal_err)?
+    } else {
+        rt.handle_user_input(body.text)
+            .await
+            .map_err(internal_err)?
+    };
     Ok(Json(json!(outcome)))
 }
 
@@ -449,11 +1141,24 @@ async fn send_message_stream(
     Json(body): Json<SendMessageBody>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
     let rt_arc = state.get_or_load_runtime(&id).await.map_err(not_found)?;
+    let owner_uid = state
+        .store
+        .vault()
+        .await
+        .ok()
+        .and_then(|v| v.read().unwrap().user_id())
+        .unwrap_or_else(|| "owner".to_string());
 
     let (tx, rx) = mpsc::channel::<RuntimeStreamEvent>(64);
     tokio::spawn(async move {
         let mut rt = rt_arc.lock().await;
-        if let Err(err) = rt.handle_user_input_stream(body.text, tx.clone()).await {
+        let res = if let Some(exp_id) = body.experience_id {
+            rt.handle_experience_input_stream(exp_id, owner_uid, body.text, tx.clone(), None)
+                .await
+        } else {
+            rt.handle_user_input_stream(body.text, tx.clone()).await
+        };
+        if let Err(err) = res {
             let _ = tx.send(RuntimeStreamEvent::Error { message: err }).await;
         }
     });

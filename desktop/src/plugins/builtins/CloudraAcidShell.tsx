@@ -75,10 +75,12 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   isStreaming,
   errorBanner,
   onDismissError,
+  inbox,
   onSelectCharacter,
   onCreateCharacter,
   onSend,
   onStop,
+  search,
   onRevoke,
   attachedFiles,
   onPickFiles,
@@ -87,9 +89,11 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onSaveCharacter,
   onDeleteCharacter,
   onSaveConfig,
+  memoryStudio,
   onTriggerCompact,
   onTriggerDream,
   onOpenActivitySpace,
+  taskCenter,
   onOpenBackup,
   onOpenPlugins,
   uiPlugins,
@@ -359,6 +363,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
           >
             {t.charactersHeading}
           </div>
+          {inbox}
           {characters.length === 0 ? (
             <div className="px-2.5 py-3 text-xs" style={{ color: ACID.fgMuted }}>
               {t.noCharactersHint}
@@ -422,6 +427,8 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               <CopyIcon />
             </button>
           </div>
+
+          {taskCenter}
 
           <button
             type="button"
@@ -518,6 +525,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               </span>
             )}
           </div>
+          {search}
           <button
             type="button"
             onClick={() => onChangeSections({ rightOpen: !rightOpen })}
@@ -1037,7 +1045,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                       style={{ backgroundColor: ACID.inset, border: `1px solid ${ACID.border}` }}
                     >
                       <div className="flex items-center justify-between text-[11px]">
-                        <span style={{ color: ACID.fgMuted }}>{t.memoryLayersLabel}</span>
+                        {memoryStudio ?? <span style={{ color: ACID.fgMuted }}>{t.memoryLayersLabel}</span>}
                         <span className="font-mono" style={{ color: ACID.fgSecondary }}>
                           r{memory?.soul.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
                           {memory?.user_recent.revision ?? 0}

@@ -153,6 +153,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                     IconButton(onClick = { vm.refreshHostAndCharacters() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = AnimusPalette.TextSecondary)
                     }
+                    state.activeHost?.let { InboxButton(it) }
                     IconButton(onClick = { vm.setPairingSheet(true) }) {
                         Icon(Icons.Default.Hub, contentDescription = "Nodes & Pairing", tint = AnimusPalette.Accent)
                     }
@@ -172,6 +173,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                 .padding(horizontal = 16.dp),
         ) {
             StatusBanners(state = state, vm = vm)
+            state.activeHost?.let { FileCenter(it) }
 
             if (state.activeHost == null) {
                 Spacer(Modifier.height(16.dp))
@@ -725,6 +727,10 @@ private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("Iroh P2P Node Pairing", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = AnimusPalette.TextPrimary)
+
+            ScanInvitation(state.localEndpointId) { id, addresses ->
+                vm.addOrSelectHost(label, id, addresses)
+            }
 
             Text("This phone's Endpoint ID (add to Mac/VPS peers):", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
             Surface(

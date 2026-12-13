@@ -1,14 +1,22 @@
 import type {
   ActiveStreamResponse,
   BackupSyncStatus,
+  BilateralDeviceGrant,
   CharacterConfig,
   CharacterMemorySnapshot,
   CharacterPatch,
+  CharacterPolicyResponse,
+  CharacterTarget,
   CompactOutcome,
   CompactReference,
+  DeviceTrustTier,
+  ExperienceKind,
   ExperienceSummary,
   FullBackupOutcome,
+  GroupAccessRole,
+  HybridVerifyKey,
   MemoryLayerName,
+  MemorySlot,
   MeteredDecision,
   NetworkIdentity,
   NodeConfigPatch,
@@ -21,11 +29,15 @@ import type {
   PrioritySyncResponse,
   PublicNodeConfig,
   RevokeEventsResponse,
+  RootIdentityResponse,
   RuntimeStreamEvent,
   ServerPushEvent,
   StreamUploadOutcome,
+  TerritoryInboundRule,
   ToolSpec,
+  TrustedUserRecord,
   TurnOutcome,
+  XWingPublicKey,
 } from "./types.js";
 
 export interface AnimusClientOptions {
@@ -71,6 +83,91 @@ export class AnimusClient {
     return this.jsonRequest("PATCH", "/api/v1/config", patch);
   }
 
+  async listJobs(character: string) {
+    return this.jsonRequest<{
+      device: string;
+      jobs: Array<{
+        revision: number;
+        event_id: string;
+        synced: boolean;
+        local_grant: boolean;
+        job: {
+          id: string;
+          experience_id: string;
+          title: string;
+          steps: string[];
+          completed_steps: number;
+          depends_on: string | null;
+          target: string | null;
+          owner: string;
+          global: boolean;
+          allow_tools: boolean;
+          attempts: number;
+          error: string | null;
+          phase:
+            | "ready"
+            | "running"
+            | "pausing"
+            | "paused"
+            | "review"
+            | "failed"
+            | "done"
+            | "cancelled";
+        };
+      }>;
+    }>("GET", `/api/v1/jobs/${encodeURIComponent(character)}`);
+  }
+
+  async createJob(
+    character: string,
+    data: {
+      title: string;
+      steps: string[];
+      allow_tools: boolean;
+      depends_on?: string;
+    },
+  ) {
+    return this.jsonRequest<{ id: string }>(
+      "POST",
+      `/api/v1/jobs/${encodeURIComponent(character)}`,
+      data,
+    );
+  }
+
+  async controlJob(
+    character: string,
+    id: string,
+    revision: number,
+    action: "cancel" | "pause" | "resume" | "retry" | "handoff",
+    destination?: string,
+  ) {
+    return this.jsonRequest<boolean>(
+      "POST",
+      `/api/v1/jobs/${encodeURIComponent(character)}/${encodeURIComponent(id)}`,
+      { revision, action, destination },
+    );
+  }
+
+  async listTasks() {
+    return this.jsonRequest<Array<{
+      id: string;
+      character: string | null;
+      command: string;
+      started: number;
+      finished: number | null;
+      status: "running" | "paused" | "completed" | "failed" | "killed" | "unknown";
+      code: number | null;
+    }>>("GET", "/api/v1/tasks");
+  }
+
+  async pauseTask(id: string, pause: boolean) {
+    return this.jsonRequest<boolean>("POST", `/api/v1/tasks/${encodeURIComponent(id)}/pause`, pause);
+  }
+
+  async cancelTask(id: string) {
+    return this.jsonRequest<{ killing: boolean }>("POST", `/api/v1/tasks/${encodeURIComponent(id)}/cancel`);
+  }
+
   // --- Tools & Plugins ---
 
   async listTools(): Promise<ToolSpec[]> {
@@ -82,7 +179,180 @@ export class AnimusClient {
     return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
   }
 
+  // --- PQC Identity, Trusted Users & Bilateral Territory Rules ---
+
+  async getRootIdentity(): Promise<RootIdentityResponse> {
+    return this.jsonRequest("GET", "/api/v1/identity");
+  }
+
+  async delegateDeviceOffline(params: {
+    device_id: string;
+    device_sig_pk: HybridVerifyKey;
+    device_kem_pk: XWingPublicKey;
+    tier?: DeviceTrustTier;
+    ttl_ms?: number;
+  }): Promise<{ delegation: Record<string, unknown> }> {
+    return this.jsonRequest("POST", "/api/v1/identity/delegate-device", params);
+  }
+
+  async listUsers(): Promise<TrustedUserRecord[]> {
+    const res = await this.jsonRequest<{ users: TrustedUserRecord[] }>("GET", "/api/v1/users");
+    return res.users;
+  }
+
+  async upsertUser(params: {
+    label: string;
+    public_key: HybridVerifyKey;
+    verified?: boolean;
+  }): Promise<TrustedUserRecord> {
+    return this.jsonRequest("POST", "/api/v1/users", params);
+  }
+
+  async verifyUser(userId: string): Promise<TrustedUserRecord> {
+    return this.jsonRequest("POST", `/api/v1/users/${encodeURIComponent(userId)}/verify`);
+  }
+
+  async removeUser(userId: string): Promise<{ user_id: string; removed: boolean }> {
+    return this.jsonRequest("DELETE", `/api/v1/users/${encodeURIComponent(userId)}`);
+  }
+
+  async listTerritoryRules(): Promise<TerritoryInboundRule[]> {
+    const res = await this.jsonRequest<{ rules: TerritoryInboundRule[] }>(
+      "GET",
+      "/api/v1/network/territory/rules",
+    );
+    return res.rules;
+  }
+
+  async upsertTerritoryRule(params: {
+    user_id: string;
+    device_id?: string | null;
+    target: CharacterTarget;
+    scopes: PeerScope[];
+  }): Promise<TerritoryInboundRule> {
+    return this.jsonRequest("POST", "/api/v1/network/territory/rules", params);
+  }
+
+  async removeTerritoryRule(ruleId: string): Promise<{ rule_id: string; removed: boolean }> {
+    return this.jsonRequest(
+      "DELETE",
+      `/api/v1/network/territory/rules/${encodeURIComponent(ruleId)}`,
+    );
+  }
+
+  async getCharacterPolicy(characterId: string): Promise<CharacterPolicyResponse> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/policy`,
+    );
+  }
+
+  async putCharacterPolicy(
+    characterId: string,
+    policy: {
+      direct_chat_users?: string[];
+      group_members?: Record<string, GroupAccessRole>;
+      share_owner_private_memory_externally?: boolean;
+      sync_device_ids?: string[];
+      territory_grants?: Record<string, PeerScope[]>;
+      revoked_device_ids?: string[];
+    },
+  ): Promise<CharacterPolicyResponse> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/policy`,
+      policy,
+    );
+  }
+
+  async getCharacterDeviceGrants(characterId: string): Promise<{
+    character_uuid: string;
+    owner_user_id: string;
+    grants: BilateralDeviceGrant[];
+    inbound_rules: TerritoryInboundRule[];
+  }> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/device-grants`,
+    );
+  }
+
+  async putMemorySlot(
+    characterId: string,
+    slot: MemorySlot,
+    content: string,
+  ): Promise<{ character_uuid: string; slot: MemorySlot; slot_key: string; content: string; revision: number }> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/memory/slot`,
+      { slot, content },
+    );
+  }
+
+  async createExperience(
+    characterId: string,
+    params: { title?: string; kind: ExperienceKind; participants?: string[] },
+  ): Promise<{ experience_id: string; title: string | null; kind: ExperienceKind; participants: string[] }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences`,
+      params,
+    );
+  }
+
+  async updateExperienceParticipants(
+    characterId: string,
+    experienceId: string,
+    participants: string[],
+  ): Promise<{ experience_id: string; participants: string[] }> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/${encodeURIComponent(experienceId)}/participants`,
+      { participants },
+    );
+  }
+
   // --- P2P Network & Peer Pairing ---
+
+  async sendFile(peer_id: string, name: string, data: string): Promise<boolean> {
+    return this.jsonRequest("POST", "/api/v1/files/send", { peer_id, name, data });
+  }
+
+  async sendFileChunk(
+    peer_id: string,
+    offer: boolean,
+    part: {
+      name: string;
+      offset: number;
+      size: number;
+      digest: string;
+      data: string;
+    },
+  ) {
+    return this.jsonRequest<{ next: number }>("POST", "/api/v1/files/chunk", {
+      peer_id,
+      offer,
+      part,
+    });
+  }
+
+  async receivedFiles() {
+    return this.jsonRequest<Array<{
+      id: number;
+      name: string;
+      sender: string;
+      digest: string;
+      size: number;
+    }>>("GET", "/api/v1/files");
+  }
+
+  async downloadFile(id: number, offset = 0): Promise<string> {
+    return this.jsonRequest("GET", `/api/v1/files/${id}?offset=${offset}`);
+  }
+
+  async deleteFile(id: number): Promise<boolean> {
+    return this.jsonRequest("DELETE", `/api/v1/files/${id}`);
+  }
 
   async getNetworkIdentity(): Promise<NetworkIdentity> {
     return this.jsonRequest("GET", "/api/v1/network/identity");
@@ -108,11 +378,58 @@ export class AnimusClient {
     });
   }
 
+  async createInvitation() {
+    return this.jsonRequest<{
+      animus: number;
+      token: string;
+      endpoint_id: string;
+      endpoint_addr: unknown;
+      owner_user_id: string;
+    }>("POST", "/api/v1/network/invite");
+  }
+
+  async invitationStatus(token: string) {
+    return this.jsonRequest<{ candidate: string | null; label?: string | null }>(
+      "POST",
+      "/api/v1/network/candidate",
+      { token },
+    );
+  }
+
+  async finishInvitation(token: string, accept?: string) {
+    return this.jsonRequest<boolean>("POST", "/api/v1/network/confirm", { token, accept });
+  }
+
+  async probePeer(id: string) {
+    return this.jsonRequest<{
+      status: "online" | "restricted" | "unreachable" | "timeout";
+      latency_ms?: number;
+      device?: string;
+      tools?: string[];
+      reason?: string;
+    }>("POST", `/api/v1/network/peers/${encodeURIComponent(id)}/probe`);
+  }
+
   async unpairPeer(peerId: string): Promise<{ peer_id: string; removed: boolean }> {
     return this.jsonRequest("DELETE", `/api/v1/network/peers/${encodeURIComponent(peerId)}`);
   }
 
   // --- Characters ---
+
+  async listInbox() {
+    return this.jsonRequest<Array<{
+      id: string;
+      character: string;
+      character_uuid: string;
+      time: number;
+      read: boolean;
+      text: string;
+    }>>("GET", "/api/v1/inbox");
+  }
+
+  async markInboxRead(id: string): Promise<boolean> {
+    return this.jsonRequest("PUT", `/api/v1/inbox/${encodeURIComponent(id)}/read`);
+  }
 
   async listCharacters(): Promise<CharacterConfig[]> {
     const res = await this.jsonRequest<{ characters: CharacterConfig[] }>(
@@ -151,15 +468,39 @@ export class AnimusClient {
     );
   }
 
+  async memoryHistory(characterId: string) {
+    return this.jsonRequest<
+      Array<{
+        id: string;
+        layer: MemoryLayerName;
+        slot_key: string;
+        revision: number;
+        time: number;
+        device: string;
+        content: string;
+        locked: boolean;
+        source: "manual" | "agent_tool" | "dreaming" | "conflict_fix";
+        evidence: Array<{
+          event_id: string;
+          experience_id: string;
+          title: string | null;
+          time: number;
+          text: string;
+        }>;
+      }>
+    >("GET", `/api/v1/characters/${encodeURIComponent(characterId)}/memory/history`);
+  }
+
   async updateMemoryLayer(
     characterId: string,
     layer: MemoryLayerName,
     content: string,
+    options?: { locked: boolean; expected_revision: number },
   ): Promise<{ character_id: string; layer: MemoryLayerName; revision: number }> {
     return this.jsonRequest(
       "PUT",
       `/api/v1/characters/${encodeURIComponent(characterId)}/memory/${encodeURIComponent(layer)}`,
-      { content },
+      { content, ...options },
     );
   }
 
@@ -169,6 +510,30 @@ export class AnimusClient {
       `/api/v1/characters/${encodeURIComponent(characterId)}/experiences`,
     );
     return res.experiences;
+  }
+
+  async searchExperiences(
+    characterId: string,
+    query: {
+      query: string;
+      source_device_id?: string;
+      experience_id?: string;
+      since?: number;
+      until?: number;
+      before?: [number, number];
+      limit?: number;
+    },
+  ) {
+    return this.jsonRequest<
+      Array<{
+        event_id: string;
+        experience_id: string;
+        source_device_id: string;
+        kind: string;
+        text: string;
+        cursor: [number, number];
+      }>
+    >("POST", `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/search`, query);
   }
 
   async getExperienceStream(

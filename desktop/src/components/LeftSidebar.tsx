@@ -9,11 +9,13 @@ interface LeftSidebarProps {
   t: Messages;
   characters: CharacterConfig[];
   selectedId: string | null;
+  inbox: React.ReactNode;
   onSelect: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
   identity: NetworkIdentity | null;
   syncStatus: BackupSyncStatus | null;
   nodeOnline: boolean;
+  taskCenter: React.ReactNode;
   onOpenBackup: () => void;
   onOpenPlugins: () => void;
   activePlugin: UiPluginDefinition | null;
@@ -24,11 +26,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   t,
   characters,
   selectedId,
+  inbox,
   onSelect,
   onCreateCharacter,
   identity,
   syncStatus,
   nodeOnline,
+  taskCenter,
   onOpenBackup,
   onOpenPlugins,
   activePlugin,
@@ -114,6 +118,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <div className="px-2 py-1 text-[11px] font-mono uppercase tracking-wider text-[var(--fg-muted)]">
           {t.charactersHeading}
         </div>
+        {inbox}
         {characters.length === 0 ? (
           <div className="px-2 py-3 text-xs text-[var(--fg-muted)]">
             {t.noCharactersHint}
@@ -173,6 +178,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             )}
           </button>
         </div>
+
+        {taskCenter}
 
         {/* Plugin Manager trigger */}
         <button

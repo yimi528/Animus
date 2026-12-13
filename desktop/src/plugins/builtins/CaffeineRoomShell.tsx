@@ -36,10 +36,12 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   isStreaming,
   errorBanner,
   onDismissError,
+  inbox,
   onSelectCharacter,
   onCreateCharacter,
   onSend,
   onStop,
+  search,
   onRevoke,
   attachedFiles,
   onPickFiles,
@@ -48,9 +50,11 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onSaveCharacter,
   onDeleteCharacter,
   onSaveConfig,
+  memoryStudio,
   onTriggerCompact,
   onTriggerDream,
   onOpenActivitySpace,
+  taskCenter,
   onOpenBackup,
   onOpenPlugins,
   uiPlugins,
@@ -383,6 +387,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             <div className="px-1.5 py-0.5 text-[12px]" style={{ color: p.comment }}>
               * {t.charactersHeading}
             </div>
+            {inbox}
             {characters.length === 0 ? (
               <div className="px-1.5 py-2 text-[12px]" style={{ color: p.comment }}>
                 {t.noCharactersHint}
@@ -440,6 +445,8 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
               {copied ? "ok" : "cp"}
             </button>
           </div>
+
+          {taskCenter}
 
           <button
             type="button"
@@ -528,6 +535,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             >
               theme:{caffeineTheme}
             </button>
+            {search}
             <button
               type="button"
               onClick={() => onChangeSections({ rightOpen: !rightOpen })}
@@ -944,7 +952,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                       }}
                     >
                       <div className="flex justify-between" style={{ color: p.comment }}>
-                        <span>{t.memoryLayersLabel}</span>
+                        {memoryStudio ?? <span>{t.memoryLayersLabel}</span>}
                         <span>
                           r{memory?.soul.revision ?? 0}/r
                           {memory?.user_long_term.revision ?? 0}/r

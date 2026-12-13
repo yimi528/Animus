@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::thread;
 
 use tokio::sync::{mpsc, oneshot};
@@ -6,10 +7,11 @@ use uuid::Uuid;
 
 use crate::core::{EventEnvelope, SyncChannel};
 
-use super::sqlite::SqliteStore;
+use super::sqlite::{ExperienceQuery, FileChunk, InboxItem, JobHead, PeerFile, SearchHit, SqliteStore};
 use super::types::{
-    AppendOutcome, PendingExperienceSummary, StorageError, StoredEvent, SyncBatch,
+    AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
 };
+use super::vault::LocalVault;
 
 const CHANNEL_CAPACITY: usize = 256;
 
@@ -17,6 +19,10 @@ enum DbCommand {
     AppendLocal {
         event: EventEnvelope,
         reply: oneshot::Sender<Result<AppendOutcome, StorageError>>,
+    },
+    CommitMemory {
+        events: Vec<EventEnvelope>,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
     },
     AppendLocalBatch {
         events: Vec<EventEnvelope>,
@@ -30,9 +36,18 @@ enum DbCommand {
         batch: SyncBatch,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    LoadEvents {
+        character_uuid: Uuid,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
+    },
     LoadForFold {
         character_id: String,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
+    },
+    ReencryptPendingAfterDekRotation {
+        character_uuid: Uuid,
+        new_dek_version: u32,
+        reply: oneshot::Sender<Result<ReencryptReport, StorageError>>,
     },
     LoadExperienceStream {
         character_id: String,
@@ -56,9 +71,66 @@ enum DbCommand {
         channel: SyncChannel,
         reply: oneshot::Sender<Result<u64, StorageError>>,
     },
+    Inbox {
+        reply: oneshot::Sender<Result<Vec<InboxItem>, StorageError>>,
+    },
+    AppendFile {
+        part: FileChunk,
+        reply: oneshot::Sender<Result<i64, StorageError>>,
+    },
+    ReceiveFile {
+        sender: String,
+        name: String,
+        content: Vec<u8>,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    ListFiles {
+        reply: oneshot::Sender<Result<Vec<PeerFile>, StorageError>>,
+    },
+    FilePart {
+        id: i64,
+        offset: i64,
+        recipient: Option<String>,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, StorageError>>,
+    },
+    DeleteFile {
+        id: i64,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    SearchExperiences {
+        character_uuid: Uuid,
+        query: ExperienceQuery,
+        reply: oneshot::Sender<Result<Vec<SearchHit>, StorageError>>,
+    },
+    Jobs {
+        character_uuid: Uuid,
+        reply: oneshot::Sender<Result<Vec<JobHead>, StorageError>>,
+    },
+    ChangeJob {
+        event: EventEnvelope,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    TaskStart {
+        id: String,
+        character: Option<String>,
+        command: String,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    TaskFinish {
+        id: String,
+        status: &'static str,
+        code: Option<i32>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    TaskList {
+        reply: oneshot::Sender<Result<Vec<super::sqlite::TaskSummary>, StorageError>>,
+    },
     BackupTo {
         dest_path: PathBuf,
         reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetVault {
+        reply: oneshot::Sender<Result<Arc<RwLock<LocalVault>>, StorageError>>,
     },
 }
 
@@ -81,6 +153,9 @@ impl StoreHandle {
                         DbCommand::AppendLocal { event, reply } => {
                             let _ = reply.send(store.append_local(&event));
                         }
+                        DbCommand::CommitMemory { events, reply } => {
+                            let _ = reply.send(store.commit_memory(&events));
+                        }
                         DbCommand::AppendLocalBatch { events, reply } => {
                             let _ = reply.send(store.append_local_batch(&events));
                         }
@@ -90,11 +165,29 @@ impl StoreHandle {
                         DbCommand::ApplySyncBatch { batch, reply } => {
                             let _ = reply.send(store.apply_sync_batch(&batch));
                         }
+                        DbCommand::LoadEvents {
+                            character_uuid,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.load_events(character_uuid));
+                        }
                         DbCommand::LoadForFold {
                             character_id,
                             reply,
                         } => {
                             let _ = reply.send(store.load_for_fold(&character_id));
+                        }
+                        DbCommand::ReencryptPendingAfterDekRotation {
+                            character_uuid,
+                            new_dek_version,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                store.reencrypt_pending_after_dek_rotation(
+                                    character_uuid,
+                                    new_dek_version,
+                                ),
+                            );
                         }
                         DbCommand::LoadExperienceStream {
                             character_id,
@@ -126,8 +219,64 @@ impl StoreHandle {
                         DbCommand::GetCursor { channel, reply } => {
                             let _ = reply.send(store.get_cursor(channel));
                         }
+                        DbCommand::Inbox { reply } => {
+                            let _ = reply.send(store.inbox());
+                        }
+                        DbCommand::AppendFile { part, reply } => {
+                            let _ = reply.send(store.append_file(part));
+                        }
+                        DbCommand::ReceiveFile {
+                            sender,
+                            name,
+                            content,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.receive_file(&sender, &name, &content));
+                        }
+                        DbCommand::ListFiles { reply } => {
+                            let _ = reply.send(store.files());
+                        }
+                        DbCommand::FilePart {
+                            id,
+                            offset,
+                            recipient,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.file_content(id, offset, recipient));
+                        }
+                        DbCommand::DeleteFile { id, reply } => {
+                            let _ = reply.send(store.delete_file(id));
+                        }
+                        DbCommand::SearchExperiences {
+                            character_uuid,
+                            query,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.search_experiences(character_uuid, query));
+                        }
+                        DbCommand::Jobs {
+                            character_uuid,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.jobs(character_uuid));
+                        }
+                        DbCommand::ChangeJob { event, reply } => {
+                            let _ = reply.send(store.change_job(&event));
+                        }
+                        DbCommand::TaskStart { id, character, command, reply } => {
+                            let _ = reply.send(store.task_start(id, character, command));
+                        }
+                        DbCommand::TaskFinish { id, status, code, reply } => {
+                            let _ = reply.send(store.task_finish(id, status, code));
+                        }
+                        DbCommand::TaskList { reply } => {
+                            let _ = reply.send(store.task_list());
+                        }
                         DbCommand::BackupTo { dest_path, reply } => {
                             let _ = reply.send(store.backup_to(&dest_path));
+                        }
+                        DbCommand::GetVault { reply } => {
+                            let _ = reply.send(Ok(store.vault()));
                         }
                     }
                 }
@@ -140,6 +289,12 @@ impl StoreHandle {
     pub async fn append_local(&self, event: EventEnvelope) -> Result<AppendOutcome, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::AppendLocal { event, reply }, rx).await
+    }
+
+    pub async fn commit_memory(&self, events: Vec<EventEnvelope>) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::CommitMemory { events, reply }, rx)
+            .await
     }
 
     pub async fn append_local_batch(
@@ -162,6 +317,21 @@ impl StoreHandle {
             .await
     }
 
+    pub async fn load_events(
+        &self,
+        character_uuid: Uuid,
+    ) -> Result<Vec<EventEnvelope>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::LoadEvents {
+                character_uuid,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
     pub async fn load_for_fold(
         &self,
         character_id: impl Into<String>,
@@ -170,6 +340,23 @@ impl StoreHandle {
         self.send(
             DbCommand::LoadForFold {
                 character_id: character_id.into(),
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn reencrypt_pending_after_dek_rotation(
+        &self,
+        character_uuid: Uuid,
+        new_dek_version: u32,
+    ) -> Result<ReencryptReport, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::ReencryptPendingAfterDekRotation {
+                character_uuid,
+                new_dek_version,
                 reply,
             },
             rx,
@@ -241,10 +428,122 @@ impl StoreHandle {
         self.send(DbCommand::GetCursor { channel, reply }, rx).await
     }
 
+    pub async fn inbox(&self) -> Result<Vec<InboxItem>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Inbox { reply }, rx).await
+    }
+
+    pub async fn append_file(&self, part: FileChunk) -> Result<i64, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::AppendFile { part, reply }, rx).await
+    }
+
+    pub async fn receive_file(
+        &self,
+        sender: String,
+        name: String,
+        content: Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::ReceiveFile {
+                sender,
+                name,
+                content,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn files(&self) -> Result<Vec<PeerFile>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::ListFiles { reply }, rx).await
+    }
+
+    pub async fn file_part(
+        &self,
+        id: i64,
+        offset: i64,
+        recipient: Option<String>,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::FilePart {
+                id,
+                offset,
+                recipient,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn delete_file(&self, id: i64) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::DeleteFile { id, reply }, rx).await
+    }
+
+    pub async fn search_experiences(
+        &self,
+        character_uuid: Uuid,
+        query: ExperienceQuery,
+    ) -> Result<Vec<SearchHit>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::SearchExperiences {
+                character_uuid,
+                query,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn jobs(&self, character_uuid: Uuid) -> Result<Vec<JobHead>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::Jobs {
+                character_uuid,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn change_job(&self, event: EventEnvelope) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::ChangeJob { event, reply }, rx).await
+    }
+
+    pub(crate) async fn task_start(&self, id: String, character: Option<String>, command: String) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::TaskStart { id, character, command, reply }, rx).await
+    }
+
+    pub(crate) async fn task_finish(&self, id: String, status: &'static str, code: Option<i32>) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::TaskFinish { id, status, code, reply }, rx).await
+    }
+
+    pub async fn task_list(&self) -> Result<Vec<super::sqlite::TaskSummary>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::TaskList { reply }, rx).await
+    }
+
     pub async fn backup_to(&self, dest_path: PathBuf) -> Result<(), StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::BackupTo { dest_path, reply }, rx)
             .await
+    }
+
+    pub async fn vault(&self) -> Result<Arc<RwLock<LocalVault>>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::GetVault { reply }, rx).await
     }
 
     async fn send<T>(

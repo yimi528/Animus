@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -36,6 +37,14 @@ pub trait HostCapability: Send + Sync {
         _character_id: Option<&str>,
     ) -> BoxFuture<'_, Result<Value, String>> {
         self.invoke(args)
+    }
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        character_id: Option<&str>,
+        _experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_scope(args, character_id)
     }
 }
 
@@ -302,8 +311,19 @@ impl PluginRegistry {
     pub async fn invoke(
         &self,
         tool_name: &str,
+        args: Value,
+        cid_from_runtime: Option<String>,
+    ) -> Result<Value, String> {
+        self.invoke_in_experience(tool_name, args, cid_from_runtime, None)
+            .await
+    }
+
+    pub async fn invoke_in_experience(
+        &self,
+        tool_name: &str,
         mut args: Value,
         cid_from_runtime: Option<String>,
+        experience_id: Option<Uuid>,
     ) -> Result<Value, String> {
         let target_device = args
             .as_object_mut()
@@ -312,6 +332,11 @@ impl PluginRegistry {
             .filter(|s| !s.is_empty());
 
         if let Some(device_ref) = target_device {
+            if tool_name.starts_with("memory.") || tool_name.starts_with("experience.") {
+                return Err(format!(
+                    "forbidden: character-local tool `{tool_name}` cannot be forwarded to remote device `{device_ref}`"
+                ));
+            }
             let router = self
                 .remote_router
                 .read()
@@ -365,7 +390,7 @@ impl PluginRegistry {
                 .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))?
         };
         capability
-            .invoke_with_scope(args, cid_from_runtime.as_deref())
+            .invoke_with_context(args, cid_from_runtime.as_deref(), experience_id)
             .await
     }
 }

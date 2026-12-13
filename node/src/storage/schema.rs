@@ -1,6 +1,21 @@
 use rusqlite::Connection;
+use zeroize::Zeroizing;
 
 use super::types::StorageError;
+
+pub(crate) fn apply_sqlcipher_key(
+    conn: &Connection,
+    db_key: &[u8; 32],
+) -> Result<(), StorageError> {
+    let key_hex = Zeroizing::new(hex::encode(db_key));
+    let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", &*key_hex));
+    conn.execute_batch(&pragma)?;
+    // Force SQLCipher to validate page 1 MAC/header immediately on open.
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    Ok(())
+}
 
 pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
@@ -15,26 +30,63 @@ pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS events (
-            local_seq        INTEGER PRIMARY KEY AUTOINCREMENT,
-            event_id         TEXT    NOT NULL UNIQUE,
-            character_id     TEXT    NOT NULL,
-            channel          TEXT    NOT NULL CHECK (channel IN ('priority', 'stream')),
-            experience_id    TEXT,
-            occurred_at      INTEGER NOT NULL,
-            source_device_id TEXT    NOT NULL,
-            payload_json     TEXT    NOT NULL,
-            cloud_seq        INTEGER UNIQUE,
-            sync_state       TEXT    NOT NULL CHECK (sync_state IN ('pending', 'synced', 'rejected'))
+            local_seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id             TEXT    NOT NULL UNIQUE,
+            character_uuid       TEXT    NOT NULL,
+            channel              TEXT    NOT NULL CHECK (channel IN ('priority', 'stream')),
+            event_type           TEXT    NOT NULL,
+            experience_id        TEXT,
+            slot_key             TEXT,
+            base_revision        INTEGER,
+            resolves_conflict_id TEXT,
+            occurred_at          INTEGER NOT NULL,
+            source_device_id     TEXT    NOT NULL,
+            dek_version          INTEGER NOT NULL,
+            payload_enc          BLOB    NOT NULL,
+            cloud_seq            INTEGER UNIQUE,
+            sync_state           TEXT    NOT NULL CHECK (sync_state IN ('pending', 'synced', 'rejected'))
         );
 
         CREATE INDEX IF NOT EXISTS idx_events_character_experience_seq
-            ON events (character_id, experience_id, cloud_seq, local_seq);
+            ON events (character_uuid, experience_id, cloud_seq, local_seq);
 
         CREATE INDEX IF NOT EXISTS idx_events_character_sync_state
-            ON events (character_id, sync_state, channel, local_seq);
+            ON events (character_uuid, sync_state, channel, local_seq);
 
         CREATE INDEX IF NOT EXISTS idx_events_sync_state
             ON events (sync_state, channel, local_seq);
+
+        CREATE TABLE IF NOT EXISTS task_starts (
+            id TEXT PRIMARY KEY,
+            character TEXT,
+            command TEXT NOT NULL,
+            started INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+        );
+        CREATE TABLE IF NOT EXISTS task_finishes (
+            id TEXT PRIMARY KEY REFERENCES task_starts(id),
+            status TEXT NOT NULL,
+            code INTEGER,
+            finished INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+        );
+
+        CREATE TABLE IF NOT EXISTS local_tool_grants (
+            event_id TEXT PRIMARY KEY
+        );
+
+        CREATE TABLE IF NOT EXISTS peer_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender TEXT NOT NULL,
+            name TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            content BLOB NOT NULL,
+            UNIQUE(sender, name, digest)
+        );
+
+        CREATE TABLE IF NOT EXISTS file_progress (
+            file_id INTEGER PRIMARY KEY REFERENCES peer_files(id) ON DELETE CASCADE,
+            received INTEGER NOT NULL,
+            touched INTEGER NOT NULL DEFAULT (unixepoch())
+        );
 
         CREATE TABLE IF NOT EXISTS sync_cursors (
             channel        TEXT    PRIMARY KEY CHECK (channel IN ('priority', 'stream')),

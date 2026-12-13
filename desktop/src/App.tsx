@@ -1,3 +1,4 @@
+import { Inbox } from "./components/Inbox";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnimusClient,
@@ -14,13 +15,19 @@ import {
   type PluginPatch,
   type PluginsOverviewResponse,
   type PublicNodeConfig,
+  type RootIdentityResponse,
+  type TrustedUserRecord,
 } from "@animus/client";
+import { TaskCenter } from "./components/TaskCenter";
 import { createElectronApiFetch } from "./ipcFetch";
+import { DevicePanel } from "./components/DevicePanel";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
 import { PluginManagerModal } from "./components/PluginManagerModal";
+import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { LeftSidebar } from "./components/LeftSidebar";
+import { MemoryStudio } from "./components/MemoryStudio";
 import { RightInspector } from "./components/RightInspector";
 import { MESSAGES } from "./i18n";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
@@ -97,6 +104,8 @@ export const App: React.FC = () => {
   const [nodeOnline, setNodeOnline] = useState(false);
   const [nodeConfig, setNodeConfig] = useState<PublicNodeConfig | null>(null);
   const [identity, setIdentity] = useState<NetworkIdentity | null>(null);
+  const [rootIdentity, setRootIdentity] = useState<RootIdentityResponse | null>(null);
+  const [trustedUsers, setTrustedUsers] = useState<TrustedUserRecord[]>([]);
   const [peers, setPeers] = useState<PeerRecord[]>([]);
   const [syncStatus, setSyncStatus] = useState<BackupSyncStatus | null>(null);
 
@@ -194,17 +203,21 @@ export const App: React.FC = () => {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [cfg, chars, id, peerList, sync] = await Promise.all([
+      const [cfg, chars, id, peerList, sync, rootId, usersList] = await Promise.all([
         client.getConfig(),
         client.listCharacters(),
         client.getNetworkIdentity(),
         client.listPeers(),
         client.getSyncStatus(),
+        client.getRootIdentity().catch(() => null),
+        client.listUsers().catch(() => []),
       ]);
       setNodeOnline(true);
       setNodeConfig(cfg);
       setCharacters(chars);
       setIdentity(id);
+      setRootIdentity(rootId);
+      setTrustedUsers(usersList);
       setPeers(peerList);
       setSyncStatus(sync);
       setSelectedCharId((prev) => {
@@ -472,11 +485,20 @@ export const App: React.FC = () => {
     isStreaming,
     errorBanner,
     onDismissError: () => setErrorBanner(null),
+    inbox: <Inbox client={client} locale={appearance.locale} online={nodeOnline} />,
     onSelectCharacter: setSelectedCharId,
     onCreateCharacter: handleCreateCharacter,
     onDeleteCharacter: handleDeleteCharacter,
     onSend: (text: string) => void handleSend(text),
     onStop: handleStop,
+    search: (
+      <ExperienceSearch
+        client={client}
+        characters={characters}
+        locale={appearance.locale}
+        selected={selectedCharId}
+      />
+    ),
     onRevoke: (ids: string[]) => void handleRevoke(ids),
     attachedFiles,
     onPickFiles: handlePickFiles,
@@ -495,6 +517,15 @@ export const App: React.FC = () => {
         await refreshGlobal();
       });
     },
+    memoryStudio: selectedCharId ? (
+      <MemoryStudio
+        key={selectedCharId}
+        id={selectedCharId}
+        name={selectedChar?.display_name ?? selectedCharId}
+        client={client}
+        locale={appearance.locale}
+      />
+    ) : null,
     onTriggerCompact: async () => {
       if (!selectedCharId) return;
       await runWithErrorSurface(async () => {
@@ -510,6 +541,7 @@ export const App: React.FC = () => {
       });
     },
     onOpenActivitySpace: () => setActivityModalOpen(true),
+    taskCenter: <TaskCenter client={client} locale={appearance.locale} selected={selectedCharId} />,
     onOpenBackup: () => setBackupModalOpen(true),
     onOpenPlugins: handleOpenPlugins,
     uiPlugins,
@@ -547,11 +579,13 @@ export const App: React.FC = () => {
             t={t}
             characters={characters}
             selectedId={selectedCharId}
+            inbox={shellProps.inbox}
             onSelect={setSelectedCharId}
             onCreateCharacter={handleCreateCharacter}
             identity={identity}
             syncStatus={syncStatus}
             nodeOnline={nodeOnline}
+            taskCenter={shellProps.taskCenter}
             onOpenBackup={() => setBackupModalOpen(true)}
             onOpenPlugins={handleOpenPlugins}
             activePlugin={activePlugin}
@@ -570,6 +604,7 @@ export const App: React.FC = () => {
             onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
             onSend={(text) => void handleSend(text)}
             onStop={handleStop}
+            search={shellProps.search}
             onRevoke={(ids) => void handleRevoke(ids)}
             attachedFiles={attachedFiles}
             onPickFiles={handlePickFiles}
@@ -598,6 +633,7 @@ export const App: React.FC = () => {
               onSaveCharacter={shellProps.onSaveCharacter}
               onDeleteCharacter={handleDeleteCharacter}
               onSaveConfig={shellProps.onSaveConfig}
+              memoryStudio={shellProps.memoryStudio}
               onTriggerCompact={shellProps.onTriggerCompact}
               onTriggerDream={shellProps.onTriggerDream}
               onOpenActivitySpace={() => setActivityModalOpen(true)}
@@ -608,20 +644,68 @@ export const App: React.FC = () => {
 
       {activityModalOpen && (
         <ActivitySpaceModal
+          client={client}
+          locale={appearance.locale}
           t={t}
           characterName={selectedChar?.display_name || "Animus"}
           identity={identity}
+          rootIdentity={rootIdentity}
           peers={peers}
+          trustedUsers={trustedUsers}
+          devicePanel={
+            <DevicePanel
+              client={client}
+              peers={peers}
+              locale={appearance.locale}
+              refresh={refreshGlobal}
+            />
+          }
           onClose={() => setActivityModalOpen(false)}
           onAddPeer={async (peerId: string, label: string, scopes: PeerScope[]) => {
             await runWithErrorSurface(async () => {
-              await client.pairPeer(peerId, label, scopes);
+              let resolvedId = peerId;
+              if (peerId.startsWith("{")) {
+                const code = JSON.parse(peerId);
+                if (typeof code.endpoint_id !== "string" || code.endpoint_addr?.id !== code.endpoint_id) {
+                  throw new Error("Invalid Animus pairing code");
+                }
+                resolvedId = code.endpoint_id;
+                await client.pairPeer(code.endpoint_id, label, scopes, code.endpoint_addr);
+              } else {
+                await client.pairPeer(peerId, label, scopes);
+              }
+              if (rootIdentity?.user_id && scopes.length > 0) {
+                await client.upsertTerritoryRule({
+                  user_id: rootIdentity.user_id,
+                  device_id: resolvedId,
+                  target: { kind: "any_of_owner" },
+                  scopes,
+                });
+              }
               await refreshGlobal();
             });
           }}
           onRemovePeer={async (peerId: string) => {
             await runWithErrorSurface(async () => {
               await client.unpairPeer(peerId);
+              await refreshGlobal();
+            });
+          }}
+          onAddTrustedUser={async (label, publicKey) => {
+            await runWithErrorSurface(async () => {
+              await client.upsertUser({ label, public_key: publicKey, verified: false });
+              await refreshGlobal();
+            });
+          }}
+          onVerifyTrustedUser={async (userId) => {
+            await runWithErrorSurface(async () => {
+              await client.verifyUser(userId);
+              await refreshGlobal();
+            });
+          }}
+          onRemoveTrustedUser={async (userId) => {
+            await runWithErrorSurface(async () => {
+              await client.removeUser(userId);
               await refreshGlobal();
             });
           }}

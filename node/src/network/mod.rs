@@ -1,11 +1,15 @@
 //! Local HTTP/SSE server for desktop/CLI clients and embedded Iroh P2P transport.
 
+pub mod jobs;
 pub mod p2p;
 pub mod routes_characters;
 pub mod routes_config;
+mod routes_files;
+mod routes_inbox;
 pub mod routes_p2p;
 pub mod routes_plugins;
 pub mod routes_sync;
+mod routes_tasks;
 pub mod routes_webhooks;
 pub mod state;
 #[cfg(unix)]
@@ -20,9 +24,11 @@ use serde::Serialize;
 use serde_json::json;
 
 pub use p2p::{
-    ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, IncomingNotification, IrohRemoteRouter,
-    P2pNode, PeerRecord, PeerScope, PeerStore, RpcRequest, RpcResponse, attach_p2p_routing,
-    register_plugin_discover_tool,
+    ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, CallerIdentity, CharacterTarget,
+    IncomingNotification, IrohRemoteRouter, KnownDeviceRecord, P2pNode, P2pNodeIdentity,
+    PeerScope, RpcRequest, RpcResponse, TerritoryInboundRule, TerritoryPolicyStore,
+    TrustedUserRecord, TrustedUserStore, attach_p2p_routing, bootstrap_owner_trust,
+    load_or_create_node_identity, register_plugin_discover_tool,
 };
 pub use state::{ApiState, ServerPushEvent};
 
@@ -47,6 +53,9 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())
+        .merge(routes_files::router())
+        .merge(routes_inbox::router())
+        .merge(routes_tasks::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_local_api,
