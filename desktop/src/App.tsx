@@ -27,6 +27,7 @@ import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { Boards } from "./components/Boards";
+import { Capture } from "./components/Capture";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { MemoryStudio } from "./components/MemoryStudio";
 import { ModelUsage } from "./components/ModelUsage";
@@ -509,6 +510,15 @@ export const App: React.FC = () => {
     attachedFiles,
     onPickFiles: handlePickFiles,
     onAddAttachedFiles: handleAddAttachedFiles,
+    capture: selectedCharId ? (
+      <Capture
+        key={selectedCharId}
+        name={selectedChar?.display_name ?? selectedCharId}
+        locale={appearance.locale}
+        send={handleSend}
+        disabled={isStreaming || attachedFiles.length > 0}
+      />
+    ) : null,
     onRemoveAttachedFile: handleRemoveAttachedFile,
     onSaveCharacter: async (patch: CharacterPatch) => {
       if (!selectedCharId) return;
@@ -627,6 +637,7 @@ export const App: React.FC = () => {
             onPickFiles={handlePickFiles}
             onAddAttachedFiles={handleAddAttachedFiles}
             onRemoveAttachedFile={handleRemoveAttachedFile}
+            capture={shellProps.capture}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />
