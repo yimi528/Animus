@@ -424,7 +424,7 @@ export type ServerPushEvent =
       character_id?: string | null;
     };
 
-export type PluginKind = "builtin" | "js" | "command" | "mcp";
+export type PluginKind = "builtin" | "js" | "command" | "mcp" | "skill" | "bundle";
 export type PluginScope = "global" | "node";
 export type PluginStatus = "loaded" | "disabled" | "error";
 
@@ -463,7 +463,42 @@ export interface PluginRecord {
   settings?: Record<string, unknown>;
   config_schema?: PluginConfigField[];
   configured_secrets?: string[];
+  skills?: string[];
   capabilities: PluginCapabilitySpec[];
+}
+
+export type SkillActor = "agent" | "user";
+
+export type SkillChangeOp =
+  | {
+      op: "upsert_file";
+      slug: string;
+      path: string;
+      name?: string;
+      description?: string;
+      content: string;
+    }
+  | { op: "delete_file"; slug: string; path: string }
+  | { op: "delete_skill"; slug: string };
+
+export interface SkillEntry {
+  slug: string;
+  name: string;
+  description: string;
+  source: string;
+  readonly: boolean;
+  files: Record<string, string>;
+  updated_at?: number;
+  updated_by?: SkillActor;
+}
+
+export interface SkillAuditEntry {
+  event_id: string;
+  occurred_at: number;
+  source_device_id: string;
+  actor: SkillActor;
+  reason: string;
+  op: SkillChangeOp;
 }
 
 export interface PluginNodeGroup {

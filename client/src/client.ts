@@ -557,6 +557,47 @@ export class AnimusClient {
     );
   }
 
+  async listSkills(characterId: string) {
+    return this.jsonRequest<{
+      skills: import("./types.js").SkillEntry[];
+      audit: import("./types.js").SkillAuditEntry[];
+    }>("GET", `/api/v1/characters/${encodeURIComponent(characterId)}/skills`);
+  }
+
+  async upsertSkillFile(
+    characterId: string,
+    payload: {
+      slug: string;
+      path?: string;
+      name?: string;
+      description?: string;
+      content: string;
+      reason?: string;
+    },
+  ) {
+    return this.jsonRequest<{ event_id: string; slug: string; path: string }>(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/skills/files`,
+      payload,
+    );
+  }
+
+  async deleteSkillFile(characterId: string, slug: string, path: string, reason = "") {
+    const qs = new URLSearchParams({ path, reason }).toString();
+    return this.jsonRequest<{ event_id: string; deleted: boolean }>(
+      "DELETE",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/skills/${encodeURIComponent(slug)}/files?${qs}`,
+    );
+  }
+
+  async deleteSkill(characterId: string, slug: string, reason = "") {
+    const qs = new URLSearchParams({ reason }).toString();
+    return this.jsonRequest<{ event_id: string; deleted: boolean }>(
+      "DELETE",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/skills/${encodeURIComponent(slug)}?${qs}`,
+    );
+  }
+
   async listExperiences(characterId: string): Promise<ExperienceSummary[]> {
     const res = await this.jsonRequest<{ experiences: ExperienceSummary[] }>(
       "GET",

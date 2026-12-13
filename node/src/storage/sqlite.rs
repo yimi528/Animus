@@ -1309,6 +1309,7 @@ pub fn payload_event_type(payload: &EventPayload) -> &'static str {
         EventPayload::JobChanged { .. } => "job_changed",
         EventPayload::InboxReceipt { .. } => "inbox_receipt",
         EventPayload::Board { .. } => "board",
+        EventPayload::SkillChanged { .. } => "skill_changed",
     }
 }
 

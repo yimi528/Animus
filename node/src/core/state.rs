@@ -105,6 +105,8 @@ pub struct CoreState {
     pub wake_rules: BTreeMap<Uuid, WakeRule>,
     pub jobs: BTreeMap<Uuid, crate::core::jobs::Job>,
     pub job_revisions: BTreeMap<Uuid, u64>,
+    pub skills: BTreeMap<String, super::skills::SkillDoc>,
+    pub skill_audit: Vec<super::skills::SkillAuditEntry>,
     pub revoked_event_ids: BTreeSet<Uuid>,
     pub dream_digested_event_ids: BTreeSet<Uuid>,
     pub seen_event_ids: BTreeSet<Uuid>,
@@ -128,6 +130,8 @@ impl CoreState {
             wake_rules: BTreeMap::new(),
             jobs: BTreeMap::new(),
             job_revisions: BTreeMap::new(),
+            skills: BTreeMap::new(),
+            skill_audit: Vec::new(),
             revoked_event_ids: BTreeSet::new(),
             dream_digested_event_ids: BTreeSet::new(),
             seen_event_ids: BTreeSet::new(),
@@ -451,6 +455,19 @@ impl CoreState {
             }
 
             EventPayload::InboxReceipt { .. } | EventPayload::Board { .. } => {}
+
+            EventPayload::SkillChanged { op, actor, reason } => {
+                super::skills::apply_skill_change(
+                    &mut self.skills,
+                    &mut self.skill_audit,
+                    event.event_id,
+                    event.occurred_at,
+                    &event.source_device_id,
+                    op,
+                    *actor,
+                    reason,
+                );
+            }
 
             EventPayload::CharacterPolicyUpdated {
                 policy,

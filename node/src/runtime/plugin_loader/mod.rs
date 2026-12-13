@@ -10,7 +10,13 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::runtime::plugin::{CapabilitySpec, PluginRegistry, PluginVisibility};
+use crate::core::{
+    MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES_PER_SKILL, normalize_skill_slug, parse_skill_frontmatter,
+    validate_skill_path,
+};
+use crate::runtime::plugin::{
+    CapabilitySpec, PluginRegistry, PluginSkillEntry, PluginVisibility,
+};
 use crate::runtime::tools::guardrails::SecurityGuardrails;
 
 use self::cmd_driver::build_command_capabilities;
@@ -24,6 +30,8 @@ pub enum PluginKind {
     Js,
     Command,
     Mcp,
+    Skill,
+    Bundle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -130,6 +138,10 @@ pub struct PluginManifest {
     pub command: Vec<String>,
     #[serde(default)]
     pub mcp: Option<McpConfig>,
+    /// Optional relative directory inside the plugin package containing skill folders
+    /// (`<skills_dir>/<slug>/SKILL.md` + optional `refs/`). Defaults to `"skills"` when present.
+    #[serde(default)]
+    pub skills_dir: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -198,6 +210,8 @@ pub struct PluginRecord {
     pub config_schema: Vec<PluginConfigField>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub configured_secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     pub capabilities: Vec<CapabilitySpec>,
 }
 
@@ -433,6 +447,7 @@ impl PluginManager {
                         settings: public_settings,
                         config_schema: manifest.config_schema,
                         configured_secrets,
+                        skills: Vec::new(),
                         capabilities: specs,
                     },
                 );
@@ -447,7 +462,7 @@ impl PluginManager {
                 sanitize_settings_for_api(&effective_cfg.settings, &manifest.config_schema);
 
             match self.instantiate_and_register(&dir, &manifest, &effective_cfg).await {
-                Ok(specs) => {
+                Ok((specs, loaded_skills)) => {
                     summary.loaded.push(id.clone());
                     next_records.insert(
                         id.clone(),
@@ -467,6 +482,7 @@ impl PluginManager {
                             settings: public_settings,
                             config_schema: manifest.config_schema,
                             configured_secrets,
+                            skills: loaded_skills,
                             capabilities: specs,
                         },
                     );
@@ -491,6 +507,7 @@ impl PluginManager {
                             settings: public_settings,
                             config_schema: manifest.config_schema,
                             configured_secrets,
+                            skills: Vec::new(),
                             capabilities: Vec::new(),
                         },
                     );
@@ -516,96 +533,157 @@ impl PluginManager {
         dir: &Path,
         manifest: &PluginManifest,
         cfg: &PersistedPluginConfig,
-    ) -> Result<Vec<CapabilitySpec>, String> {
-        let caps = match manifest.kind {
+    ) -> Result<(Vec<CapabilitySpec>, Vec<String>), String> {
+        let mut caps = Vec::new();
+        match manifest.kind {
             PluginKind::Js => {
-                let entry = manifest
-                    .entry
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("index.js");
-                if manifest.capabilities.is_empty() {
-                    return Err("JS plugin manifest must declare at least one capability".into());
-                }
-                let pairs: Vec<(CapabilitySpec, String)> = manifest
-                    .capabilities
-                    .iter()
-                    .map(|c| {
-                        let export_key = c.export.clone().unwrap_or_else(|| {
-                            c.name.rsplit('.').next().unwrap_or(&c.name).to_string()
-                        });
-                        (
-                            CapabilitySpec {
-                                name: c.name.clone(),
-                                signature: c.signature.clone(),
-                                description: c.description.clone(),
-                            },
-                            export_key,
-                        )
-                    })
-                    .collect();
-                build_js_capabilities(
-                    dir,
-                    entry,
-                    &pairs,
-                    &cfg.settings,
-                    &self.registry,
-                    manifest.timeout_ms,
-                )?
+                caps.extend(self.build_js_from_manifest(dir, manifest, cfg)?);
             }
             PluginKind::Command => {
-                if manifest.capabilities.is_empty() {
-                    return Err(
-                        "command plugin manifest must declare at least one capability".into(),
-                    );
-                }
-                let specs: Vec<CapabilitySpec> = manifest
-                    .capabilities
-                    .iter()
-                    .map(|c| CapabilitySpec {
-                        name: c.name.clone(),
-                        signature: c.signature.clone(),
-                        description: c.description.clone(),
-                    })
-                    .collect();
-                build_command_capabilities(
-                    &dir.to_path_buf(),
-                    &manifest.command,
-                    &specs,
-                    &cfg.settings,
-                    &self.guardrails,
-                    manifest.timeout_ms,
-                )?
+                caps.extend(self.build_command_from_manifest(dir, manifest, cfg)?);
             }
             PluginKind::Mcp => {
-                let mcp_cfg = manifest
-                    .mcp
-                    .as_ref()
-                    .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
-                build_mcp_capabilities(
-                    &manifest.id,
-                    dir.to_path_buf(),
-                    mcp_cfg,
-                    &cfg.settings,
-                    &self.guardrails,
-                    manifest.timeout_ms,
-                )
-                .await?
+                caps.extend(self.build_mcp_from_manifest(dir, manifest, cfg).await?);
+            }
+            PluginKind::Skill => {
+                // Skill-only plugin package; capabilities remain empty.
+            }
+            PluginKind::Bundle => {
+                // Multi-integration bundle: load any combination of MCP, JS, Command, and Skills.
+                if manifest.mcp.is_some() {
+                    caps.extend(self.build_mcp_from_manifest(dir, manifest, cfg).await?);
+                }
+                if manifest.entry.as_deref().is_some_and(|e| !e.trim().is_empty())
+                    && !manifest.capabilities.is_empty()
+                {
+                    caps.extend(self.build_js_from_manifest(dir, manifest, cfg)?);
+                } else if !manifest.command.is_empty() && !manifest.capabilities.is_empty() {
+                    caps.extend(self.build_command_from_manifest(dir, manifest, cfg)?);
+                }
             }
             PluginKind::Builtin => {
                 return Err("external manifest cannot declare kind `builtin`".into());
             }
-        };
+        }
+
+        let skills = load_plugin_skills_from_dir(dir, manifest, cfg.character_scope.clone())?;
+        if manifest.kind == PluginKind::Skill && skills.is_empty() {
+            return Err("skill plugin package must contain at least one valid skill under `skills/<slug>/SKILL.md`".into());
+        }
+        if manifest.kind == PluginKind::Bundle && caps.is_empty() && skills.is_empty() {
+            return Err("bundle plugin package must provide at least one tool integration or skill".into());
+        }
 
         let specs: Vec<CapabilitySpec> = caps.iter().map(|c| c.spec()).collect();
-        self.registry.register_plugin_with_visibility(
+        if !caps.is_empty() {
+            self.registry.register_plugin_with_visibility(
+                &manifest.id,
+                cfg.character_scope.clone(),
+                manifest.scope.to_visibility(),
+                caps,
+            )?;
+        }
+        let skill_slugs = if !skills.is_empty() {
+            self.registry.register_plugin_skills(
+                &manifest.id,
+                cfg.character_scope.clone(),
+                skills,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok((specs, skill_slugs))
+    }
+
+    fn build_js_from_manifest(
+        &self,
+        dir: &Path,
+        manifest: &PluginManifest,
+        cfg: &PersistedPluginConfig,
+    ) -> Result<Vec<Arc<dyn crate::runtime::HostCapability>>, String> {
+        let entry = manifest
+            .entry
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("index.js");
+        if manifest.capabilities.is_empty() {
+            return Err("JS plugin manifest must declare at least one capability".into());
+        }
+        let pairs: Vec<(CapabilitySpec, String)> = manifest
+            .capabilities
+            .iter()
+            .map(|c| {
+                let export_key = c.export.clone().unwrap_or_else(|| {
+                    c.name.rsplit('.').next().unwrap_or(&c.name).to_string()
+                });
+                (
+                    CapabilitySpec {
+                        name: c.name.clone(),
+                        signature: c.signature.clone(),
+                        description: c.description.clone(),
+                    },
+                    export_key,
+                )
+            })
+            .collect();
+        build_js_capabilities(
+            dir,
+            entry,
+            &pairs,
+            &cfg.settings,
+            &self.registry,
+            manifest.timeout_ms,
+        )
+    }
+
+    fn build_command_from_manifest(
+        &self,
+        dir: &Path,
+        manifest: &PluginManifest,
+        cfg: &PersistedPluginConfig,
+    ) -> Result<Vec<Arc<dyn crate::runtime::HostCapability>>, String> {
+        if manifest.capabilities.is_empty() {
+            return Err("command plugin manifest must declare at least one capability".into());
+        }
+        let specs: Vec<CapabilitySpec> = manifest
+            .capabilities
+            .iter()
+            .map(|c| CapabilitySpec {
+                name: c.name.clone(),
+                signature: c.signature.clone(),
+                description: c.description.clone(),
+            })
+            .collect();
+        build_command_capabilities(
+            &dir.to_path_buf(),
+            &manifest.command,
+            &specs,
+            &cfg.settings,
+            &self.guardrails,
+            manifest.timeout_ms,
+        )
+    }
+
+    async fn build_mcp_from_manifest(
+        &self,
+        dir: &Path,
+        manifest: &PluginManifest,
+        cfg: &PersistedPluginConfig,
+    ) -> Result<Vec<Arc<dyn crate::runtime::HostCapability>>, String> {
+        let mcp_cfg = manifest
+            .mcp
+            .as_ref()
+            .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
+        build_mcp_capabilities(
             &manifest.id,
-            cfg.character_scope.clone(),
-            manifest.scope.to_visibility(),
-            caps,
-        )?;
-        Ok(specs)
+            dir.to_path_buf(),
+            mcp_cfg,
+            &cfg.settings,
+            &self.guardrails,
+            manifest.timeout_ms,
+        )
+        .await
     }
 
     /// Lists all plugins on this node: built-in core plugins (from `PluginRegistry`)
@@ -643,6 +721,7 @@ impl PluginManager {
                 settings: Value::Object(serde_json::Map::new()),
                 config_schema: Vec::new(),
                 configured_secrets: Vec::new(),
+                skills: Vec::new(),
                 capabilities: reg.capabilities,
             });
         }
@@ -839,8 +918,131 @@ fn error_record(id: &str, err: String) -> PluginRecord {
         settings: Value::Object(serde_json::Map::new()),
         config_schema: Vec::new(),
         configured_secrets: Vec::new(),
+        skills: Vec::new(),
         capabilities: Vec::new(),
     }
+}
+
+/// Scans `<plugin_dir>/<skills_dir or "skills">/<slug>/SKILL.md` plus optional `refs/**`
+/// files inside a plugin package, enforcing per-file byte limits and rejecting symlinks.
+fn load_plugin_skills_from_dir(
+    plugin_dir: &Path,
+    manifest: &PluginManifest,
+    character_scope: Option<String>,
+) -> Result<Vec<PluginSkillEntry>, String> {
+    let rel_dir = manifest
+        .skills_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("skills");
+    if rel_dir.contains(['\\', ':', '\0'])
+        || rel_dir.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("invalid `skills_dir` `{rel_dir}` in plugin `{}`", manifest.id));
+    }
+    let root = plugin_dir.join(rel_dir);
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    if !root
+        .symlink_metadata()
+        .map_err(|e| e.to_string())?
+        .is_dir()
+    {
+        return Err(format!("plugin `{}` skills_dir must be a regular directory", manifest.id));
+    }
+
+    let mut out = Vec::new();
+    let entries = fs::read_dir(&root).map_err(|e| format!("read plugin skills dir: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.symlink_metadata().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(slug) = normalize_skill_slug(&dir_name) else {
+            continue;
+        };
+        let main_file = path.join("SKILL.md");
+        if !main_file.exists()
+            || !main_file
+                .symlink_metadata()
+                .map_err(|e| e.to_string())?
+                .is_file()
+        {
+            continue;
+        }
+        let main_bytes = fs::read(&main_file).map_err(|e| format!("read `{}`: {e}", main_file.display()))?;
+        if main_bytes.len() > MAX_SKILL_FILE_BYTES {
+            return Err(format!(
+                "plugin `{}` skill `{slug}` SKILL.md exceeds {MAX_SKILL_FILE_BYTES} bytes",
+                manifest.id
+            ));
+        }
+        let main_content = String::from_utf8(main_bytes)
+            .map_err(|_| format!("plugin `{}` skill `{slug}` SKILL.md must be valid UTF-8", manifest.id))?;
+        let (fm_name, fm_desc) = parse_skill_frontmatter(&main_content);
+
+        let mut files = BTreeMap::new();
+        files.insert("SKILL.md".to_string(), main_content);
+
+        let refs_dir = path.join("refs");
+        if refs_dir.exists()
+            && refs_dir
+                .symlink_metadata()
+                .map_err(|e| e.to_string())?
+                .is_dir()
+        {
+            collect_skill_refs(&refs_dir, "refs", &mut files)?;
+        }
+
+        out.push(PluginSkillEntry {
+            plugin_id: manifest.id.clone(),
+            visibility: manifest.scope.to_visibility(),
+            character_scope: character_scope.clone(),
+            name: fm_name.unwrap_or_else(|| slug.clone()),
+            description: fm_desc.unwrap_or_default(),
+            slug,
+            files,
+        });
+    }
+    out.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(out)
+}
+
+fn collect_skill_refs(
+    dir: &Path,
+    prefix: &str,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{prefix}/{name}");
+        if meta.is_dir() {
+            collect_skill_refs(&path, &rel, files)?;
+        } else if meta.is_file() {
+            if files.len() >= MAX_SKILL_FILES_PER_SKILL {
+                return Err(format!("skill exceeds max {MAX_SKILL_FILES_PER_SKILL} files"));
+            }
+            let validated = validate_skill_path(&rel, false).map_err(|e| e.to_string())?;
+            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_SKILL_FILE_BYTES {
+                return Err(format!("skill ref `{validated}` exceeds {MAX_SKILL_FILE_BYTES} bytes"));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("skill ref `{validated}` must be valid UTF-8"))?;
+            files.insert(validated, text);
+        }
+    }
+    Ok(())
 }
 
 fn apply_schema_defaults(settings: &Value, schema: &[PluginConfigField]) -> Value {

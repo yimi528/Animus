@@ -138,10 +138,24 @@ impl CharacterRuntime {
                 &device_id,
                 store.media_root.as_deref(),
             );
+            let include_self_skills = state.experiences.get(&exp_id).is_some_and(|exp| {
+                matches!(
+                    &exp.kind,
+                    ExperienceKind::Direct { peer_user_id }
+                        if state.policy.owner_user_id.is_empty()
+                            || peer_user_id == &state.policy.owner_user_id
+                )
+            });
             let instructions = format!(
-                "{}\n\n{}",
+                "{}\n\n{}\n\n{}",
                 config.base_instructions.trim(),
-                plugins.describe_for_context(Some(&scope_key))
+                plugins.describe_for_context(Some(&scope_key)),
+                super::tools::describe_skills_for_context(
+                    &state,
+                    &plugins,
+                    &scope_key,
+                    include_self_skills,
+                ),
             );
             let ctx = LocalContext::build_for_experience(
                 &state,
@@ -1110,10 +1124,24 @@ impl CharacterRuntime {
             &self.device_id,
             self.store.media_root.as_deref(),
         );
+        let include_self_skills = self.state.experiences.get(&exp_id).is_some_and(|exp| {
+            matches!(
+                &exp.kind,
+                ExperienceKind::Direct { peer_user_id }
+                    if self.state.policy.owner_user_id.is_empty()
+                        || peer_user_id == &self.state.policy.owner_user_id
+            )
+        });
         let instructions = format!(
-            "{}\n\n{}",
+            "{}\n\n{}\n\n{}",
             self.config.base_instructions.trim(),
-            self.plugins.describe_for_context(Some(&scope_key))
+            self.plugins.describe_for_context(Some(&scope_key)),
+            super::tools::describe_skills_for_context(
+                &self.state,
+                &self.plugins,
+                &scope_key,
+                include_self_skills,
+            ),
         );
         let ctx = LocalContext::build_for_experience(
             &self.state,

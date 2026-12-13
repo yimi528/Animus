@@ -23,7 +23,8 @@ use crate::runtime::{
     DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt,
     PluginManager, PluginRegistry, ResponsesClient, RuntimeStreamEvent, SecurityGuardrails,
     StreamUploadOutcome, TaskCompletionNotice, execute_readonly_poll_command,
-    register_memory_tools_for_uuid, register_plugin_reload_tool, register_wake_tools,
+    register_memory_tools_for_uuid, register_plugin_reload_tool, register_skill_tools_for_uuid,
+    register_wake_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -1103,6 +1104,13 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             self.store.clone(),
             self.p2p.clone(),
             self.coordinator.cloud_client(),
+        )?;
+        register_skill_tools_for_uuid(
+            &plugins,
+            char_cfg.resolved_uuid(),
+            char_cfg.scope_key(),
+            &node_cfg.device_id,
+            self.store.clone(),
         )?;
         if self.personal_node {
             super::routes_files::register_publish(

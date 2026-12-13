@@ -219,7 +219,11 @@ fn extract_references_from_text(text: &str, push: &mut impl FnMut(CompactReferen
     for token in target_text.split(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ',' | '{' | '}' | '(' | ')')
     }) {
-        if token.ends_with("SKILL.md") && !token.is_empty() {
+        if (token.ends_with("SKILL.md") && !token.is_empty())
+            || token
+                .strip_prefix("skill://")
+                .is_some_and(|slug| crate::core::normalize_skill_slug(slug).is_some())
+        {
             push(CompactReference {
                 kind: "skill".to_string(),
                 target: token.to_string(),

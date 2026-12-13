@@ -30,6 +30,7 @@ import { Boards } from "./components/Boards";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { MemoryStudio } from "./components/MemoryStudio";
 import { ModelUsage } from "./components/ModelUsage";
+import { SkillStudio } from "./components/SkillStudio";
 import { RightInspector } from "./components/RightInspector";
 import { MESSAGES } from "./i18n";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
@@ -530,6 +531,14 @@ export const App: React.FC = () => {
         locale={appearance.locale}
       />
     ) : null,
+    skillStudio: selectedCharId ? (
+      <SkillStudio
+        key={selectedCharId}
+        client={client}
+        characterId={selectedCharId}
+        locale={appearance.locale}
+      />
+    ) : null,
     onTriggerCompact: async () => {
       if (!selectedCharId) return;
       await runWithErrorSurface(async () => {
@@ -640,6 +649,7 @@ export const App: React.FC = () => {
               onDeleteCharacter={handleDeleteCharacter}
               onSaveConfig={shellProps.onSaveConfig}
               memoryStudio={shellProps.memoryStudio}
+              skillStudio={shellProps.skillStudio}
               onTriggerCompact={shellProps.onTriggerCompact}
               onTriggerDream={shellProps.onTriggerDream}
               onOpenActivitySpace={() => setActivityModalOpen(true)}

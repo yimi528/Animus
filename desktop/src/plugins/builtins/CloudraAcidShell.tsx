@@ -92,6 +92,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onDeleteCharacter,
   onSaveConfig,
   memoryStudio,
+  skillStudio,
   onTriggerCompact,
   onTriggerDream,
   onOpenActivitySpace,
@@ -1050,7 +1051,10 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                       style={{ backgroundColor: ACID.inset, border: `1px solid ${ACID.border}` }}
                     >
                       <div className="flex items-center justify-between text-[11px]">
-                        {memoryStudio ?? <span style={{ color: ACID.fgMuted }}>{t.memoryLayersLabel}</span>}
+                        <div className="flex items-center gap-2">
+                          {memoryStudio ?? <span style={{ color: ACID.fgMuted }}>{t.memoryLayersLabel}</span>}
+                          {skillStudio}
+                        </div>
                         <span className="font-mono" style={{ color: ACID.fgSecondary }}>
                           r{memory?.soul.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
                           {memory?.user_recent.revision ?? 0}

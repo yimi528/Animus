@@ -62,6 +62,18 @@ pub struct RegisteredPluginInfo {
     pub capabilities: Vec<CapabilitySpec>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSkillEntry {
+    pub plugin_id: String,
+    pub visibility: PluginVisibility,
+    pub character_scope: Option<String>,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    /// Map of relative path (`"SKILL.md"`, `"refs/..."`) -> content.
+    pub files: BTreeMap<String, String>,
+}
+
 /// Optional router injected by the P2P network layer so any tool call carrying
 /// `{ device: "<label-or-peer-id>" }` transparently forwards to that peer.
 pub trait RemoteToolRouter: Send + Sync {
@@ -82,6 +94,7 @@ pub trait RemoteToolRouter: Send + Sync {
 #[derive(Clone, Default)]
 pub struct PluginRegistry {
     inner: Arc<RwLock<BTreeMap<(String, Option<String>), RegisteredCapability>>>,
+    skills: Arc<RwLock<BTreeMap<(String, String, Option<String>), PluginSkillEntry>>>,
     remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
 }
 
@@ -187,7 +200,65 @@ impl PluginRegistry {
             .map(|((name, _), _)| name.clone())
             .collect();
         guard.retain(|_, entry| entry.plugin_id != plugin_id);
+        if let Ok(mut sguard) = self.skills.write() {
+            sguard.retain(|(pid, _, _), _| pid != plugin_id);
+        }
         Ok(removed)
+    }
+
+    /// Registers read-only skill bundles shipped inside a plugin package.
+    pub fn register_plugin_skills(
+        &self,
+        plugin_id: &str,
+        cid_from_runtime: Option<String>,
+        skills: Vec<PluginSkillEntry>,
+    ) -> Result<Vec<String>, String> {
+        let mut guard = self
+            .skills
+            .write()
+            .map_err(|_| "plugin skill registry lock poisoned".to_string())?;
+        guard.retain(|(pid, _, cid), _| pid != plugin_id || cid != &cid_from_runtime);
+        let mut slugs = Vec::with_capacity(skills.len());
+        for skill in skills {
+            slugs.push(skill.slug.clone());
+            guard.insert(
+                (plugin_id.to_string(), skill.slug.clone(), cid_from_runtime.clone()),
+                skill,
+            );
+        }
+        Ok(slugs)
+    }
+
+    /// Lists all read-only plugin skills visible to `cid_from_runtime`
+    /// (global `None` skills plus character-scoped skills).
+    pub fn list_plugin_skills(&self, cid_from_runtime: Option<&str>) -> Vec<PluginSkillEntry> {
+        let Ok(guard) = self.skills.read() else {
+            return Vec::new();
+        };
+        let mut by_slug: BTreeMap<String, PluginSkillEntry> = BTreeMap::new();
+        for ((_, slug, cid), entry) in guard.iter() {
+            if cid.is_none() {
+                by_slug.insert(slug.clone(), entry.clone());
+            }
+        }
+        if let Some(target_cid) = cid_from_runtime {
+            for ((_, slug, cid), entry) in guard.iter() {
+                if cid.as_deref() == Some(target_cid) {
+                    by_slug.insert(slug.clone(), entry.clone());
+                }
+            }
+        }
+        by_slug.into_values().collect()
+    }
+
+    pub fn get_plugin_skill(
+        &self,
+        slug: &str,
+        cid_from_runtime: Option<&str>,
+    ) -> Option<PluginSkillEntry> {
+        self.list_plugin_skills(cid_from_runtime)
+            .into_iter()
+            .find(|s| s.slug == slug)
     }
 
     /// Lists all currently registered plugins grouped by `(plugin_id, character_scope)`.
@@ -227,6 +298,9 @@ impl PluginRegistry {
             .collect();
 
         guard.retain(|(_, cid), entry| entry.plugin_id != plugin_id || cid != &cid_from_runtime);
+        if let Ok(mut sguard) = self.skills.write() {
+            sguard.retain(|(pid, _, cid), _| pid != plugin_id || cid != &cid_from_runtime);
+        }
         Ok(removed)
     }
 

@@ -5,6 +5,7 @@ pub mod bash_guard;
 pub mod fs;
 pub mod guardrails;
 pub mod memory;
+pub mod skills;
 pub mod tasks;
 pub mod truncate;
 pub mod wake;
@@ -24,6 +25,9 @@ pub use bash_guard::{
 pub use fs::{EditTool, ReadTool, WriteTool};
 pub use guardrails::SecurityGuardrails;
 pub use memory::{CORE_MEMORY_PLUGIN_ID, register_memory_tools, register_memory_tools_for_uuid};
+pub use skills::{
+    CORE_SKILLS_PLUGIN_ID, describe_skills_for_context, register_skill_tools_for_uuid,
+};
 pub use tasks::{
     BackgroundTaskManager, BashTool, DEFAULT_BASH_WAIT_MS, TaskCompletionNotice, TaskKillTool,
     TaskState, TaskStatusTool,

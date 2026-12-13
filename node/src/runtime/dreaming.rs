@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::core::{
     ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, ExperienceKind, MemorySlot,
-    MemoryUpdateSource, ModelOutputItem, SyncChannel,
+    MemoryUpdateSource, ModelOutputItem, SkillActor, SkillChangeOp, SyncChannel,
 };
 use crate::storage::StoreHandle;
 
@@ -28,6 +28,15 @@ struct LayerDreamDecision {
     should_update: bool,
     #[serde(default)]
     content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SkillReflectionDecision {
+    should_update: bool,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    operations: Vec<SkillChangeOp>,
 }
 
 /// Independent short-lived background Dreaming runner.
@@ -197,6 +206,28 @@ impl DreamingEngine {
                 if !updated_layers_set.contains(&layer) {
                     updated_layers_set.push(layer);
                 }
+            }
+
+            // Reuse-gated autonomous Skill Reflection for owner Direct experiences only.
+            let is_owner_direct = state.experiences.get(&exp_id).is_some_and(|exp| {
+                matches!(
+                    &exp.kind,
+                    ExperienceKind::Direct { peer_user_id }
+                        if state.policy.owner_user_id.is_empty()
+                            || peer_user_id == &state.policy.owner_user_id
+                )
+            });
+            if is_owner_direct && !is_cancelled() {
+                let _ = reflect_skills_for_experience(
+                    character_uuid,
+                    device_id,
+                    model,
+                    &mut state,
+                    &context_text,
+                    store,
+                    llm,
+                )
+                .await;
             }
         }
 
@@ -547,4 +578,125 @@ fn parse_layer_decision(raw: &str) -> Result<LayerDreamDecision, String> {
 
     serde_json::from_str(json_slice)
         .map_err(|e| format!("failed to parse dreaming layer JSON decision: {e} (raw: {trimmed})"))
+}
+
+/// Autonomous, reuse-gated Skill Reflection pass run after Dreaming digests an
+/// owner Direct experience. Preserves full tool calls and error trajectories,
+/// and enforces a strict reusability bar (defaults to `should_update: false`).
+async fn reflect_skills_for_experience(
+    character_uuid: Uuid,
+    device_id: &str,
+    model: &str,
+    state: &mut CoreState,
+    experience_context: &str,
+    store: &StoreHandle,
+    llm: &Arc<dyn LlmProvider>,
+) -> Result<usize, String> {
+    let mut existing_summary = Vec::new();
+    for doc in state.skills.values() {
+        let files: Vec<&str> = doc.files.keys().map(String::as_str).collect();
+        existing_summary.push(format!(
+            "- slug=`{}` | name=`{}` | desc=`{}` | files={:?}",
+            doc.slug, doc.name, doc.description, files
+        ));
+    }
+    let catalog_block = if existing_summary.is_empty() {
+        "(no self-maintained skills yet)".to_string()
+    } else {
+        existing_summary.join("\n")
+    };
+
+    let system_prompt = concat!(
+        "You are running an autonomous Skill Reflection pass over a recently digested Experience.\n",
+        "STRICT REUSABILITY GATE: Most conversations and tasks do NOT merit creating or updating a Skill.\n",
+        "- Default to {\"should_update\": false, \"reason\": \"\", \"operations\": []}.\n",
+        "- NEVER create a skill for casual chat, one-off factual Q&A, trivial commands, or narrow single-use answers.\n",
+        "- ONLY update when this trajectory reveals genuinely reusable methodology, cross-task workflows, or non-obvious troubleshooting/pitfall lessons.\n",
+        "- Pay special attention to FAILED tool calls, error messages, dead ends, and root-cause debugging steps — failure trajectories are often far more valuable than the final success reply.\n",
+        "- Structure skills cleanly: `SKILL.md` holds the core methodology/workflow; put detailed tables, checklists, error patterns, or templates into `refs/<name>.md`.\n",
+        "- Every change is audited by the user, so write a concise, honest `reason` explaining why this is reusable.\n",
+        "Reply with strict JSON only:\n",
+        "{\"should_update\": true|false, \"reason\": \"...\", \"operations\": [",
+        "{\"op\": \"upsert_file\", \"slug\": \"kebab-slug\", \"path\": \"SKILL.md\"|\"refs/...\", \"name\": \"...\", \"description\": \"...\", \"content\": \"...\"} | ",
+        "{\"op\": \"delete_file\", \"slug\": \"...\", \"path\": \"refs/...\"} | ",
+        "{\"op\": \"delete_skill\", \"slug\": \"...\"}]}"
+    );
+
+    let user_prompt = format!(
+        "# Existing Self-Maintained Skills\n{catalog_block}\n\n{experience_context}"
+    );
+
+    let input = vec![
+        ContextItem::Message {
+            role: ContextRole::System,
+            content: system_prompt.to_string(),
+        },
+        ContextItem::Message {
+            role: ContextRole::User,
+            content: user_prompt,
+        },
+    ];
+
+    let outputs = llm
+        .complete(ModelRequest {
+            model,
+            input: &input,
+            prompt_cache_key: None,
+        })
+        .await?;
+
+    let raw_text = outputs
+        .into_iter()
+        .find_map(|item| match item {
+            ModelOutputItem::Message { text } => Some(text),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let trimmed = raw_text.trim();
+    let json_slice = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+
+    let decision: SkillReflectionDecision = serde_json::from_str(json_slice)
+        .map_err(|e| format!("failed to parse skill reflection JSON: {e}"))?;
+
+    if !decision.should_update || decision.operations.is_empty() {
+        return Ok(0);
+    }
+
+    let reason = decision.reason.trim().to_string();
+    if reason.is_empty() {
+        return Ok(0);
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let mut applied = 0usize;
+    for op in decision.operations.into_iter().take(8) {
+        let Ok(env) = EventEnvelope::new(
+            Uuid::now_v7(),
+            character_uuid,
+            now_ms,
+            device_id.to_string(),
+            EventPayload::SkillChanged {
+                op,
+                actor: SkillActor::Agent,
+                reason: reason.clone(),
+            },
+        ) else {
+            continue;
+        };
+        if store.append_local(env.clone()).await.is_ok() {
+            state.apply_in_place(&env);
+            applied += 1;
+        }
+    }
+    Ok(applied)
 }

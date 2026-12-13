@@ -711,6 +711,12 @@ pub enum EventPayload {
     Board {
         action: super::boards::Action,
     },
+    /// Immutable audit-backed skill file/bundle mutation (character-scoped, E2EE priority channel).
+    SkillChanged {
+        op: super::skills::SkillChangeOp,
+        actor: super::skills::SkillActor,
+        reason: String,
+    },
 }
 
 impl EventPayload {
@@ -910,6 +916,9 @@ impl EventPayload {
             | EventPayload::DreamCheckpointRecorded { .. }
             | EventPayload::InboxReceipt { .. } => Ok(()),
             EventPayload::Board { action } => action.validate(),
+            EventPayload::SkillChanged { op, reason, .. } => {
+                super::skills::validate_skill_change(op, reason)
+            }
         }
     }
 
@@ -926,7 +935,8 @@ impl EventPayload {
             | EventPayload::OwnerKeyRotated { .. }
             | EventPayload::JobChanged { .. }
             | EventPayload::InboxReceipt { .. }
-            | EventPayload::Board { .. } => SyncChannel::Priority,
+            | EventPayload::Board { .. }
+            | EventPayload::SkillChanged { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
@@ -943,7 +953,8 @@ impl EventPayload {
             | EventPayload::CharacterPolicyUpdated { .. }
             | EventPayload::OwnerKeyRotated { .. }
             | EventPayload::InboxReceipt { .. }
-            | EventPayload::Board { .. } => None,
+            | EventPayload::Board { .. }
+            | EventPayload::SkillChanged { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
             | EventPayload::ExperienceUpdated { experience_id, .. }
             | EventPayload::InputRecorded { experience_id, .. }
@@ -1095,6 +1106,7 @@ fn validate_experience_tags(tags: &BTreeSet<String>) -> Result<(), CoreError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
     InvalidBoard,
+    InvalidSkill(String),
     EmptyField(&'static str),
     InvalidSlotKey(String),
     InvalidExperienceTransition(String),
@@ -1111,6 +1123,7 @@ impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CoreError::InvalidBoard => write!(f, "invalid board event or namespace"),
+            CoreError::InvalidSkill(msg) => write!(f, "invalid skill change: {msg}"),
             CoreError::EmptyField(field) => write!(f, "required field `{field}` must not be empty"),
             CoreError::InvalidSlotKey(key) => write!(f, "invalid memory slot key `{key}`"),
             CoreError::InvalidExperienceTransition(msg) => {

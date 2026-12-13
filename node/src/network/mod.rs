@@ -9,6 +9,7 @@ mod routes_files;
 mod routes_inbox;
 pub mod routes_p2p;
 pub mod routes_plugins;
+mod routes_skills;
 pub mod routes_sync;
 pub mod routes_tasks;
 mod routes_vault;
@@ -54,6 +55,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_plugins::router())
         .merge(routes_boards::router())
         .merge(routes_characters::router())
+        .merge(routes_skills::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())
         .merge(routes_vault::router())
